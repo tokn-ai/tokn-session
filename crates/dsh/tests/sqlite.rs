@@ -1,4 +1,6 @@
 //! Synthetic storage using the upstream application/schema IDs and frame format.
+mod common;
+use common::SelectFixture;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -136,9 +138,9 @@ fn reads_native_predecessor_segments_with_exact_fork_cut_and_no_parent_late_turn
   let references = fixture.source().list_session_relations().unwrap();
   assert_eq!(references.len(), 2);
   assert!(references.iter().all(|reference| reference.path == fixture.path));
-  let parent = fixture.source().load_session("parent").unwrap();
+  let parent = fixture.source().read_id("parent").unwrap();
   assert_eq!(
-    messages(&parent.events),
+    messages(&parent.observations().cloned().collect::<Vec<_>>()),
     [
       "inherited parent prompt",
       "inherited answer",
@@ -148,9 +150,12 @@ fn reads_native_predecessor_segments_with_exact_fork_cut_and_no_parent_late_turn
   );
   let child = fixture
     .source()
-    .load_session_path_with_id(&fixture.path, "child")
+    .load_session_records_path_with_id(&fixture.path, "child", false, 128 * 1024 * 1024)
     .unwrap();
-  assert_eq!(messages(&child.events), ["child task", "child answer"]);
+  assert_eq!(
+    messages(&child.observations().cloned().collect::<Vec<_>>()),
+    ["child task", "child answer"]
+  );
   assert_eq!(child.history_status, SessionHistoryStatus::FilteredSubagent);
   assert_eq!(child.reference.parent_session_id.as_deref(), Some("parent"));
   assert_eq!(child.reference.preview.as_deref(), Some("child task"));
@@ -174,7 +179,7 @@ fn reads_native_predecessor_segments_with_exact_fork_cut_and_no_parent_late_turn
   assert!(
     fixture
       .source()
-      .load_session_path(&fixture.path)
+      .load_session_records_path(&fixture.path, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("multiple sessions")
   );
@@ -231,7 +236,7 @@ fn exact_headers_do_not_decode_frames_but_corrupt_body_reads_fail_closed() {
     fixture.db().execute_batch(mutation).unwrap();
     assert_eq!(read_session_header_exact(&fixture.path, "child").unwrap().id, "child");
     let before = std::fs::read(&fixture.path).unwrap();
-    assert!(fixture.source().load_session("child").is_err(), "{mutation}");
+    assert!(fixture.source().read_id("child").is_err(), "{mutation}");
     assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
   }
 }
@@ -272,7 +277,12 @@ fn native_routing_markers_are_bounded_identity_checked_and_cannot_redirect_datab
   let fixture = Fixture::new();
   let marker = fixture.marker("child", &fixture.path);
   assert_eq!(
-    fixture.source().load_session_path(&marker).unwrap().reference.id,
+    fixture
+      .source()
+      .load_session_records_path(&marker, false, 128 * 1024 * 1024)
+      .unwrap()
+      .reference
+      .id,
     "child"
   );
   assert!(read_session_header_exact(&marker, "parent").is_err());
@@ -281,7 +291,7 @@ fn native_routing_markers_are_bounded_identity_checked_and_cannot_redirect_datab
   assert!(
     fixture
       .source()
-      .load_session_path(&marker)
+      .load_session_records_path(&marker, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("unexpected database")
   );

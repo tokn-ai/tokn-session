@@ -9,8 +9,8 @@ use std::{
 };
 use tokn_qoder_protocol::rollout::text_content;
 use tokn_session_core::{
-  FileSessionCatalog, LoadedSession, LoadedSessionRecords, NormalizedRecord, SessionHeader, SessionHistoryStatus,
-  SessionRef, SessionRelationCatalog,
+  FileSessionCatalog, NormalizedRecord, SessionHeader, SessionHistoryStatus, SessionRecords, SessionRef,
+  SessionRelationCatalog, TranscriptCheckpoint, TranscriptDecoder,
 };
 
 pub struct QoderSessionSource {
@@ -65,13 +65,17 @@ impl QoderSessionSource {
   pub fn list_sessions(&self) -> Result<Vec<SessionRef>, String> {
     let mut sessions = Vec::new();
     for reference in self.list_session_relations()? {
-      sessions.push(self.load_session_path(&reference.path)?.reference);
+      sessions.push(
+        self
+          .load_session_records_path(&reference.path, false, storage::MAX_SOURCE_BYTES)?
+          .reference,
+      );
     }
     sort(&mut sessions);
     Ok(sessions)
   }
   pub fn hydrate_session_header(&self, mut header: SessionHeader) -> Result<SessionHeader, String> {
-    let loaded = self.load_session_path(&header.path)?;
+    let loaded = self.load_session_records_path(&header.path, false, storage::MAX_SOURCE_BYTES)?;
     if loaded.reference.id != header.id {
       return Err("Qoder session identity changed".into());
     }
@@ -80,59 +84,12 @@ impl QoderSessionSource {
     header.cwd = loaded.reference.cwd;
     Ok(header)
   }
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    if Path::new(id_or_path).is_file() {
-      return self.load_session_path(Path::new(id_or_path));
-    }
-    let references = self.list_session_relations()?;
-    let exact: Vec<_> = references
-      .iter()
-      .filter(|reference| reference.id == id_or_path)
-      .collect();
-    let matching = if exact.is_empty() {
-      references
-        .iter()
-        .filter(|reference| reference.id.starts_with(id_or_path))
-        .collect()
-    } else {
-      exact
-    };
-    match matching.as_slice() {
-      [reference] => self.load_session_path(&reference.path),
-      [] => Err(format!("no qoder session found for `{id_or_path}`")),
-      _ => Err(format!(
-        "multiple qoder sessions match `{id_or_path}`; use an exact id or path"
-      )),
-    }
-  }
-  pub fn load_session_exact(&self, id: &str) -> Result<LoadedSession, String> {
-    let matching: Vec<_> = self
-      .list_session_relations()?
-      .into_iter()
-      .filter(|reference| reference.id == id)
-      .collect();
-    match matching.as_slice() {
-      [reference] => self.load_session_path(&reference.path),
-      [] => Err(format!("no qoder session found for `{id}`")),
-      _ => Err(format!("multiple qoder sessions have exact id `{id}`")),
-    }
-  }
-  pub fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    Ok(
-      self
-        .load_session_records_path(path, false, storage::MAX_SOURCE_BYTES)?
-        .into(),
-    )
-  }
-
-  /// Snapshot only complete physical lines. An unfinished append is observed
-  /// on the next read; malformed completed records are never silently skipped.
   pub fn load_session_records_path(
     &self,
     path: &Path,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let mut bytes = Vec::new();
     File::open(path)
       .map_err(|err| format!("failed to open {}: {err}", path.display()))?
@@ -146,46 +103,100 @@ impl QoderSessionSource {
       .iter()
       .rposition(|byte| *byte == b'\n')
       .map_or(0, |index| index + 1);
+    QoderDecoder::new(path, include_native)
+      .decode(&bytes[..complete])?
+      .ok_or_else(|| "could not start Qoder reader".into())
+  }
+}
+
+pub struct QoderDecoder {
+  path: PathBuf,
+  include_native: bool,
+  checkpoint: TranscriptCheckpoint,
+  line: usize,
+  reference: Option<SessionRef>,
+  chain: Chain,
+  calls: normalize::Calls,
+  titles: Titles,
+}
+
+impl QoderDecoder {
+  pub fn new(path: &Path, include_native: bool) -> Self {
+    Self {
+      path: path.to_owned(),
+      include_native,
+      checkpoint: TranscriptCheckpoint::default(),
+      line: 0,
+      reference: None,
+      chain: Chain::default(),
+      calls: normalize::Calls::default(),
+      titles: Titles::default(),
+    }
+  }
+}
+
+impl TranscriptDecoder for QoderDecoder {
+  fn checkpoint(&self) -> TranscriptCheckpoint {
+    self.checkpoint
+  }
+
+  fn decode(&mut self, bytes: &[u8]) -> Result<Option<SessionRecords>, String> {
     let mut rows = Vec::new();
     let mut positions = Vec::new();
-    for (position, row) in bytes[..complete].split(|byte| *byte == b'\n').enumerate() {
+    for row in bytes.split_inclusive(|byte| *byte == b'\n') {
+      self.line += 1;
       if row.iter().all(u8::is_ascii_whitespace) {
         continue;
       }
-      rows.push(
-        serde_json::from_slice::<Value>(row).map_err(|err| format!("invalid Qoder row {}: {err}", position + 1))?,
-      );
-      positions.push(position + 1);
+      rows.push(serde_json::from_slice::<Value>(row).map_err(|err| format!("invalid Qoder row {}: {err}", self.line))?);
+      positions.push(self.line);
     }
-    let identity = rows
-      .iter()
-      .find(|row| row["sessionId"].as_str().is_some() && row["cwd"].as_str().is_some())
-      .ok_or("Qoder transcript has no completed identity record")?;
-    let mut reference = relation(path, identity)?;
-    let native_id = identity["sessionId"].as_str().expect("verified identity");
-    let agent_id = identity["agentId"]
-      .as_str()
-      .filter(|_| reference.parent_session_id.is_some());
-    // Every conversation record belongs to this exact transcript. Metadata
-    // without a sessionId (e.g. file snapshots) is scoped by the native file.
+    let opening = self.reference.is_none();
+    let mut reference = match self.reference.take() {
+      Some(reference) => reference,
+      None => {
+        let identity = rows
+          .iter()
+          .find(|row| row["sessionId"].as_str().is_some() && row["cwd"].as_str().is_some())
+          .ok_or("Qoder transcript has no completed identity record")?;
+        relation(&self.path, identity)?
+      }
+    };
+    let native_id = reference.parent_session_id.as_ref().unwrap_or(&reference.id);
     if rows
       .iter()
       .any(|row| row["sessionId"].as_str().is_some_and(|id| id != native_id))
     {
       return Err("Qoder transcript contains conflicting session identities".into());
     }
-    let active = active_rows(&rows, agent_id)?;
-    presentation(&mut reference, &rows, &active);
-    let batches = normalize::normalize(&reference, &rows, &active);
-    let mut records = vec![NormalizedRecord {
-      record_id: "session".into(),
-      native: None,
-      events: vec![normalize::session_started(&reference)],
-    }];
+    let agent = reference
+      .parent_session_id
+      .as_ref()
+      .and_then(|_| reference.id.rsplit('/').next());
+    let Some(active) = self.chain.extend(&rows, agent, opening)? else {
+      return Ok(None);
+    };
+    let previous_cwd = reference.cwd.clone();
+    self.titles.presentation(&mut reference, &rows, &active);
+    if !opening && previous_cwd != reference.cwd {
+      return Ok(None);
+    }
+    let batches = normalize::normalize(&mut self.calls, &reference, &rows, &active);
+    if !self.calls.finish(&batches) && !opening {
+      return Ok(None);
+    }
+    let mut records = Vec::new();
+    if opening {
+      records.push(NormalizedRecord {
+        record_id: "session".into(),
+        native: None,
+        events: vec![normalize::session_started(&reference)],
+      });
+    }
     for ((position, row), events) in positions.into_iter().zip(rows).zip(batches) {
       records.push(NormalizedRecord {
         record_id: format!("row:{position}"),
-        native: include_native.then_some(row),
+        native: self.include_native.then_some(row),
         events,
       });
     }
@@ -194,11 +205,15 @@ impl QoderSessionSource {
     } else {
       SessionHistoryStatus::Complete
     };
-    Ok(LoadedSessionRecords {
+
+    self.checkpoint.records += records.len();
+    self.checkpoint.offset += bytes.len();
+    self.reference = Some(reference.clone());
+    Ok(Some(SessionRecords {
       reference,
       records,
       history_status,
-    })
+    }))
   }
 }
 
@@ -293,92 +308,132 @@ fn relation(path: &Path, row: &Value) -> Result<SessionRef, String> {
   })
 }
 
-fn active_rows(rows: &[Value], agent: Option<&str>) -> Result<HashSet<usize>, String> {
-  let in_scope = |row: &Value| match agent {
-    Some(agent) => row["agentId"] == agent && row["isSidechain"] == true,
-    None => row["isSidechain"] != true,
-  };
-  let mut by_id = std::collections::HashMap::new();
-  let mut latest = None;
-  let mut explicit = None;
-  for (index, row) in rows.iter().enumerate() {
-    if !in_scope(row) {
-      continue;
-    }
-    if let Some(id) = row["uuid"].as_str() {
-      by_id.insert(id, index);
-      if matches!(row["type"].as_str(), Some("user" | "assistant"))
-        && row["isMeta"] != true
-        && row.get("teamName").is_none()
-        && matches!(row["message"]["role"].as_str(), Some("user" | "assistant"))
-        && (row["message"]["content"].is_string() || row["message"]["content"].is_array())
-      {
-        latest = Some(id);
-      }
-    }
-    if agent.is_none()
-      && row["type"] == "active-leaf"
-      && row.get("leafUuid").is_some_and(Value::is_null)
-      && row["explicit"].is_boolean()
-    {
-      explicit = Some(None);
-    } else if agent.is_none()
-      && row["type"] == "active-leaf"
-      && row["explicit"].is_boolean()
-      && let Some(id) = row["leafUuid"].as_str()
-    {
-      explicit = Some(Some(id));
-    }
-  }
-  let mut active = HashSet::new();
-  let mut next = explicit.unwrap_or(latest);
-  while let Some(id) = next {
-    let Some(index) = by_id.get(id).copied() else {
-      return Err("Qoder active transcript chain references a missing record".into());
-    };
-    if !active.insert(index) {
-      return Err("Qoder transcript contains a parent cycle".into());
-    }
-    let row = &rows[index];
-    next = if row["type"] == "system" && row["subtype"] == "compact_boundary" {
-      row["logicalParentUuid"].as_str().or_else(|| row["parentUuid"].as_str())
-    } else {
-      row["parentUuid"].as_str()
-    };
-  }
-  Ok(active)
+#[derive(Default)]
+struct Chain {
+  // A collision only triggers a conservative rebuild.
+  seen: HashSet<u64>,
+  leaf: Option<String>,
+  explicit: bool,
 }
 
-fn presentation(reference: &mut SessionRef, rows: &[Value], active: &HashSet<usize>) {
-  let mut ai_title = None;
-  let mut custom_title = None;
-  for (index, row) in rows.iter().enumerate() {
-    match row["type"].as_str() {
-      Some("custom-title") => {
-        custom_title = row["customTitle"]
-          .as_str()
-          .filter(|title| !title.is_empty())
-          .map(str::to_owned)
+impl Chain {
+  fn extend(&mut self, rows: &[Value], agent: Option<&str>, opening: bool) -> Result<Option<HashSet<usize>>, String> {
+    use std::hash::BuildHasher;
+    let in_scope = |row: &Value| match agent {
+      Some(agent) => row["agentId"] == agent && row["isSidechain"] == true,
+      None => row["isSidechain"] != true,
+    };
+    let mut by_id = std::collections::HashMap::new();
+    let mut latest = None;
+    let mut explicit = None;
+    for (index, row) in rows.iter().enumerate() {
+      if !in_scope(row) {
+        continue;
       }
-      Some("ai-title") => {
-        ai_title = row["aiTitle"]
-          .as_str()
-          .filter(|title| !title.is_empty())
-          .map(str::to_owned)
-      }
-      Some("relocated") if row["relocatedCwd"].as_str().is_some_and(storage::native_absolute_path) => {
-        reference.cwd = row["relocatedCwd"].as_str().map(str::to_owned)
-      }
-      Some("user" | "assistant") if active.contains(&index) => {
-        reference.message_count += 1;
-        if reference.preview.is_none() && row["type"] == "user" && row["isMeta"] != true {
-          reference.preview = text_content(&row["message"]["content"]).filter(|text| !text.is_empty());
+      if let Some(id) = row["uuid"].as_str() {
+        let fingerprint = self.seen.hasher().hash_one(id);
+        if !self.seen.insert(fingerprint) && !opening {
+          return Ok(None);
+        }
+        by_id.insert(id, index);
+        if matches!(row["type"].as_str(), Some("user" | "assistant"))
+          && row["isMeta"] != true
+          && row.get("teamName").is_none()
+          && matches!(row["message"]["role"].as_str(), Some("user" | "assistant"))
+          && (row["message"]["content"].is_string() || row["message"]["content"].is_array())
+        {
+          latest = Some(id);
         }
       }
-      _ => {}
+      if agent.is_none()
+        && row["type"] == "active-leaf"
+        && row.get("leafUuid").is_some_and(Value::is_null)
+        && row["explicit"].is_boolean()
+      {
+        explicit = Some(None);
+      } else if agent.is_none()
+        && row["type"] == "active-leaf"
+        && row["explicit"].is_boolean()
+        && let Some(id) = row["leafUuid"].as_str()
+      {
+        explicit = Some(Some(id));
+      }
     }
+    let mut active = HashSet::new();
+    let prior = self.leaf.as_deref();
+    let leaf = match explicit {
+      Some(id) => {
+        self.explicit = true;
+        id
+      }
+      None if self.explicit => prior,
+      None => latest.or(prior),
+    };
+    let mut next = leaf;
+    while let Some(id) = next {
+      if Some(id) == prior {
+        break;
+      }
+      let Some(index) = by_id.get(id).copied() else {
+        if !opening {
+          return Ok(None);
+        }
+        return Err("Qoder active transcript chain references a missing record".into());
+      };
+      if !active.insert(index) {
+        return Err("Qoder transcript contains a parent cycle".into());
+      }
+      let row = &rows[index];
+      next = if row["type"] == "system" && row["subtype"] == "compact_boundary" {
+        row["logicalParentUuid"].as_str().or_else(|| row["parentUuid"].as_str())
+      } else {
+        row["parentUuid"].as_str()
+      };
+    }
+    // A different root or a clear of the active leaf invalidates the prefix.
+    if next != prior {
+      return Ok(None);
+    }
+    self.leaf = leaf.map(str::to_owned);
+    Ok(Some(active))
   }
-  reference.title = custom_title.or(ai_title);
+}
+
+#[derive(Default)]
+struct Titles {
+  ai: Option<String>,
+  custom: Option<String>,
+}
+impl Titles {
+  fn presentation(&mut self, reference: &mut SessionRef, rows: &[Value], active: &HashSet<usize>) {
+    for (index, row) in rows.iter().enumerate() {
+      match row["type"].as_str() {
+        Some("custom-title") => {
+          self.custom = row["customTitle"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+        }
+        Some("ai-title") => {
+          self.ai = row["aiTitle"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+        }
+        Some("relocated") if row["relocatedCwd"].as_str().is_some_and(storage::native_absolute_path) => {
+          reference.cwd = row["relocatedCwd"].as_str().map(str::to_owned)
+        }
+        Some("user" | "assistant") if active.contains(&index) => {
+          reference.message_count += 1;
+          if reference.preview.is_none() && row["type"] == "user" && row["isMeta"] != true {
+            reference.preview = text_content(&row["message"]["content"]).filter(|text| !text.is_empty());
+          }
+        }
+        _ => {}
+      }
+    }
+    reference.title = self.custom.clone().or_else(|| self.ai.clone());
+  }
 }
 
 fn sort(references: &mut [SessionRef]) {

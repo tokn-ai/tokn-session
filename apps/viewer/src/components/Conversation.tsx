@@ -1,4 +1,4 @@
-import { useLayoutEffect, type ReactNode } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, type ComponentProps, type ReactNode } from "react";
 import { useSessionModel } from "../lib/useSessionModel";
 import { SessionControlContext, useSessionControl } from "../lib/useSessionControl";
 import { readingEventKey } from "../lib/readingPosition";
@@ -8,17 +8,17 @@ import { isBookkeepingEvent } from "../lib/eventFilter";
 import type {
   EventDetail,
   ExpandedActivityState,
-  EventSummary,
+  TimelineItem,
   OutstandingQuestion,
   SessionHistoryStatus,
   SessionSummary,
   SessionModelState,
-  TrajectoryEventPageState,
+  WorkGroup,
 } from "../lib/types";
-import { eventButtonId } from "../lib/state";
+import { eventButtonId, isVisiblePrompt } from "../lib/state";
 import { InspectorIcon, PanelIcon, SendIcon } from "./Icons";
 import { EventCard } from "./EventCard";
-import { isVisiblePrompt, PromptNavigator } from "./PromptNavigator";
+import { PromptNavigator } from "./PromptNavigator";
 import { sessionActivity } from "../lib/sessionActivity";
 import "./ConversationHeader.css";
 import { LoadingRows, StateView } from "./StateView";
@@ -39,7 +39,7 @@ interface ConversationProps {
   on_follow_change?: (following: boolean) => void;
   on_input_accepted?: (session_key: string) => void;
   session: SessionSummary;
-  events: EventSummary[];
+  events: TimelineItem[];
   selected_event_key: string | null;
   expanded_event_key: string | null;
   expanded_activity_keys?: Set<string>;
@@ -55,6 +55,7 @@ interface ConversationProps {
   follow_error?: string | null;
   has_older: boolean;
   has_newer: boolean;
+  window_cursor?: string;
   total_events: number | null;
   history_status: SessionHistoryStatus | null;
   inspector_open: boolean;
@@ -64,7 +65,7 @@ interface ConversationProps {
   on_event_toggle: (event_key: string) => void;
   on_activity_load?: (group_key: string) => void;
   on_activity_visibility?: (group_key: string, visible: boolean) => void;
-  trajectory_pages: ReadonlyMap<string, ReadonlyMap<string, TrajectoryEventPageState>>;
+  work_groups: ReadonlyMap<string, WorkGroup>;
   trajectory_expanded_key: string | null;
   trajectory_expanded_event_key: string | null;
   trajectory_expanded_detail: EventDetail | null;
@@ -76,9 +77,29 @@ interface ConversationProps {
   on_open_related_session: (source_session_key: string, target: SessionSummary) => void;
   on_load_older: () => void;
   on_load_newer: () => void;
+  on_prefetch?: (earlier: boolean) => void;
   on_retry: () => void;
   on_retry_expanded_detail: () => void;
 }
+
+// Keep row DOM and expensive message/tool content stable while unrelated
+// controls, group pages or the selection change elsewhere in the timeline.
+const TimelineRow = memo(function TimelineRow({ event, ...props }: Omit<ComponentProps<typeof EventCard>, "button_id">) {
+  return (
+    <div
+      tabIndex={-1}
+      data-reading-slot={event.slot_key ?? event.event_key}
+      data-reading-type={event.type}
+      data-goal-kind={event.goal?.kind}
+      data-reading-timestamp={event.timestamp ?? ""}
+      data-reading-prompt={isVisiblePrompt(event) || undefined}
+      data-event-key={event.event_key}
+      data-scroll-key={readingEventKey(event)}
+    >
+      <EventCard {...props} button_id={eventButtonId(event.event_key)} event={event} />
+    </div>
+  );
+});
 
 export function Conversation({
   current_model,
@@ -108,6 +129,7 @@ export function Conversation({
   follow_error = null,
   has_older,
   has_newer,
+  window_cursor,
   total_events,
   history_status,
   inspector_open,
@@ -115,7 +137,7 @@ export function Conversation({
   on_inspector_toggle,
   on_event_select,
   on_event_toggle,
-  trajectory_pages,
+  work_groups,
   on_activity_load,
   on_activity_visibility,
   trajectory_expanded_key,
@@ -129,21 +151,38 @@ export function Conversation({
   on_open_related_session,
   on_load_older,
   on_load_newer,
+  on_prefetch,
   on_retry,
   on_retry_expanded_detail,
 }: ConversationProps) {
-  const control = useSessionControl(session, input_refresh_key, on_input_accepted);
-  const model = useSessionModel(control.blocked ? null : session.session_key, current_model, session.is_running,
+  const pending = session.discovery_pending === true;
+  const control = useSessionControl(pending ? null : session, input_refresh_key, on_input_accepted);
+  const blocked = pending || control.blocked;
+  const model = useSessionModel(blocked ? null : session.session_key, current_model, session.is_running,
     input_refresh_key, control.enabled ? control.revision : undefined);
   const { preferences, updatePreferences } = useViewerPreferences();
   const hideLifecycle = !preferences.show_lifecycle;
-  const visibleEvents = hideLifecycle ? events.filter((event) => !isBookkeepingEvent(event)) : events;
+  const visibleEvents = useMemo(
+    () => hideLifecycle ? events.filter((event) => !isBookkeepingEvent(event)) : events,
+    [events, hideLifecycle],
+  );
+  const openRelatedSession = useCallback(
+    (target: SessionSummary) => on_open_related_session(session.session_key, target),
+    [session.session_key, on_open_related_session],
+  );
+  const activityPages = work_groups;
   const hiddenCount = events.length - visibleEvents.length;
+  const paging = is_loading_older || is_loading_newer;
   const scroll = useTimelineScroll({
     session_key: session.session_key,
     initial_page_loaded,
     last_event: events.length ? readingEventKey(events[events.length - 1]) : undefined,
     on_follow_change,
+    has_newer,
+    window_cursor,
+    on_older: !paging && has_older ? on_load_older : undefined,
+    on_newer: !paging && has_newer ? on_load_newer : undefined,
+    on_prefetch,
   });
 
   useLayoutEffect(() => {
@@ -157,13 +196,13 @@ export function Conversation({
     on_load_older();
   }
 
-  const eventCount = total_events ?? session.event_count;
-  const countLabel = eventCount !== null ? `${eventCount} events`
-    : session.message_count !== null ? `${session.message_count} messages` : "Event count unavailable";
+  const countLabel = total_events !== null ? `${total_events} events` : "Event count unavailable";
   const hiddenLabel = hiddenCount ? `${hiddenCount} ${hiddenCount === 1 ? "event hidden" : "events hidden"} in this loaded range.` : null;
   // A live response belongs at the latest end, never after a partial older page.
   const liveOutput = has_newer ? undefined : control.status?.live_output;
   const hasLiveOutput = Boolean(liveOutput?.parts.length);
+  // Messages and Final can both have empty pages during a long run of work.
+  const hasTimeline = events.length > 0 || hasLiveOutput || has_older || has_newer;
   const activity = sessionActivity(session);
 
   function jumpToLatest() {
@@ -175,7 +214,7 @@ export function Conversation({
   const showLatest = pending_live_activity || !scroll.isFollowing || has_newer;
 
   return (
-    <SessionControlContext.Provider value={{ session_key: session.session_key, revision: control.revision, blocked: control.blocked }}>
+    <SessionControlContext.Provider value={{ session_key: session.session_key, revision: control.revision, blocked }}>
     <main className="conversation">
       <header className="conversation__header session-header" data-tauri-drag-region>
         <button
@@ -237,16 +276,21 @@ export function Conversation({
             }
           }}
           onScroll={scroll.onScroll}
-          onWheel={(event) => {
-            if (event.deltaY !== 0) scroll.noteUserScroll(event.deltaY < 0);
-          }}
-          onTouchMove={() => scroll.noteUserScroll()}
+          onWheel={scroll.wheel}
+          onTouchStart={scroll.touch}
+          onTouchMove={scroll.touch}
           onPointerDown={(event) => {
             if (event.target === event.currentTarget) scroll.noteUserScroll();
           }}
           onKeyDown={(event) => {
-            if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+            if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+              || !event.currentTarget.contains(event.target as Node)
               || (event.target as Element).closest("input, textarea, select, [contenteditable], [role=slider]")) return;
+            if (event.key === " " && event.target === event.currentTarget) {
+              scroll.noteUserScroll(event.shiftKey);
+              return;
+            }
+            if (event.shiftKey) return;
             if (event.key === "End" && showLatest && !(event.target as Element).closest("button, a")) {
               event.preventDefault();
               jumpToLatest();
@@ -260,13 +304,13 @@ export function Conversation({
               Showing last loaded history while live updates retry: {follow_error}
             </div>
           ) : null}
-          {is_loading && !hasLiveOutput && events.length === 0 ? (
+          {is_loading && !hasTimeline ? (
             <div className="timeline-loading">
               <LoadingRows count={5} />
             </div>
           ) : null}
 
-          {!is_loading && error && !hasLiveOutput && events.length === 0 ? (
+          {!is_loading && error && !hasTimeline ? (
             <StateView
               action_label="Try again"
               message={error}
@@ -276,15 +320,15 @@ export function Conversation({
             />
           ) : null}
 
-          {!is_loading && !error && !hasLiveOutput && events.length === 0 ? (
+          {!is_loading && !error && !hasTimeline ? (
             <StateView
               message="The provider returned a valid session with no normalized events."
               title="No events in this session"
             />
           ) : null}
 
-          {events.length > 0 || hasLiveOutput ? (
-            <div className="timeline" aria-label="Session event timeline" ref={scroll.contentRef}>
+          {hasTimeline ? (
+            <div className="timeline" aria-label="Session event timeline" ref={scroll.contentRef} data-reading-window={window_cursor}>
               {history_status && history_status !== "complete" ? (
                 <div className="history-notice" role="status">
                   This provider exposes only part of the subagent history.
@@ -301,7 +345,7 @@ export function Conversation({
               {has_older ? (
                 <button
                   className="page-button"
-                  disabled={is_loading_older}
+                  disabled={paging}
                   onClick={loadOlder}
                   type="button"
                 >
@@ -309,26 +353,19 @@ export function Conversation({
                 </button>
               ) : null}
 
-              {hiddenLabel && !visibleEvents.length && !hasLiveOutput && (
+              {!visibleEvents.length && !hasLiveOutput && (
                 <p className="event-filter-notice" role="status">
-                  No events match this filter in the loaded range. {hiddenLabel}
+                  {hiddenLabel ? `No events match this filter in the loaded range. ${hiddenLabel}`
+                    : "No messages in this part of the conversation. Scroll to continue reading."}
                 </p>
               )}
 
               {visibleEvents.map((event) => (
-                <div tabIndex={-1} data-reading-slot={event.slot_key ?? event.event_key} data-reading-type={event.type}
-                  data-goal-kind={event.goal?.kind}
-                  data-reading-timestamp={event.timestamp ?? ""}
-                  data-reading-prompt={isVisiblePrompt(event) || undefined}
-                  data-event-key={event.event_key} data-scroll-key={readingEventKey(event)} key={`${session.session_key}:${event.event_key}`}>
-                <EventCard
+                <TimelineRow
                   question_is_pending={outstanding_questions.some((question) => question.event_key === event.event_key)}
                   on_question_accepted={on_input_accepted}
-                  expanded_activity_keys={expanded_activity_keys}
-                  expanded_activities={expanded_activities}
                   session_key={session.session_key}
                   hide_lifecycle={hideLifecycle}
-                  button_id={eventButtonId(event.event_key)}
                   event={event}
                   detail={event.event_key === expanded_event_key ? expanded_detail : null}
                   detail_error={event.event_key === expanded_event_key ? expanded_detail_error : null}
@@ -338,44 +375,36 @@ export function Conversation({
                   is_expanded={event.event_key === expanded_event_key}
                   is_selected={event.event_key === selected_event_key}
                   key={`${session.session_key}:${event.event_key}`}
-                  on_trajectory_retry={on_trajectory_retry}
-                  activity_pages={trajectory_pages.get(session.session_key)}
-                  on_activity_load={on_activity_load}
-                  on_activity_visibility={on_activity_visibility}
-                  on_trajectory_event_toggle={on_trajectory_event_toggle}
-                  on_trajectory_retry_expanded_detail={on_trajectory_retry_expanded_detail}
                   on_select={on_event_select}
                   on_toggle={on_event_toggle}
-                  on_open_related_session={(target) => on_open_related_session(session.session_key, target)}
+                  on_open_related_session={openRelatedSession}
                   on_retry_detail={on_retry_expanded_detail}
-                  selected_event_key={selected_event_key}
-                  trajectory_page={event.type === "trajectory"
-                    ? trajectory_pages.get(session.session_key)?.get(event.event_key) ?? null
-                    : null}
-                  trajectory_expanded_detail={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    ? trajectory_expanded_detail
-                    : null}
-                  trajectory_expanded_detail_error={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    ? trajectory_expanded_detail_error
-                    : null}
-                  trajectory_expanded_detail_loading={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    && trajectory_expanded_detail_loading}
-                  trajectory_expanded_event_key={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    ? trajectory_expanded_event_key
-                    : null}
+                  work_group={event.type === "trajectory" ? activityPages?.get(event.event_key) : undefined}
+                  {...(event.type === "trajectory" && event.event_key === expanded_event_key && {
+                    on_trajectory_retry,
+                    expanded_activity_keys,
+                    expanded_activities,
+                    activity_groups: activityPages,
+                    on_activity_load,
+                    on_activity_visibility,
+                    on_trajectory_event_toggle,
+                    on_trajectory_retry_expanded_detail,
+                    selected_event_key,
+                    ...(event.event_key === trajectory_expanded_key && {
+                      trajectory_expanded_detail,
+                      trajectory_expanded_detail_error,
+                      trajectory_expanded_detail_loading,
+                      trajectory_expanded_event_key,
+                    }),
+                  })}
                 />
-                </div>
               ))}
 
               {has_newer ? (
                 <button
                   className="page-button"
-                  disabled={is_loading_newer}
-                  onClick={on_load_newer}
+                  disabled={paging}
+                  onClick={() => { scroll.pause(); on_load_newer(); }}
                   type="button"
                 >
                   {is_loading_newer ? "Loading newer events…" : "Load newer events"}
@@ -402,10 +431,14 @@ export function Conversation({
           </button>
         </div>}
       </div>
-      <SessionInteractions session={session} refresh_key={input_refresh_key} on_accepted={on_input_accepted} />
-      <SessionComposer session={session} on_accepted={on_input_accepted} model={model}
-        control={control.enabled ? control : undefined}
-        input_refresh_key={(input_refresh_key ?? 0) + model.input_revision} />
+      {pending ? <div className="session-composer session-composer__status" role="status">
+        Read-only while the Viewer verifies this session.
+      </div> : <>
+        <SessionInteractions session={session} refresh_key={input_refresh_key} on_accepted={on_input_accepted} />
+        <SessionComposer session={session} on_accepted={on_input_accepted} model={model}
+          control={control.enabled ? control : undefined}
+          input_refresh_key={(input_refresh_key ?? 0) + model.input_revision} />
+      </>}
     </main>
     </SessionControlContext.Provider>
   );

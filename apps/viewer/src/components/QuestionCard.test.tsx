@@ -1,13 +1,13 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { EventDetail, EventSummary } from "../lib/types";
+import type { EventDetail, TimelineItem } from "../lib/types";
 import { EventCard } from "./EventCard";
 import { QuestionAnswersProvider } from "./QuestionAnswersProvider";
 import type { CommandInvoker } from "../lib/transport";
 
 afterEach(cleanup);
 
-const event: EventSummary = {
+const event: TimelineItem = {
   event_key: "event.v1.question", type: "question_request", provider: "codex",
   timestamp: null, phase: "finished", role: null, title: "Questions",
   summary: "Choose storage", summary_truncated: false,

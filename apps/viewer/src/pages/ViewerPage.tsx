@@ -216,6 +216,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           managed_controls={<ManagedSessionControls snapshot={selected_draft.snapshot} busy={workspace.controlling}
             error={workspace.controlErrorFor(selected_draft.snapshot?.request_id)} on_control={(kind, snapshot) => { void workspace.control(kind, snapshot); }} />}
         /> : !viewer.selectedSession ? <SessionInbox machine_label={machine_label}
+          progress={viewer.sessionIndexProgress}
           sessions={viewer.sessions} activity={viewer.activityFilter} search={viewer.search}
           provider_count={viewer.enabledProviders.size} pending={viewer.pendingProviders.length > 0}
           loading={viewer.sessionsLoading} loading_more={viewer.sessionsLoadingMore} has_more={viewer.sessionsCursor !== null}
@@ -249,6 +250,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           expanded_activity_keys={viewer.expandedActivityKeys}
           expanded_activities={viewer.expandedActivities}
           has_newer={viewer.newerCursor !== null}
+          window_cursor={viewer.windowCursor}
           has_older={viewer.olderCursor !== null}
           history_status={viewer.historyStatus}
           initial_page_loaded={viewer.initialPageLoaded}
@@ -261,6 +263,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           on_open_related_session={viewer.openRelatedSession}
           on_inspector_toggle={viewer.toggleInspector}
           on_load_newer={viewer.loadNewerEvents}
+          on_prefetch={viewer.prefetchWindow}
           on_load_older={viewer.loadOlderEvents}
           on_retry={viewer.retryEvents}
           on_retry_expanded_detail={viewer.retryExpandedDetail}
@@ -278,7 +281,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           trajectory_expanded_detail_loading={viewer.expandedTrajectoryDetailLoading}
           trajectory_expanded_event_key={viewer.expandedTrajectoryEventKey}
           trajectory_expanded_key={viewer.expandedTrajectoryKey}
-          trajectory_pages={viewer.trajectoryPages}
+          work_groups={viewer.workGroups}
         />}
 
         <Inspector

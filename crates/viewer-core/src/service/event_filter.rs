@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 use tokn_session_core::{AgentEvent, LifecycleOutcome, MetadataEvent, MetadataKind, Phase, Provider};
+use tokn_session_source::window::metadata_needs_body;
 
 pub(super) fn is_bookkeeping(event: &AgentEvent) -> bool {
   match event {
@@ -45,13 +46,7 @@ fn routine_metadata(event: &MetadataEvent) -> bool {
     | (Provider::Dsh, MetadataKind::Session, "session/end-seed" | "session/title")
     | (Provider::WorkBuddy, MetadataKind::Session, "ai-title")
     | (Provider::OpenCode | Provider::ZCode, MetadataKind::Configuration, "runtime/bash_shell_selection") => true,
-    (
-      Provider::Codex,
-      MetadataKind::Context,
-      "event_msg.item_started.AgentMessage"
-      | "event_msg.item_completed.AgentMessage"
-      | "event_msg.item_started.SubAgentActivity",
-    ) => !native_has_content(&event.native, false),
+    _ if metadata_needs_body(event) => !native_has_content(&event.native, false),
     _ => false,
   }
 }

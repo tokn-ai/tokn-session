@@ -203,5 +203,57 @@ fn bounded_text(value: &str, budget: usize) -> String {
   result
 }
 
+/// Coalesce fragments before looking up the bound viewer keys. A reconnect
+/// may retire a binding between receipt and delivery, so resolve only against
+/// the exact runtime instance at flush time.
+#[derive(Default)]
+pub(crate) struct PendingOutputs {
+  scopes: std::collections::BTreeSet<Scope>,
+  reset: bool,
+}
+
+impl PendingOutputs {
+  pub fn is_empty(&self) -> bool {
+    !self.reset && self.scopes.is_empty()
+  }
+
+  pub fn invalidate_all(&mut self) {
+    self.reset = true;
+    self.scopes.clear();
+  }
+
+  pub fn mark(&mut self, event: &RuntimeEvent) {
+    if self.reset {
+      return;
+    }
+    if let Some(id) = &event.session_id
+      && !matches!(event.kind, RuntimeEventKind::Disconnected { .. })
+    {
+      self
+        .scopes
+        .insert((event.runtime_id.clone(), event.instance_id.clone(), id.clone()));
+      if self.scopes.len() <= MAX_SESSIONS {
+        return;
+      }
+    }
+    self.invalidate_all();
+  }
+
+  pub fn drain(&mut self, mut resolve: impl FnMut(&str, &str, &str) -> Vec<String>) -> Vec<Option<String>> {
+    let pending = std::mem::take(self);
+    if pending.reset {
+      return vec![None];
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for (runtime, instance, session) in pending.scopes {
+      keys.extend(resolve(&runtime, &instance, &session));
+      if keys.len() > MAX_SESSIONS {
+        return vec![None];
+      }
+    }
+    keys.into_iter().map(Some).collect()
+  }
+}
+
 #[cfg(test)]
 mod tests;

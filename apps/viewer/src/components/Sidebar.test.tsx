@@ -24,9 +24,6 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     agent_nickname: null,
     agent_role: null,
     child_count: 0,
-    message_count: null,
-    event_count: null,
-    history_status: null,
     has_unread: false,
     ...overrides,
   };
@@ -559,21 +556,18 @@ describe("Sidebar unread activity", () => {
     expect(dot).toHaveTextContent("New reply");
   });
 
-  it("counts only the parent’s own replies even when an older server reports descendant attention", () => {
-    renderSidebar([session({ title: "Parent", has_unread: true, unread_final_count: 1,
-      has_unread_descendant: true, unread_descendant_count: 2 })]);
+  it("counts only the parent’s own replies when it has child sessions", () => {
+    renderSidebar([session({ title: "Parent", has_unread: true, unread_final_count: 1, child_count: 2 })]);
     expect(screen.getByRole("img", { name: "1 unread final reply" })).toHaveTextContent("New reply");
     expect(screen.queryByRole("img", { name: /3 unread/ })).not.toBeInTheDocument();
   });
 
-  it("ignores legacy descendant counts on a parent while showing the child’s own unread replies", () => {
+  it("shows a child’s own unread replies on its row only", () => {
     const parent = session({
       session_key: "codex:parent",
       session_id: "parent-0000",
       title: "Root task",
       child_count: 1,
-      has_unread_descendant: true,
-      unread_descendant_count: 2,
     });
     const child = session({
       session_key: "codex:child",

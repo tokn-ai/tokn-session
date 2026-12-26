@@ -104,7 +104,9 @@ fn custom_messages_have_extension_provenance_and_visibility_not_a_human_role() {
     assert_eq!(event.text, "extension content");
     assert_eq!(event.images.len(), 1);
     assert_eq!(event.images[0].mime_type.as_deref(), Some("image/png"));
-    assert!(matches!(&event.images[0].source, tokn_session_core::MessageImageSource::Base64 { data } if data == "abc"));
+    assert!(
+      matches!(&event.images[0].source, tokn_session_core::RecordedImageSource::Base64 { data } if data == "abc")
+    );
     let provenance = event.provenance.as_ref().unwrap();
     assert_eq!(provenance.display, Some(display));
     assert_eq!(provenance.source["custom_type"], "plugin/status");
@@ -163,11 +165,14 @@ fn compaction_is_a_context_checkpoint_not_a_reply() {
 #[test]
 fn compaction_fixture_preserves_the_earlier_conversation() {
   let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compaction.jsonl");
-  let session = tokn_session_pi::PiSessionSource::new(None)
-    .load_session_path(&path)
-    .unwrap();
-  assert!(matches!(&session.events[1], AgentEvent::Message(e) if e.text == "Keep this conversation visible."));
-  assert!(matches!(&session.events[2], AgentEvent::Compaction(e) if e.compaction_id.as_deref() == Some("compact-1")));
+  let mut normalizer = PiNormalizer::new();
+  let events = std::fs::read_to_string(path)
+    .unwrap()
+    .lines()
+    .flat_map(|line| normalizer.normalize(serde_json::from_str(line).unwrap()))
+    .collect::<Vec<_>>();
+  assert!(matches!(&events[1], AgentEvent::Message(e) if e.text == "Keep this conversation visible."));
+  assert!(matches!(&events[2], AgentEvent::Compaction(e) if e.compaction_id.as_deref() == Some("compact-1")));
 }
 
 #[test]

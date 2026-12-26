@@ -16,6 +16,23 @@ struct RelatedSession {
 }
 
 impl ActivityTargets {
+  /// All inputs to navigation, in stable order. The current session can
+  /// make a path ambiguous, but its own changing preview is never a target.
+  pub(super) fn signature(&self) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    let mut entries = self.related.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(id, _)| *id);
+    for (id, session) in entries {
+      let target = (self.current_session_id.as_ref() != Some(id)).then_some(&session.summary);
+      serde_json::to_writer(
+        &mut digest,
+        &(id, &session.agent_path, self.direct_children.contains_key(id), target),
+      )
+      .expect("session summaries serialize");
+    }
+    digest.finalize().into()
+  }
+
   pub(super) fn sender(&self, activity: &AgentActivity) -> Option<SessionSummary> {
     activity.communication.as_ref()?;
     let path = activity.actor_agent_path.as_deref();
@@ -49,9 +66,14 @@ impl ViewerService {
   /// Resolve identities only inside this canonical session's relation tree.
   /// Identical agent paths in other root tasks are unrelated; duplicate paths
   /// inside this tree remain ambiguous unless an explicit session ID agrees.
+  #[cfg(test)]
   pub(super) fn delegation_targets_for_parent(&self, locator: &SessionLocator) -> ActivityTargets {
-    let Ok(Some(inventory)) = self.indexed_session_inventory(locator.provider) else {
-      return ActivityTargets::default();
+    self.read_delegation_targets(locator).unwrap_or_default()
+  }
+
+  pub(super) fn read_delegation_targets(&self, locator: &SessionLocator) -> Result<ActivityTargets, String> {
+    let Some(inventory) = self.indexed_session_inventory(locator.provider)? else {
+      return Ok(ActivityTargets::default());
     };
     let mut ignored_errors = Vec::new();
     let relations = session_relation_index(locator.provider, inventory.headers, &mut ignored_errors);
@@ -61,7 +83,7 @@ impl ViewerService {
       .iter()
       .position(|header| locator_for_header(locator.provider, header) == *locator)
     else {
-      return ActivityTargets::default();
+      return Ok(ActivityTargets::default());
     };
     let tree_root = relation_root(&relations.parent_indices, current);
     let mut targets = ActivityTargets {
@@ -94,7 +116,7 @@ impl ViewerService {
         .related
         .insert(summary.session_id.clone(), RelatedSession { agent_path, summary });
     }
-    targets
+    Ok(targets)
   }
 }
 

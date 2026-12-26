@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { toolOutputImages } from "./toolOutputImages";
-import type { EventDetail, EventSummary } from "./types";
+import type { EventDetail, TimelineItem } from "./types";
 const image = { image_id: "image", mime_type: "image/png", name: null, availability: "available" as const };
-const event = { event_key: "operation", type: "tool_call", is_hidden: false } as EventSummary;
+const event = { event_key: "operation", type: "tool_call", is_hidden: false } as TimelineItem;
 const detail: EventDetail = { event_key: "operation", is_hidden: false, native: null, tool_output: null, event: { type: "tool_operation", images: [image] } };
 describe("typed tool output image metadata", () => {
   it("accepts only complete display metadata and does not treat raw image data as a resource", () => {

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionIndexProgress, SourceError } from "../lib/types";
 import { PROVIDERS } from "../lib/types";
+import { detailBacklog, discoveryProgress } from "../lib/discoveryProgress";
 import { StatusBar } from "./StatusBar";
 
 afterEach(cleanup);
@@ -33,6 +34,34 @@ function progress(overrides: Partial<SessionIndexProgress> = {}): SessionIndexPr
     ...overrides,
   };
 }
+
+describe("discovery progress", () => {
+  it("keeps cumulative counts visible between batches and hides the bar for ordinary writes", () => {
+    const p = progress({ activity: "body", is_refreshing: true });
+    p.body.pending_jobs = 11;
+    p.body.providers = [
+      { provider: "codex", in_progress: true, completed_jobs: 5, total_jobs: 16, pending_jobs: 11, failed_jobs: 0 },
+      { provider: "pi", in_progress: false, completed_jobs: 3, total_jobs: 3, pending_jobs: 0, failed_jobs: 0 },
+    ];
+    expect(detailBacklog(p)?.detail).toBe("8 of 19 sessions checked");
+    p.body.pending_jobs = p.body.batch_size;
+    expect(detailBacklog(p)).toBeNull();
+  });
+
+  it("keeps the verified count separate from the directory walk and metadata pass", () => {
+    const p = progress({ activity: "catalog", is_refreshing: true });
+    p.catalog.active_provider = "codex";
+    p.catalog.discovery = { total_files: null, checked_files: 0, available_sessions: 12 };
+    expect(discoveryProgress(p)).toMatchObject({ label: "12 Codex sessions available", detail: "Finding files" });
+    p.catalog.discovery.total_files = 96;
+    p.catalog.discovery.checked_files = 19;
+    expect(discoveryProgress(p)?.detail).toBe("19 of 96 files checked");
+    p.catalog.discovery.checked_files = 96;
+    expect(discoveryProgress(p)?.detail).toBe("Verifying sessions and projects");
+    p.catalog.active_provider = null;
+    expect(discoveryProgress(p)).toBeNull();
+  });
+});
 
 function renderStatusBar(
   progressValue: SessionIndexProgress | null = progress(),
@@ -123,6 +152,7 @@ describe("StatusBar", () => {
         pending_jobs: 3,
         providers: [{
           provider: "opencode",
+          in_progress: false,
           pending_jobs: 3,
           failed_jobs: 0,
           completed_jobs: 0,
@@ -183,7 +213,7 @@ describe("StatusBar", () => {
     expect(screen.getByText("Finding sessions · 0 / 1 providers")).toBeInTheDocument();
   });
 
-  it("shows per-provider detail progress and only marks the active provider as loading", () => {
+  it("distinguishes providers that started, are queued or have completed", () => {
     renderStatusBar(progress({
       activity: "body",
       is_refreshing: true,
@@ -194,6 +224,7 @@ describe("StatusBar", () => {
         providers: [
           {
             provider: "codex",
+            in_progress: true,
             pending_jobs: 182,
             failed_jobs: 0,
             completed_jobs: 10,
@@ -201,6 +232,7 @@ describe("StatusBar", () => {
           },
           {
             provider: "pi",
+            in_progress: false,
             pending_jobs: 37,
             failed_jobs: 0,
             completed_jobs: 0,
@@ -208,6 +240,7 @@ describe("StatusBar", () => {
           },
           {
             provider: "opencode",
+            in_progress: false,
             pending_jobs: 0,
             failed_jobs: 0,
             completed_jobs: 4,
@@ -226,6 +259,40 @@ describe("StatusBar", () => {
     expect(screen.getByText("Pi").closest("li")).toHaveAttribute("data-tone", "neutral");
   });
 
+  it("keeps the import and announcement stable across commits, provider switches and live checks", () => {
+    const p = progress({ activity: "body", is_refreshing: true });
+    p.body.pending_jobs = 16;
+    p.body.providers = [
+      { provider: "codex", in_progress: true, completed_jobs: 8, total_jobs: 20, pending_jobs: 12, failed_jobs: 0 },
+      { provider: "pi", in_progress: true, completed_jobs: 2, total_jobs: 6, pending_jobs: 4, failed_jobs: 0 },
+    ];
+    const bar = (value: SessionIndexProgress) => <StatusBar progress={value} is_loading={false} error={null}
+      source_errors={[]} is_retrying={false} on_retry={vi.fn()} />;
+    const { rerender } = render(bar(p));
+    fireEvent.click(screen.getByRole("button", { name: /open notifications/i }));
+    const announcement = screen.getByRole("status");
+    expect(announcement).toHaveTextContent("Loading session details started.");
+    for (const next of [
+      p,
+      { ...p, body: { ...p.body, active_provider: "pi" as const } },
+      { ...p, activity: "catalog" as const, catalog: { ...p.catalog, scope: "targeted" as const, active_provider: "codex" as const } },
+      { ...p, body: { ...p.body, active_provider: "codex" as const } },
+    ]) {
+      rerender(bar(next));
+      expect(screen.getByText("Loading details · 8 / 20")).toBeInTheDocument();
+      expect(screen.getByText("Loading details · 2 / 6")).toBeInTheDocument();
+      expect(screen.getByText("10 / 26")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Session details · 10 \/ 26/ })).toBeInTheDocument();
+      expect(screen.getByRole("status")).toBe(announcement);
+      expect(screen.queryByText(/queued/i)).not.toBeInTheDocument();
+    }
+    rerender(bar({ ...p, activity: "waiting_for_files", is_refreshing: false }));
+    expect(screen.getByText("Waiting for files · 8 / 20")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for saved sessions to finish writing.");
+    expect(document.querySelector(".status-bar__spinner")).not.toBeInTheDocument();
+    expect(screen.queryByText(/retry scheduled/i)).not.toBeInTheDocument();
+  });
+
   it("keeps an active provider's detail progress visible after an earlier job fails", () => {
     renderStatusBar(progress({
       activity: "body",
@@ -237,6 +304,7 @@ describe("StatusBar", () => {
         failed_jobs: 1,
         providers: [{
           provider: "codex",
+          in_progress: true,
           pending_jobs: 182,
           failed_jobs: 1,
           completed_jobs: 10,
@@ -289,7 +357,7 @@ describe("StatusBar", () => {
       },
     }));
 
-    expect(screen.getByText("Details queued · 2 remaining")).toBeInTheDocument();
+    expect(screen.getByText("Session index refresh scheduled")).toBeInTheDocument();
     expect(document.querySelector(".status-bar__spinner")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /open notifications/i }));
     fireEvent.click(screen.getByRole("button", { name: "Retry indexing" }));

@@ -80,34 +80,7 @@ pub struct SessionImage {
   pub height: u32,
 }
 
-/// UTF-16 offsets of one complete Markdown image node in canonical message text.
-/// JavaScript uses these host-derived ranges to bind inline images without paths.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MarkdownImageRange {
-  pub start: usize,
-  pub end: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MessageImageSummary {
-  pub image_id: String,
-  /// Exact source record owning this resource when its card is assembled
-  /// from several tool events. Absent for ordinary message/raw source rows.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub source_event_key: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub markdown_range: Option<MarkdownImageRange>,
-  pub mime_type: Option<String>,
-  pub name: Option<String>,
-  pub availability: ImageAvailability,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageAvailability {
-  Available,
-  Unavailable,
-}
+pub use tokn_session_service::model::images::{ImageAvailability, MarkdownImageRange, MessageImageSummary};
 
 /// Validated, immutable host bytes. Paths never come from input clients.
 #[derive(Clone, Debug)]
@@ -515,14 +488,14 @@ pub(crate) fn image_response(bytes: Vec<u8>, variant: ImageVariant) -> Result<Se
   })
 }
 
-pub(crate) fn read_source(image: &tokn_session_core::MessageImage) -> Result<Vec<u8>, String> {
-  use tokn_session_core::MessageImageSource;
+pub(crate) fn read_source(image: &tokn_session_core::RecordedImage) -> Result<Vec<u8>, String> {
+  use tokn_session_core::RecordedImageSource;
   match &image.source {
-    MessageImageSource::DataUrl { url } => read_data_url(url),
-    MessageImageSource::Base64 { data } => decode_base64(data),
-    MessageImageSource::LocalFile { path } if path.is_absolute() => read_file(path),
-    MessageImageSource::LocalFile { .. } => Err("Relative image paths are unavailable".into()),
-    MessageImageSource::Unavailable { .. } => Err("This image reference is unavailable on the session host".into()),
+    RecordedImageSource::DataUrl { url } => read_data_url(url),
+    RecordedImageSource::Base64 { data } => decode_base64(data),
+    RecordedImageSource::LocalFile { path } if path.is_absolute() => read_file(path),
+    RecordedImageSource::LocalFile { .. } => Err("Relative image paths are unavailable".into()),
+    RecordedImageSource::Unavailable { .. } => Err("This image reference is unavailable on the session host".into()),
   }
 }
 

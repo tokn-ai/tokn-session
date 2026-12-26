@@ -491,10 +491,9 @@ async fn read_qoder_history(client: &Client) -> TestResult<(Session, String)> {
   let session = client.session_by_key(entry.session_key.clone());
   assert!(
     session
-      .history(None, 8)
+      .read_window(tokn_session_sdk::viewer::UpdateLevel::Messages, None)
       .await?
-      .events
-      .iter()
+      .timeline()
       .any(|event| event.role.as_deref() == Some("user") && event.summary.contains(QODER_MESSAGE))
   );
   Ok((session, entry.session_key))

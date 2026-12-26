@@ -301,12 +301,12 @@ impl ViewerRepository for RuntimeCodexRepository {
     Ok(self.header.clone())
   }
 
-  fn load_activity(&self, locator: &SessionLocator) -> Result<Activity, String> {
+  fn load_activity(&self, locator: &SessionLocator, header: &SessionHeader) -> Result<Activity, String> {
     self.activity_calls.fetch_add(1, Ordering::SeqCst);
-    self.native.load_activity(locator)
+    self.native.load_activity(locator, header)
   }
 
-  fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+  fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
     self.full_load_calls.fetch_add(1, Ordering::SeqCst);
     Err("background-only runtime test must never open a conversation history".into())
   }
@@ -322,7 +322,7 @@ async fn runtime_preview(
       let event = events.recv().await.unwrap();
       observed.push(json!({"event":event.event,"preview":event.payload["latest_assistant_message"]["preview"],"error":event.payload["worker_error"]}));
       if event.event == "background-session-updated" && event.payload["latest_assistant_message"]["preview"] == preview {
-        break event.payload;
+        break std::sync::Arc::unwrap_or_clone(event.payload);
       }
     }
   }).await.unwrap_or_else(|_| panic!("missing compact runtime preview {preview:?}; observed {observed:?}"))
@@ -381,13 +381,18 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
   }
   file.flush().unwrap();
   drop(file);
-  // Drive the same typed changed-source hint as Relay. Platform watcher
-  // delivery is covered separately, so this pipeline test stays deterministic.
+  // Queue the same targeted refresh used after a provider write.
   runtime
     .service
-    .relay
-    .index_wakes
-    .send((ViewerProvider::Codex, path.clone()))
+    .index_retry_sender
+    .lock()
+    .unwrap()
+    .as_ref()
+    .unwrap()
+    .send(SessionIndexWake::ChangedFiles(BTreeMap::from([(
+      ViewerProvider::Codex,
+      BTreeSet::from([path.clone()]),
+    )])))
     .unwrap();
   let update = runtime_preview(&mut events, "Inspecting workspace").await;
   assert_eq!(update["session_key"], key);
@@ -403,13 +408,18 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
   .unwrap();
   file.flush().unwrap();
   drop(file);
-  // Drive the same typed changed-source hint as Relay. Platform watcher
-  // delivery is covered separately, so this pipeline test stays deterministic.
+  // Queue the same targeted refresh used after a provider write.
   runtime
     .service
-    .relay
-    .index_wakes
-    .send((ViewerProvider::Codex, path.clone()))
+    .index_retry_sender
+    .lock()
+    .unwrap()
+    .as_ref()
+    .unwrap()
+    .send(SessionIndexWake::ChangedFiles(BTreeMap::from([(
+      ViewerProvider::Codex,
+      BTreeSet::from([path.clone()]),
+    )])))
     .unwrap();
   runtime_preview(&mut events, "Inspecting workspace.").await;
   assert!(repository.activity_calls.load(Ordering::SeqCst) > before_append);
@@ -417,13 +427,18 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
   write!(file, "{}", row(json!({"type":"response_item","payload":{"type":"message","id":"progress","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final result\nLonger explanation stays in the source."}]}}))).unwrap();
   file.flush().unwrap();
   drop(file);
-  // Drive the same typed changed-source hint as Relay. Platform watcher
-  // delivery is covered separately, so this pipeline test stays deterministic.
+  // Queue the same targeted refresh used after a provider write.
   runtime
     .service
-    .relay
-    .index_wakes
-    .send((ViewerProvider::Codex, path.clone()))
+    .index_retry_sender
+    .lock()
+    .unwrap()
+    .as_ref()
+    .unwrap()
+    .send(SessionIndexWake::ChangedFiles(BTreeMap::from([(
+      ViewerProvider::Codex,
+      BTreeSet::from([path.clone()]),
+    )])))
     .unwrap();
   let final_update = runtime_preview(&mut events, "Final result").await;
   assert_eq!(final_update["latest_assistant_message"]["delivery"], "final");

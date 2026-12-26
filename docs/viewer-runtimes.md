@@ -16,10 +16,9 @@ environment variables, prompts, and private credentials are not inventory data.
 
 ## Listed runtimes
 
-- **Session reader / Relay:** the native indexed reader runs inside the local daemon,
-  including Automatic mode. It is not a process per provider. Legacy unindexed
-  Automatic embeddings may own a bundled Relay child. An explicitly external
-  Relay is shown without process restart controls.
+- **Session reader / Relay** runs inside the daemon in Automatic mode.
+  Restarting the reader preserves displayed windows while the service
+  reattaches. External Relay processes have no restart controls here.
 - **Hub hosting:** the Desktop connector restarts with its existing hosting
   configuration and identity. It connects to the daemon’s dedicated hosted API.
   Known background API/connector services remain external and read-only in this view.

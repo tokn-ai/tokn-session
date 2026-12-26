@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { MessageSource } from "./useMessageBody";
 import { translateMarkdown } from "./markdownTranslation";
 import { NativeTranslationError, normalizeTranslationFailure, type TranslationEngine, type TranslationJob, type TranslationProgress } from "./translationEngine";
-import type { EventSummary, TranslationRecovery } from "./types";
+import type { TimelineItem, TranslationRecovery } from "./types";
 
 interface TranslationState {
   source: MessageSource;
@@ -18,7 +18,7 @@ interface TranslationState {
 }
 
 /** Results belong to the source text, never just its reusable event index. */
-export function useMessageTranslation(event: EventSummary, source: MessageSource, sessionKey?: string, engine?: TranslationEngine | null) {
+export function useMessageTranslation(event: TimelineItem, source: MessageSource, sessionKey?: string, engine?: TranslationEngine | null) {
   const currentSource = useRef(source);
   currentSource.current = source;
   const currentEngine = useRef(engine);

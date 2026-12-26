@@ -59,7 +59,7 @@ impl ViewerRepository for CatalogRepository {
       .ok_or_else(|| "The requested source is not readable".into())
   }
 
-  fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+  fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
     self.body_reads.fetch_add(1, Ordering::SeqCst);
     Err("Folder discovery must not read message bodies".into())
   }
@@ -418,11 +418,7 @@ fn legacy_cached_paths_are_verified_before_registration_and_preserve_spaces() {
         vec![],
       ),
       SourceReplacement::new(
-        SourceState::new(
-          key.source_key(),
-          completed_body_cursor(&source_cursor(provider, &session.path).unwrap()),
-          0,
-        ),
+        SourceState::new(key.source_key(), source_cursor(provider, &session.path).unwrap(), 0),
         vec![cached],
       ),
     ])

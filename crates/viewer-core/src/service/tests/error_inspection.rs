@@ -18,8 +18,8 @@ fn write_jsonl(path: &Path, records: &[Value]) {
   .unwrap();
 }
 
-fn inspection_request(locator: &SessionLocator, index: usize) -> LoadEventDetailRequest {
-  LoadEventDetailRequest {
+fn inspection_request(locator: &SessionLocator, index: usize) -> SessionItemRequest {
+  SessionItemRequest {
     session_key: encode_session_key(locator).unwrap(),
     event_key: encode_event_key(index),
   }
@@ -103,8 +103,8 @@ fn error_history(provider: ViewerProvider) -> (tempfile::TempDir, SessionLocator
   (directory, locator, expected)
 }
 
-#[test]
-fn error_inspection_uses_each_provider_record_without_optional_native_loading() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn error_inspection_uses_each_provider_record_without_optional_native_loading() {
   for provider in [
     ViewerProvider::Codex,
     ViewerProvider::Pi,
@@ -114,9 +114,9 @@ fn error_inspection_uses_each_provider_record_without_optional_native_loading() 
     ViewerProvider::Dsh,
   ] {
     let (_directory, locator, expected) = error_history(provider);
-    let service = ViewerService::new(Arc::new(NativeRepository::default()));
+    let service = indexed_reader(&locator);
     assert!(!service.relay.status().settings.include_native);
-    assert!(!service.relay.covers(provider));
+    assert!(service.relay.covers(provider));
     let loaded = service.load_verified(&locator).unwrap();
     let indices = loaded
       .events
@@ -126,16 +126,24 @@ fn error_inspection_uses_each_provider_record_without_optional_native_loading() 
       .collect::<Vec<_>>();
     assert_eq!(indices.len(), expected.len(), "{provider:?}");
     for (index, native) in indices.into_iter().zip(expected) {
-      let detail = service
-        .inspect_session_event(inspection_request(&locator, index))
-        .unwrap();
-      assert_eq!(detail.event_key, encode_event_key(index));
+      let mut request = inspection_request(&locator, index);
+      assert!(
+        service
+          .inspect_session_event(inspection_request(&locator, index))
+          .is_err(),
+        "unscoped keys cannot address a live generation"
+      );
+      request.event_key = service.window_identity(&locator, &loaded).unwrap().event_key(index);
+      let expected_key = request.event_key.clone();
+      let detail = service.inspect_session_event(request).unwrap();
+      assert_eq!(detail.event_key, expected_key);
       assert_eq!(detail.event["type"], "error");
       assert_eq!(detail.event["message"], "Connection error.");
       assert!(detail.event.get("native").is_none());
       assert_eq!(detail.native, Some(native), "{provider:?}");
       assert!(!detail.is_hidden);
     }
+    service.relay.shutdown().await;
   }
 }
 
@@ -164,7 +172,7 @@ fn legacy_error_without_native_never_borrows_an_adjacent_diagnostic() {
     diagnostic("unrelated-after"),
   ]));
   let detail = service
-    .inspect_session_event(LoadEventDetailRequest {
+    .inspect_session_event(SessionItemRequest {
       session_key: key_for("fixture"),
       event_key: encode_event_key(1),
     })
@@ -184,7 +192,7 @@ fn oversized_error_native_keeps_the_existing_inspector_bound() {
     timestamp: None,
   })]));
   let detail = service
-    .inspect_session_event(LoadEventDetailRequest {
+    .inspect_session_event(SessionItemRequest {
       session_key: key_for("fixture"),
       event_key: encode_event_key(0),
     })
@@ -203,7 +211,7 @@ fn oversized_error_native_keeps_the_existing_inspector_bound() {
 #[tokio::test]
 async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
   use std::{io::Write, time::Duration};
-  use tokn_session_relay::{ProviderRoot, RelayConfig};
+  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   for include_native in [false, true] {
     let directory = tempfile::tempdir().unwrap();
@@ -219,10 +227,10 @@ async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, directory.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, directory.path().into())]);
     config.include_native = include_native;
     config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -280,7 +288,8 @@ async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
     assert!(service.relay.follow_error(&locator).is_none());
     let inspect = |index| {
       let service = service.clone();
-      let request = inspection_request(&locator, index);
+      let mut request = inspection_request(&locator, index);
+      request.event_key = service.window_identity(&locator, &initial).unwrap().event_key(index);
       async move {
         tokio::task::spawn_blocking(move || service.inspect_session_event(request))
           .await

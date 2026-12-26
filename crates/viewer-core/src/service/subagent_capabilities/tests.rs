@@ -1,4 +1,5 @@
 use super::*;
+use crate::repository::Fixture;
 use crate::{
   model::encode_session_key,
   repository::ViewerRepository,
@@ -9,7 +10,7 @@ use crate::{
 };
 use std::{path::Path, sync::Arc};
 use tokn_interaction_core::{Capabilities, ErrorKind, ExecutionState, RuntimeDescriptor, SessionState};
-use tokn_session_core::{LoadedSession, SessionHeader};
+use tokn_session_core::SessionHeader;
 use uuid::Uuid;
 
 use SessionControlAvailability::Available;
@@ -30,7 +31,7 @@ impl ViewerRepository for Headers {
       .ok_or_else(|| "The fixture history is missing".into())
   }
 
-  fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+  fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
     panic!("Support discovery only needs history metadata")
   }
 }
@@ -244,7 +245,24 @@ async fn opencode_support_accepts_current_nested_sessions_and_reports_legacy_as_
     live_controls(&discover(&service, &legacy_key).await.unwrap()),
     [Unsupported; 3]
   );
+  let control = crate::session_supervisor::SessionControlRequest {
+    session_key: legacy_key.clone(),
+  };
+  let status = service.get_session_control(control.clone()).await.unwrap();
+  assert_eq!(status.session_key, legacy_key);
+  assert!(!status.available && !status.can_select && !status.can_cancel);
+  assert!(status.message.contains("read-only"));
+  assert!(status.instance_id.is_none() && status.runtime_id.is_none());
+  let interactions = crate::interactions::SessionInteractionsRequest {
+    session_key: legacy_key.clone(),
+  };
+  let pending = service.list_session_interactions(interactions.clone()).await.unwrap();
+  assert!(pending.interactions.is_empty() && pending.runtime_id.is_none());
+  assert!(service.list_sdk_session_interactions(interactions).await.is_err());
+  assert!(service.control_target(legacy_key.clone()).await.is_err());
+  assert!(service.resolve_input_target(&legacy_key).is_err());
   std::fs::remove_file(path).unwrap();
+  assert!(service.get_session_control(control).await.is_err());
   assert_eq!(
     discover(&service, &legacy_key).await.unwrap_err().kind,
     ErrorKind::Unavailable

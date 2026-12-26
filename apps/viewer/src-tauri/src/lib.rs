@@ -20,8 +20,6 @@ mod translation;
 #[cfg(desktop)]
 use tauri::Manager;
 #[cfg(desktop)]
-pub use tokn_session_relay::stdio as relay_child;
-#[cfg(desktop)]
 pub use tokn_viewer_core::{model, relay, service};
 
 #[cfg(desktop)]
@@ -107,15 +105,12 @@ pub fn run() {
       commands::local::list_session_children,
       commands::local::subscribe_background_updates,
       commands::local::renew_background_subscriptions,
-      commands::local::load_event_page,
       commands::local::open_session,
       commands::local::release_session,
       commands::local::load_session_details,
       commands::local::inspect_session_event,
       commands::local::renew_session_subscriptions,
       commands::local::update_session_view,
-      commands::local::load_event_detail,
-      commands::local::load_trajectory_event_page,
       commands::local::acknowledge_session_attention,
       commands::local::get_session_index_progress,
       commands::local::retry_session_index,

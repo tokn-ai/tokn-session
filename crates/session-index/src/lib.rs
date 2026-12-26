@@ -21,6 +21,7 @@ mod project_aliases;
 mod project_discovery;
 mod projects;
 mod registered_projects;
+mod relations;
 pub use project_discovery::{
   ProjectDiscoveryCheckpoint, ProjectDiscoveryState, ProjectFolderObservation, ProjectFolderRecord, ProjectOrigin,
 };
@@ -428,6 +429,59 @@ struct Migration {
   sql: &'static str,
 }
 
+const MIGRATION_014: &str = r#"
+CREATE INDEX sessions_by_parent_identity
+  ON sessions(parent_session_id, present, session_id, source_id)
+  WHERE parent_session_id IS NOT NULL AND present = 1;
+CREATE INDEX sessions_pending_body
+  ON sessions(source_id, session_id)
+  WHERE present = 1 AND attention_baselined = 0;
+
+-- Each session belongs to one immutable source. Keep both progress counters
+-- in the same transaction as the membership and baseline they describe.
+CREATE TABLE session_progress (
+  provider TEXT PRIMARY KEY,
+  present INTEGER NOT NULL CHECK (present >= 0),
+  pending INTEGER NOT NULL CHECK (pending BETWEEN 0 AND present)
+) WITHOUT ROWID;
+INSERT INTO session_progress(provider, present, pending)
+  SELECT source.provider, COUNT(*), SUM(1 - session.attention_baselined)
+  FROM sessions AS session JOIN sources AS source ON source.id = session.source_id
+  WHERE session.present = 1 GROUP BY source.provider;
+
+CREATE TRIGGER session_progress_insert AFTER INSERT ON sessions
+WHEN NEW.present = 1
+BEGIN
+  INSERT INTO session_progress(provider, present, pending)
+    VALUES ((SELECT provider FROM sources WHERE id = NEW.source_id), 1, 1 - NEW.attention_baselined)
+    ON CONFLICT(provider) DO UPDATE SET
+      present = present + 1, pending = pending + excluded.pending;
+END;
+CREATE TRIGGER session_progress_update AFTER UPDATE OF present, attention_baselined ON sessions
+WHEN OLD.present != NEW.present OR OLD.attention_baselined != NEW.attention_baselined
+BEGIN
+  INSERT INTO session_progress(provider, present, pending)
+    VALUES ((SELECT provider FROM sources WHERE id = NEW.source_id), NEW.present, NEW.present * (1 - NEW.attention_baselined))
+    ON CONFLICT(provider) DO UPDATE SET
+      present = present + excluded.present - OLD.present,
+      pending = pending + excluded.pending - OLD.present * (1 - OLD.attention_baselined);
+END;
+CREATE TRIGGER session_progress_delete AFTER DELETE ON sessions
+WHEN OLD.present = 1
+BEGIN
+  UPDATE session_progress SET present = present - 1, pending = pending - (1 - OLD.attention_baselined)
+  WHERE provider = (SELECT provider FROM sources WHERE id = OLD.source_id);
+END;
+"#;
+
+const MIGRATION_015: &str = r#"
+-- Read only the newest work, with a deterministic order even on ties.
+DROP INDEX sessions_pending_body;
+CREATE INDEX sessions_pending_body
+  ON sessions(updated_at_ms DESC, session_id, source_id)
+  WHERE present = 1 AND attention_baselined = 0;
+"#;
+
 const MIGRATIONS: &[Migration] = &[
   Migration {
     version: 1,
@@ -480,6 +534,14 @@ const MIGRATIONS: &[Migration] = &[
   Migration {
     version: 13,
     sql: MIGRATION_013,
+  },
+  Migration {
+    version: 14,
+    sql: MIGRATION_014,
+  },
+  Migration {
+    version: 15,
+    sql: MIGRATION_015,
   },
 ];
 
@@ -686,6 +748,9 @@ pub enum SourceCursorPrecondition {
   /// Require the current cursor and index generation to exactly match this
   /// checkpoint. `None` requires that the source does not exist in the index.
   Exact(Option<SourceCheckpoint>),
+  /// A watcher discovered one new file. Both its path and its provider's
+  /// session identity must be new, including any previous tombstone.
+  UnseenSession,
 }
 
 impl SourceCursorPrecondition {
@@ -703,6 +768,7 @@ impl SourceCursorPrecondition {
     match self {
       Self::Any => true,
       Self::Exact(expected) => expected.as_ref() == actual,
+      Self::UnseenSession => actual.is_none(),
     }
   }
 }
@@ -898,33 +964,11 @@ impl IndexedSession {
   }
 }
 
-/// A compact count of present sessions whose attention baseline is still
-/// pending for one provider.
-///
-/// The cursor prefix is selected by the caller because body-work staging is
-/// app-specific. This summary deliberately contains no session metadata, so a
-/// status surface can describe outstanding work without materializing or
-/// sorting historical rows.
+/// Transactional progress for one provider. Counts follow present rows,
+/// including shared sources, independent of the provider's opaque cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingSessionBaselineCount {
+pub struct SessionProgress {
   pub provider: String,
-  pub pending_sessions: usize,
-}
-
-/// A compact, per-source snapshot of staged body-baseline work.
-///
-/// The index intentionally leaves cursor interpretation to its caller. A
-/// caller that owns a versioned staged cursor can combine its generation with
-/// `pending_sessions` to recover durable progress across process restarts,
-/// while callers without that convention can conservatively use
-/// `present_sessions - pending_sessions`.
-///
-/// This is grouped by source rather than session, so a status surface can
-/// inspect progress without loading or sorting historical metadata rows.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StagedSessionBaselineSourceCount {
-  pub provider: String,
-  pub source_cursor: String,
   pub present_sessions: usize,
   pub pending_sessions: usize,
 }
@@ -981,22 +1025,7 @@ impl SessionBaselineCompletion {
   }
 }
 
-/// Bounded presentation metadata derived from a successfully loaded session
-/// body.
-///
-/// This is separate from the catalog record because some providers cannot
-/// expose a useful title or first-message preview without reading the session.
-/// A completion only applies while its staged source cursor still matches, so
-/// this data cannot overwrite a newer catalog revision. `None` fields are
-/// intentional and clear a previously body-derived value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SessionPresentation {
-  pub title: Option<String>,
-  pub preview: Option<String>,
-  /// Compact latest-assistant JSON; JSON null clears a known message, while
-  /// SQL NULL denotes an unknown projection. Limited to 4096 characters.
-  pub latest_message: Option<String>,
-}
+pub use tokn_session_engine::SessionPresentation;
 
 /// Body-derived data used to complete one cataloged session baseline.
 ///
@@ -1044,6 +1073,15 @@ impl SessionBaselineCompletionRequest {
 /// a concurrent process fail predictably rather than corrupting cached state.
 pub struct SessionIndex {
   connection: Mutex<Connection>,
+}
+
+/// A process-local comparison token for two reads on the same index.
+/// SQLite tracks writes through this connection and other connections
+/// separately. Neither counter is a persistent revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexRevision {
+  local: u64,
+  external: i64,
 }
 
 impl fmt::Debug for SessionIndex {
@@ -1204,6 +1242,14 @@ impl SessionIndex {
       .map_err(Into::into)
   }
 
+  pub fn revision(&self) -> Result<IndexRevision> {
+    let connection = self.connection()?;
+    Ok(IndexRevision {
+      local: connection.total_changes(),
+      external: connection.pragma_query_value(None, "data_version", |row| row.get(0))?,
+    })
+  }
+
   /// Lists every successfully indexed source for a provider.
   pub fn list_sources(&self, provider: &str) -> Result<Vec<SourceState>> {
     let connection = self.connection()?;
@@ -1291,25 +1337,21 @@ impl SessionIndex {
     Ok(summaries)
   }
 
-  /// Completes the pending attention baseline for exactly one cataloged
-  /// session, without replacing or tombstoning sibling sessions.
-  ///
-  /// `expected_source` must be the staged source state captured by the catalog
-  /// pass. `next_source` must have the same key and a new cursor. The completion
-  /// atomically advances to that cursor so a catalog replacement still guarded
-  /// by the staged cursor cannot regress the completed attention state. The
-  /// completion applies only while the staged cursor still matches and the
-  /// target session remains present with `attention_baselined == false`.
-  /// Callers provide only body-derived attention data; catalog-owned metadata
-  /// remains unchanged. A mismatched or already-completed row returns
-  /// [`SessionBaselineCompletion::Stale`] rather than overwriting newer data.
+  /// Commit one session's baseline against the exact observed source.
+  /// The source generation advances atomically. Its provider cursor and
+  /// sibling sessions stay unchanged. A stale attempt has no side effects.
   pub fn complete_session_baseline(
     &self,
     expected_source: &SourceState,
-    next_source: &SourceState,
+    completed_at_ms: i64,
     request: SessionBaselineCompletionRequest,
   ) -> Result<SessionBaselineCompletion> {
-    validate_session_baseline_completion(expected_source, next_source, &request)?;
+    if request.key.source_key() != expected_source.key {
+      return Err(SessionIndexError::InvalidReplacement(format!(
+        "session {} does not belong to staged source {}/{}",
+        request.key.session_id, expected_source.key.provider, expected_source.key.source_key
+      )));
+    }
 
     let mut connection = self.connection()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1345,9 +1387,9 @@ impl SessionIndex {
       pending.attention_revision
     };
     let committed_source = SourceState {
-      key: next_source.key.clone(),
-      cursor: next_source.cursor.clone(),
-      scanned_at_ms: next_source.scanned_at_ms,
+      key: expected_source.key.clone(),
+      cursor: expected_source.cursor.clone(),
+      scanned_at_ms: completed_at_ms,
       generation: next_source_generation(expected_source.generation)?,
     };
     complete_session_attention_baseline(
@@ -1442,10 +1484,39 @@ impl SessionIndex {
   /// idle polling cost follows the pending queue rather than total history.
   pub fn list_unbaselined_present_sessions(&self) -> Result<Vec<IndexedSession>> {
     let connection = self.connection()?;
-    select_sessions(
-      &connection,
-      "WHERE session.present = 1 AND session.attention_baselined = 0",
-      [],
+    let mut statement = connection.prepare_cached(&pending_sessions_query())?;
+    collect_rows(statement.query_map([], indexed_session_from_row)?)
+  }
+
+  /// Work and its exact source revision come from a single SQLite snapshot.
+  /// The partial index supplies order before LIMIT, even on a cold database.
+  pub fn pending_session_batch(&self, limit: usize, offset: usize) -> Result<Vec<(IndexedSession, SourceState)>> {
+    let connection = self.connection()?;
+    let mut statement = connection.prepare_cached(&pending_batch_query())?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    collect_rows(statement.query_map(params![limit, offset], pending_session_from_row)?)
+  }
+
+  /// Resolve a priority hint against the same durable queue as the ordered
+  /// batch. A completed or removed session is no longer eligible.
+  pub fn pending_session(&self, key: &SessionKey) -> Result<Option<(IndexedSession, SourceState)>> {
+    let connection = self.connection()?;
+    let sql = format!(
+      "SELECT {SESSION_COLUMNS}, source.scanned_at_ms
+       FROM sources AS source
+       INNER JOIN sessions AS session ON session.source_id = source.id
+       WHERE source.provider = ?1 AND source.source_key = ?2 AND session.session_id = ?3
+         AND session.present = 1 AND session.attention_baselined = 0"
+    );
+    let mut statement = connection.prepare_cached(&sql)?;
+    Ok(
+      statement
+        .query_row(
+          params![key.provider, key.source_key, key.session_id],
+          pending_session_from_row,
+        )
+        .optional()?,
     )
   }
 
@@ -1462,103 +1533,22 @@ impl SessionIndex {
     select_sessions(&connection, "WHERE source.provider = ?1", [provider])
   }
 
-  /// Counts present, unbaselined sessions by provider for sources whose
-  /// opaque cursor begins with one of `source_cursor_prefixes`.
-  ///
-  /// This is intentionally a grouped aggregate rather than a session listing:
-  /// callers can initialize a progress indicator without allocating or
-  /// sorting all historical rows. Empty prefixes produce an empty summary.
-  pub fn pending_session_baseline_counts(
-    &self,
-    source_cursor_prefixes: &[&str],
-  ) -> Result<Vec<PendingSessionBaselineCount>> {
-    if source_cursor_prefixes.is_empty() {
-      return Ok(Vec::new());
-    }
-
-    let cursor_matches = source_cursor_prefixes
-      .iter()
-      .enumerate()
-      .map(|(index, _)| {
-        let parameter = index + 1;
-        format!("substr(source.cursor, 1, length(?{parameter})) = ?{parameter}")
-      })
-      .collect::<Vec<_>>()
-      .join(" OR ");
-    let statement = format!(
-      "SELECT source.provider, COUNT(*)
-       FROM sessions AS session
-       INNER JOIN sources AS source ON source.id = session.source_id
-       WHERE session.present = 1
-         AND session.attention_baselined = 0
-         AND ({cursor_matches})
-       GROUP BY source.provider
-       ORDER BY source.provider ASC"
-    );
+  /// Read one small row per active provider without scanning session histories.
+  pub fn session_progress(&self) -> Result<Vec<SessionProgress>> {
     let connection = self.connection()?;
-    let mut statement = connection.prepare(&statement)?;
-    let rows = statement.query_map(params_from_iter(source_cursor_prefixes.iter()), |row| {
-      let pending_sessions = row.get::<_, i64>(1)?;
-      Ok(PendingSessionBaselineCount {
+    let mut statement = connection
+      .prepare_cached("SELECT provider, present, pending FROM session_progress WHERE present > 0 ORDER BY provider")?;
+    collect_rows(statement.query_map([], |row| {
+      let count = |index: usize| {
+        let value = row.get::<_, i64>(index)?;
+        usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+      };
+      Ok(SessionProgress {
         provider: row.get(0)?,
-        pending_sessions: usize::try_from(pending_sessions)
-          .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, pending_sessions))?,
+        present_sessions: count(1)?,
+        pending_sessions: count(2)?,
       })
-    })?;
-    collect_rows(rows)
-  }
-
-  /// Counts present and unbaselined sessions for every staged source whose
-  /// opaque cursor begins with one of `source_cursor_prefixes`.
-  ///
-  /// Unlike [`Self::pending_session_baseline_counts`], this preserves each
-  /// source cursor. The caller owns the cursor schema and can therefore
-  /// recover application-specific cumulative progress without this generic
-  /// index interpreting opaque provider state.
-  pub fn staged_session_baseline_source_counts(
-    &self,
-    source_cursor_prefixes: &[&str],
-  ) -> Result<Vec<StagedSessionBaselineSourceCount>> {
-    if source_cursor_prefixes.is_empty() {
-      return Ok(Vec::new());
-    }
-
-    let cursor_matches = source_cursor_prefixes
-      .iter()
-      .enumerate()
-      .map(|(index, _)| {
-        let parameter = index + 1;
-        format!("substr(source.cursor, 1, length(?{parameter})) = ?{parameter}")
-      })
-      .collect::<Vec<_>>()
-      .join(" OR ");
-    let statement = format!(
-      "SELECT source.provider,
-              source.cursor,
-              COUNT(*),
-              SUM(CASE WHEN session.attention_baselined = 0 THEN 1 ELSE 0 END)
-       FROM sessions AS session
-       INNER JOIN sources AS source ON source.id = session.source_id
-       WHERE session.present = 1
-         AND ({cursor_matches})
-       GROUP BY source.id
-       ORDER BY source.provider ASC, source.source_key ASC"
-    );
-    let connection = self.connection()?;
-    let mut statement = connection.prepare(&statement)?;
-    let rows = statement.query_map(params_from_iter(source_cursor_prefixes.iter()), |row| {
-      let present_sessions = row.get::<_, i64>(2)?;
-      let pending_sessions = row.get::<_, i64>(3)?;
-      Ok(StagedSessionBaselineSourceCount {
-        provider: row.get(0)?,
-        source_cursor: row.get(1)?,
-        present_sessions: usize::try_from(present_sessions)
-          .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, present_sessions))?,
-        pending_sessions: usize::try_from(pending_sessions)
-          .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, pending_sessions))?,
-      })
-    })?;
-    collect_rows(rows)
+    })?)
   }
 
   /// Acknowledges attention only through the revision captured by a successful
@@ -1813,43 +1803,19 @@ fn validate_replacements(replacements: &[SourceReplacement]) -> Result<()> {
   Ok(())
 }
 
-fn validate_session_baseline_completion(
-  expected_source: &SourceState,
-  next_source: &SourceState,
-  request: &SessionBaselineCompletionRequest,
-) -> Result<()> {
-  if request.key.provider != expected_source.key.provider || request.key.source_key != expected_source.key.source_key {
-    return Err(SessionIndexError::InvalidReplacement(format!(
-      "session {} does not belong to staged source {}/{}",
-      request.key.session_id, expected_source.key.provider, expected_source.key.source_key
-    )));
-  }
-  if next_source.key != expected_source.key {
-    return Err(SessionIndexError::InvalidReplacement(format!(
-      "next source {}/{} does not match staged source {}/{}",
-      next_source.key.provider,
-      next_source.key.source_key,
-      expected_source.key.provider,
-      expected_source.key.source_key
-    )));
-  }
-  if next_source.cursor == expected_source.cursor {
-    return Err(SessionIndexError::InvalidReplacement(format!(
-      "next source cursor for {}/{} must advance beyond the staged cursor",
-      expected_source.key.provider, expected_source.key.source_key
-    )));
-  }
-  Ok(())
-}
-
 fn validate_source_cursor_preconditions(
   transaction: &Transaction<'_>,
   replacements: &[SourceReplacement],
 ) -> Result<()> {
+  let mut statement =
+    transaction.prepare_cached("SELECT cursor, generation FROM sources WHERE provider = ?1 AND source_key = ?2")?;
+  let mut additions = HashSet::new();
   for replacement in replacements {
-    let actual = transaction
+    if matches!(replacement.source_cursor_precondition, SourceCursorPrecondition::Any) {
+      continue;
+    }
+    let actual = statement
       .query_row(
-        "SELECT cursor, generation FROM sources WHERE provider = ?1 AND source_key = ?2",
         params![replacement.source.key.provider, replacement.source.key.source_key],
         |row| {
           Ok(SourceCheckpoint {
@@ -1859,13 +1825,48 @@ fn validate_source_cursor_preconditions(
         },
       )
       .optional()?;
-    if !replacement.source_cursor_precondition.is_satisfied_by(actual.as_ref()) {
+    // Check identity under the same write lock as insertion. Two files in
+    // this transaction can also claim the same previously unknown identity.
+    let new_identity = if replacement.source_cursor_precondition == SourceCursorPrecondition::UnseenSession {
+      let [session] = replacement.sessions.as_slice() else {
+        return Err(SessionIndexError::InvalidReplacement(
+          "An unseen file must contain one session".into(),
+        ));
+      };
+      let key = &session.key;
+      additions.insert((&key.provider, &key.session_id))
+        && !transaction
+          .prepare_cached(
+            "SELECT EXISTS(
+             SELECT 1 FROM sessions AS session INDEXED BY sessions_by_identity
+             INNER JOIN sources AS source ON source.id = session.source_id
+             WHERE session.session_id = ?1 AND source.provider = ?2
+           )",
+          )?
+          .query_row(params![key.session_id, key.provider], |row| row.get::<_, bool>(0))?
+    } else {
+      true
+    };
+    if !new_identity || !replacement.source_cursor_precondition.is_satisfied_by(actual.as_ref()) {
       return Err(SessionIndexError::SourceCursorConflict {
         source: replacement.source.key.clone(),
         expected: replacement.source_cursor_precondition.clone(),
         actual,
       });
     }
+  }
+  if !additions.is_empty()
+    && replacements.iter().any(|replacement| {
+      replacement.source_cursor_precondition != SourceCursorPrecondition::UnseenSession
+        && replacement
+          .sessions
+          .iter()
+          .any(|session| additions.contains(&(&session.key.provider, &session.key.session_id)))
+    })
+  {
+    return Err(SessionIndexError::InvalidReplacement(
+      "An unseen identity occurs in another replacement".into(),
+    ));
   }
   Ok(())
 }
@@ -1875,8 +1876,8 @@ fn replace_source_in_transaction(
   replacement: &SourceReplacement,
 ) -> Result<ReplaceSummary> {
   let existing_source = transaction
+    .prepare_cached("SELECT id, generation FROM sources WHERE provider = ?1 AND source_key = ?2")?
     .query_row(
-      "SELECT id, generation FROM sources WHERE provider = ?1 AND source_key = ?2",
       params![replacement.source.key.provider, replacement.source.key.source_key],
       |row| {
         Ok(ExistingSource {
@@ -1888,6 +1889,7 @@ fn replace_source_in_transaction(
     .optional()?;
 
   let baseline_established = replacement.attention_mode == AttentionMode::Baseline;
+  let new_source = existing_source.is_none();
   let source_id = match existing_source {
     Some(source) => {
       transaction.execute(
@@ -1908,23 +1910,27 @@ fn replace_source_in_transaction(
       source.id
     }
     None => {
-      transaction.execute(
-        "INSERT INTO sources(
+      transaction
+        .prepare_cached(
+          "INSERT INTO sources(
            provider, source_key, cursor, scanned_at_ms, created_at_ms, updated_at_ms, generation
          ) VALUES(?1, ?2, ?3, ?4, ?4, ?4, 1)",
-        params![
+        )?
+        .execute(params![
           replacement.source.key.provider,
           replacement.source.key.source_key,
           replacement.source.cursor,
           replacement.source.scanned_at_ms,
-        ],
-      )?;
+        ])?;
       transaction.last_insert_rowid()
     }
   };
 
-  let previously_present = {
-    let mut statement = transaction.prepare("SELECT session_id FROM sessions WHERE source_id = ?1 AND present = 1")?;
+  let previously_present = if new_source {
+    HashSet::new()
+  } else {
+    let mut statement =
+      transaction.prepare_cached("SELECT session_id FROM sessions WHERE source_id = ?1 AND present = 1")?;
     let rows = statement.query_map(params![source_id], |row| row.get::<_, String>(0))?;
     collect_rows(rows)?.into_iter().collect::<HashSet<_>>()
   };
@@ -1941,10 +1947,11 @@ fn replace_source_in_transaction(
   // Marking before upsert keeps the tombstone statement simple. The surrounding
   // transaction means readers observe either the old complete inventory or the
   // new complete inventory, never this temporary state.
-  transaction.execute(
-    "UPDATE sessions SET present = 0, indexed_at_ms = ?2 WHERE source_id = ?1 AND present = 1",
-    params![source_id, replacement.source.scanned_at_ms],
-  )?;
+  if tombstoned != 0 {
+    transaction
+      .prepare_cached("UPDATE sessions SET present = 0, indexed_at_ms = ?2 WHERE source_id = ?1 AND present = 1")?
+      .execute(params![source_id, replacement.source.scanned_at_ms])?;
+  }
 
   let mut summary = ReplaceSummary {
     tombstoned,
@@ -1952,7 +1959,11 @@ fn replace_source_in_transaction(
     ..ReplaceSummary::default()
   };
   for session in &replacement.sessions {
-    let existing = existing_session_attention(transaction, source_id, &session.key.session_id)?;
+    let existing = if new_source {
+      None
+    } else {
+      existing_session_attention(transaction, source_id, &session.key.session_id)?
+    };
     match existing {
       Some(existing) => {
         summary.updated += 1;
@@ -2000,6 +2011,9 @@ fn replace_source_in_transaction(
     }
   }
 
+  if new_source {
+    return Ok(summary);
+  }
   // Replacements temporarily mark every source row absent before upserting
   // retained identities. Revoke admissions only after final membership is
   // known, so an ordinary append preserves the same session's admission.
@@ -2142,17 +2156,9 @@ fn complete_session_attention_baseline(
 fn advance_source_state(transaction: &Transaction<'_>, source_id: i64, next_source: &SourceState) -> Result<()> {
   transaction.execute(
     "UPDATE sources
-     SET cursor = ?2,
-         scanned_at_ms = ?3,
-         updated_at_ms = ?3,
-         generation = ?4
+     SET scanned_at_ms = ?2, updated_at_ms = ?2, generation = ?3
      WHERE id = ?1",
-    params![
-      source_id,
-      next_source.cursor,
-      next_source.scanned_at_ms,
-      next_source.generation,
-    ],
+    params![source_id, next_source.scanned_at_ms, next_source.generation],
   )?;
   Ok(())
 }
@@ -2187,8 +2193,9 @@ fn insert_session(
   seen_attention_revision: i64,
   indexed_at_ms: i64,
 ) -> Result<()> {
-  transaction.execute(
-    "INSERT INTO sessions(
+  transaction
+    .prepare_cached(
+      "INSERT INTO sessions(
        source_id, session_id, source_path, title, preview, body_title, body_preview, cwd, timestamp,
        updated_at, updated_at_ms, parent_session_id, agent_path, agent_nickname,
        agent_role, attention_marker, attention_baselined, notify_on_baseline,
@@ -2198,7 +2205,8 @@ fn insert_session(
        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
        ?17, ?18, ?19, ?20, NULL, 1, ?21, ?21, ?22
      )",
-    params![
+    )?
+    .execute(params![
       source_id,
       session.key.session_id,
       session.source_path,
@@ -2221,8 +2229,7 @@ fn insert_session(
       seen_attention_revision,
       indexed_at_ms,
       session.latest_message,
-    ],
-  )?;
+    ])?;
   Ok(())
 }
 
@@ -2331,6 +2338,47 @@ where
     .map_err(Into::into)
 }
 
+const SESSION_ORDER: &str = "ORDER BY
+       CASE WHEN session.updated_at_ms IS NULL THEN 1 ELSE 0 END ASC,
+       session.updated_at_ms DESC,
+       session.session_id ASC,
+       source.provider ASC,
+       source.source_key ASC";
+
+// Polling a mostly idle index should visit only pending rows. The generic
+// listing query can choose the much larger index on present sessions.
+fn pending_sessions_query() -> String {
+  format!(
+    "SELECT {SESSION_COLUMNS}
+     FROM sessions AS session INDEXED BY sessions_pending_body
+     CROSS JOIN sources AS source ON source.id = session.source_id
+     WHERE session.present = 1 AND session.attention_baselined = 0
+     {SESSION_ORDER}"
+  )
+}
+
+fn pending_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(IndexedSession, SourceState)> {
+  let session = indexed_session_from_row(row)?;
+  let source = SourceState {
+    key: session.key.source_key(),
+    cursor: session.source_cursor.clone(),
+    generation: session.source_generation,
+    scanned_at_ms: row.get("scanned_at_ms")?,
+  };
+  Ok((session, source))
+}
+
+fn pending_batch_query() -> String {
+  format!(
+    "SELECT {SESSION_COLUMNS}, source.scanned_at_ms
+     FROM sessions AS session INDEXED BY sessions_pending_body
+     CROSS JOIN sources AS source ON source.id = session.source_id
+     WHERE session.present = 1 AND session.attention_baselined = 0
+     ORDER BY session.updated_at_ms DESC, session.session_id, session.source_id
+     LIMIT ?1 OFFSET ?2"
+  )
+}
+
 fn select_sessions<P>(connection: &Connection, where_clause: &str, parameters: P) -> Result<Vec<IndexedSession>>
 where
   P: rusqlite::Params,
@@ -2340,12 +2388,7 @@ where
      FROM sessions AS session
      INNER JOIN sources AS source ON source.id = session.source_id
      {where_clause}
-     ORDER BY
-       CASE WHEN session.updated_at_ms IS NULL THEN 1 ELSE 0 END ASC,
-       session.updated_at_ms DESC,
-       session.session_id ASC,
-       source.provider ASC,
-       source.source_key ASC"
+     {SESSION_ORDER}"
   );
   let mut statement = connection.prepare(&sql)?;
   let rows = statement.query_map(parameters, indexed_session_from_row)?;
@@ -2489,9 +2532,7 @@ mod tests {
     let source = index.source_state(&key.source_key()).unwrap().unwrap();
     let mut completed = completion_request("a", Some("five"), true);
     completed.new_attention_count = 2;
-    index
-      .complete_session_baseline(&source, &SourceState::new(source.key.clone(), "done", 3), completed)
-      .unwrap();
+    index.complete_session_baseline(&source, 3, completed).unwrap();
     assert!(index.mark_seen_through(&key, 3, 4).unwrap());
     drop(index);
     let index = SessionIndex::open(&path).unwrap();
@@ -2518,9 +2559,7 @@ mod tests {
     let source = index.source_state(&key.source_key()).unwrap().unwrap();
     let mut request = completion_request("a", Some("remaining"), false);
     request.retired_attention_count = 2;
-    index
-      .complete_session_baseline(&source, &SourceState::new(source.key.clone(), "done", 2), request)
-      .unwrap();
+    index.complete_session_baseline(&source, 2, request).unwrap();
     let row = index.session(&key).unwrap().unwrap();
     assert_eq!((row.attention_revision, row.seen_attention_revision), (4, 2));
     index
@@ -2529,9 +2568,7 @@ mod tests {
     let source = index.source_state(&key.source_key()).unwrap().unwrap();
     let mut request = completion_request("a", Some("new accounting baseline"), false);
     request.reset_attention = true;
-    index
-      .complete_session_baseline(&source, &SourceState::new(source.key.clone(), "done", 4), request)
-      .unwrap();
+    index.complete_session_baseline(&source, 4, request).unwrap();
     let row = index.session(&key).unwrap().unwrap();
     assert_eq!((row.attention_revision, row.seen_attention_revision), (4, 4));
   }
@@ -2641,6 +2678,8 @@ mod tests {
         (11, migration_checksum(MIGRATION_011)),
         (12, migration_checksum(MIGRATION_012)),
         (13, migration_checksum(MIGRATION_013)),
+        (14, migration_checksum(MIGRATION_014)),
+        (15, migration_checksum(MIGRATION_015)),
       ]
     );
   }
@@ -2678,6 +2717,14 @@ mod tests {
       "migration does not invent a known-empty projection"
     );
     assert_eq!(row.source_cursor, "body.v3.existing");
+    assert_eq!(
+      index.session_progress().unwrap(),
+      vec![SessionProgress {
+        provider: "codex".into(),
+        present_sessions: 1,
+        pending_sessions: 0
+      }]
+    );
     assert!(index.list_unbaselined_present_sessions().unwrap().is_empty());
   }
 
@@ -2697,9 +2744,7 @@ mod tests {
       r#"{"message_id":"progress","delivery":"commentary","phase":"finished","preview":"Checking schema."}"#;
     let mut request = completion_request_with_presentation("a", Some("same-marker"), None, None);
     request.presentation.as_mut().unwrap().latest_message = Some(message.into());
-    index
-      .complete_session_baseline(&staged, &source("body-one", 1), request)
-      .unwrap();
+    index.complete_session_baseline(&staged, 1, request).unwrap();
     drop(index);
     let index = SessionIndex::open(&path).unwrap();
     let key = SessionKey::new(PROVIDER, SOURCE_KEY, "a");
@@ -2716,9 +2761,7 @@ mod tests {
     let staged = index.source_state(&key.source_key()).unwrap().unwrap();
     let mut request = completion_request_with_presentation("a", None, None, None);
     request.presentation.as_mut().unwrap().latest_message = Some("null".into());
-    index
-      .complete_session_baseline(&staged, &source("body-two", 3), request)
-      .unwrap();
+    index.complete_session_baseline(&staged, 3, request).unwrap();
     assert_eq!(
       index.session(&key).unwrap().unwrap().latest_message.as_deref(),
       Some("null")
@@ -2918,7 +2961,10 @@ mod tests {
       .expect("migration query should run")
       .collect::<rusqlite::Result<Vec<_>>>()
       .expect("migration versions should decode");
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+      versions,
+      MIGRATIONS.iter().map(|migration| migration.version).collect::<Vec<_>>()
+    );
   }
 
   #[test]
@@ -3081,101 +3127,119 @@ mod tests {
   }
 
   #[test]
-  fn counts_pending_session_baselines_by_provider_and_cursor_prefix() {
-    let index = SessionIndex::open_in_memory().expect("index should open");
-    let mut codex_first = session_for("codex", "codex-pending", "first", None);
-    codex_first.attention_baselined = false;
-    let mut codex_second = session_for("codex", "codex-pending", "second", None);
-    codex_second.attention_baselined = false;
+  fn unseen_file_guard_rejects_ambiguous_moves_and_tombstones_atomically() {
+    let index = SessionIndex::open_in_memory().unwrap();
+    let addition = |provider: &str, path: &str| {
+      SourceReplacement::new(
+        source_for(provider, path, "live", 1),
+        vec![session_for(provider, path, "new", None)],
+      )
+      .with_source_cursor_precondition(SourceCursorPrecondition::UnseenSession)
+    };
+    assert!(matches!(
+      index.replace_sources(&[addition(PROVIDER, "a"), addition(PROVIDER, "b")]),
+      Err(SessionIndexError::SourceCursorConflict { .. })
+    ));
+    assert!(index.list_sources(PROVIDER).unwrap().is_empty());
+    index.replace_source(addition(PROVIDER, SOURCE_KEY)).unwrap();
+    assert!(index.replace_source(addition(PROVIDER, "moved")).is_err());
+    index.replace_source(replacement("gone", 2, vec![])).unwrap();
+    assert!(index.replace_source(addition(PROVIDER, "moved")).is_err());
+    assert!(index.replace_source(addition(PROVIDER, SOURCE_KEY)).is_err());
+    index.replace_source(addition("pi", "a")).unwrap();
+    assert_eq!(index.list_present_sessions().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn pending_batch_is_bounded_newest_first_and_includes_matching_checkpoints() {
+    let index = SessionIndex::open_in_memory().unwrap();
+    let rows = (0..40)
+      .map(|i| {
+        let mut session = pending_session(&format!("s-{i}"), false);
+        session.updated_at_ms = Some(i);
+        session
+      })
+      .collect();
+    index.replace_source(replacement("pending", 100, rows)).unwrap();
+    let head = index.pending_session_batch(8, 0).unwrap();
+    assert_eq!(head.len(), 8);
+    assert_eq!(head[0].0.updated_at_ms, Some(39));
+    assert_eq!(index.pending_session(&head[0].0.key).unwrap().as_ref(), Some(&head[0]));
+    let last = index.pending_session_batch(1, 39).unwrap();
+    let key = &last[0].0.key;
+    assert_eq!(index.pending_session(key).unwrap().as_ref(), Some(&last[0]));
+    assert_eq!(head[7].0.updated_at_ms, Some(32));
+    assert_eq!(
+      head[0].1,
+      index.source_state(&head[0].0.key.source_key()).unwrap().unwrap()
+    );
+    assert_eq!(index.pending_session_batch(8, 8).unwrap()[0].0.updated_at_ms, Some(31));
+    assert!(index.pending_session_batch(8, 40).unwrap().is_empty());
     index
+      .complete_session_baseline(
+        &last[0].1,
+        101,
+        SessionBaselineCompletionRequest::new(key.clone(), None),
+      )
+      .unwrap();
+    assert!(index.pending_session(key).unwrap().is_none());
+    index.replace_source(replacement("removed", 102, vec![])).unwrap();
+    assert!(index.pending_session(&head[0].0.key).unwrap().is_none());
+  }
+
+  #[test]
+  fn progress_tracks_pending_rows_across_moves_completions_and_restarts() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("progress.sqlite");
+    let writer = SessionIndex::open(&path).unwrap();
+    let reader = SessionIndex::open(&path).unwrap();
+    let counts = |present, pending| {
+      vec![SessionProgress {
+        provider: PROVIDER.into(),
+        present_sessions: present,
+        pending_sessions: pending,
+      }]
+    };
+    let initial = source("one", 1);
+    writer
       .replace_source(SourceReplacement::new(
-        source_for("codex", "codex-pending", "pending.v3.current", 10),
+        initial.clone(),
         vec![
-          codex_first,
-          codex_second,
-          session_for("codex", "codex-pending", "done", None),
+          pending_session("a", false),
+          pending_session("b", false),
+          session("complete", Some("seen")),
         ],
       ))
-      .expect("pending Codex source should be indexed");
-
-    let mut pi_pending = session_for("pi", "pi-pending", "waiting", None);
-    pi_pending.attention_baselined = false;
-    index
-      .replace_source(SourceReplacement::new(
-        source_for("pi", "pi-pending", "pending.v2.legacy", 10),
-        vec![pi_pending],
+      .unwrap();
+    assert_eq!(reader.session_progress().unwrap(), counts(3, 2));
+    let before = reader.source_state(&initial.key).unwrap().unwrap();
+    let completed = writer
+      .complete_session_baseline(&before, 2, completion_request("a", Some("seen"), false))
+      .unwrap();
+    assert_eq!(completed.committed_source().unwrap().cursor, "one");
+    assert_eq!(reader.session_progress().unwrap(), counts(3, 1));
+    let stale = reader
+      .complete_session_baseline(&before, 3, completion_request("b", Some("seen"), false))
+      .unwrap();
+    assert_eq!(stale, SessionBaselineCompletion::Stale);
+    assert_eq!(reader.session_progress().unwrap(), counts(3, 1));
+    writer
+      .replace_source(replacement(
+        "two",
+        4,
+        vec![pending_session("a", false), session("b", None)],
       ))
-      .expect("pending Pi source should be indexed");
-
-    let mut completed_pending = session_for("zcode", "zcode-complete", "stale", None);
-    completed_pending.attention_baselined = false;
-    index
-      .replace_source(SourceReplacement::new(
-        source_for("zcode", "zcode-complete", "completed.v3.current", 10),
-        vec![completed_pending],
-      ))
-      .expect("completed ZCode source should be indexed");
-
-    let unbaselined = index
-      .list_unbaselined_present_sessions()
-      .expect("unbaselined session query should work");
-    assert_eq!(
-      unbaselined
-        .iter()
-        .map(|session| session.key.session_id.as_str())
-        .collect::<Vec<_>>(),
-      vec!["first", "second", "stale", "waiting"]
-    );
-
-    let counts = index
-      .pending_session_baseline_counts(&["pending.v3.", "pending.v2."])
-      .expect("pending baseline counts should query");
-    assert_eq!(
-      counts,
-      vec![
-        PendingSessionBaselineCount {
-          provider: "codex".to_owned(),
-          pending_sessions: 2,
-        },
-        PendingSessionBaselineCount {
-          provider: "pi".to_owned(),
-          pending_sessions: 1,
-        },
-      ]
-    );
-    assert!(
-      index
-        .pending_session_baseline_counts(&[])
-        .expect("empty prefix count should query")
-        .is_empty()
-    );
-
-    let source_counts = index
-      .staged_session_baseline_source_counts(&["pending.v3.", "pending.v2."])
-      .expect("per-source pending baseline counts should query");
-    assert_eq!(
-      source_counts,
-      vec![
-        StagedSessionBaselineSourceCount {
-          provider: "codex".to_owned(),
-          source_cursor: "pending.v3.current".to_owned(),
-          present_sessions: 3,
-          pending_sessions: 2,
-        },
-        StagedSessionBaselineSourceCount {
-          provider: "pi".to_owned(),
-          source_cursor: "pending.v2.legacy".to_owned(),
-          present_sessions: 1,
-          pending_sessions: 1,
-        },
-      ]
-    );
-    assert!(
-      index
-        .staged_session_baseline_source_counts(&[])
-        .expect("empty source count should query")
-        .is_empty()
-    );
+      .unwrap();
+    assert_eq!(reader.session_progress().unwrap(), counts(2, 1));
+    drop(reader);
+    let reader = SessionIndex::open(&path).unwrap();
+    assert_eq!(reader.session_progress().unwrap(), counts(2, 1));
+    writer.replace_source(replacement("three", 5, vec![])).unwrap();
+    assert!(reader.session_progress().unwrap().is_empty());
+    writer
+      .replace_source(replacement("four", 6, vec![pending_session("b", false)]))
+      .unwrap();
+    assert_eq!(reader.session_progress().unwrap(), counts(1, 1));
   }
 
   #[test]
@@ -3235,7 +3299,6 @@ mod tests {
   fn completing_one_pending_baseline_does_not_touch_siblings_or_increment_twice() {
     let index = SessionIndex::open_in_memory().expect("index should open");
     let staged_source = source("catalog-one", 10);
-    let completed_source = source("body-one", 11);
     let mut cataloged = pending_session("a", true);
     cataloged.title = Some("new catalog title".to_owned());
     cataloged.source_path = "/catalog/a.jsonl".to_owned();
@@ -3251,11 +3314,7 @@ mod tests {
       .expect("catalog source should exist");
 
     let first = index
-      .complete_session_baseline(
-        &staged_source,
-        &completed_source,
-        completion_request("a", Some("message-a"), true),
-      )
+      .complete_session_baseline(&staged_source, 11, completion_request("a", Some("message-a"), true))
       .expect("first completion should run");
     assert!(matches!(
       first,
@@ -3268,11 +3327,7 @@ mod tests {
     assert!(first.attention_changed());
 
     let second = index
-      .complete_session_baseline(
-        &staged_source,
-        &source("body-two", 12),
-        completion_request("a", Some("message-b"), true),
-      )
+      .complete_session_baseline(&staged_source, 12, completion_request("a", Some("message-b"), true))
       .expect("second completion should run");
     assert_eq!(second, SessionBaselineCompletion::Stale);
     assert!(!second.was_applied());
@@ -3301,8 +3356,8 @@ mod tests {
       .source_state(&staged_source.key)
       .expect("source query should work")
       .expect("completed source should exist");
-    assert_eq!(completed_state.cursor, completed_source.cursor);
-    assert_eq!(completed_state.scanned_at_ms, completed_source.scanned_at_ms);
+    assert_eq!(completed_state.cursor, staged_source.cursor);
+    assert_eq!(completed_state.scanned_at_ms, 11);
     assert_eq!(completed_state.generation, 2);
     assert_eq!(first.committed_source(), Some(&completed_state));
   }
@@ -3311,7 +3366,6 @@ mod tests {
   fn completing_a_pending_baseline_can_backfill_body_presentation() {
     let index = SessionIndex::open_in_memory().expect("index should open");
     let staged_source = source("catalog-one", 10);
-    let completed_source = source("body-one", 11);
     let mut cataloged = pending_session("a", false);
     cataloged.title = None;
     cataloged.preview = None;
@@ -3327,7 +3381,7 @@ mod tests {
       index
         .complete_session_baseline(
           &staged_source,
-          &completed_source,
+          11,
           completion_request_with_presentation("a", Some("message-a"), Some("Body title"), Some("Body preview"),),
         )
         .expect("completion should succeed"),
@@ -3347,8 +3401,8 @@ mod tests {
     assert_eq!(
       index
         .complete_session_baseline(
-          &completed_source,
-          &source("body-two", 12),
+          &index.source_state(&staged_source.key).unwrap().unwrap(),
+          12,
           completion_request_with_presentation("a", Some("message-b"), Some("Stale title"), None),
         )
         .expect("stale completion should not fail"),
@@ -3366,7 +3420,6 @@ mod tests {
   fn catalog_presentation_wins_over_a_delayed_body_completion_and_can_be_removed() {
     let index = SessionIndex::open_in_memory().expect("index should open");
     let staged_source = source("catalog-one", 10);
-    let completed_source = source("body-one", 11);
     let mut pending = pending_session("a", false);
     pending.title = None;
     pending.preview = None;
@@ -3390,7 +3443,7 @@ mod tests {
       index
         .complete_session_baseline(
           &initial_staged_source,
-          &completed_source,
+          11,
           completion_request_with_presentation("a", Some("message-a"), Some("Stale body title"), None),
         )
         .expect("delayed body completion should stay safe"),
@@ -3404,7 +3457,7 @@ mod tests {
     index
       .complete_session_baseline(
         &staged_source,
-        &completed_source,
+        11,
         completion_request_with_presentation("a", Some("message-a"), Some("Body title"), Some("Body preview")),
       )
       .expect("delayed body completion should apply");
@@ -3416,14 +3469,14 @@ mod tests {
     assert_eq!(catalog_wins.title.as_deref(), Some("New catalog title"));
     assert_eq!(catalog_wins.preview.as_deref(), Some("New catalog preview"));
 
-    // Removing the catalog values exposes the completed body fallback without
+    // Removing the metadata exposes the completed body fallback without
     // requiring a second provider body read.
-    let mut removed_catalog = session("a", Some("message-a"));
-    removed_catalog.title = None;
-    removed_catalog.preview = None;
+    let mut without_metadata = session("a", Some("message-a"));
+    without_metadata.title = None;
+    without_metadata.preview = None;
     index
-      .replace_source(SourceReplacement::new(completed_source, vec![removed_catalog]))
-      .expect("same-cursor catalog removal should commit");
+      .replace_source(SourceReplacement::new(source("body-one", 11), vec![without_metadata]))
+      .expect("removing metadata at the same cursor should commit");
     let body_fallback = index
       .session(&SessionKey::new(PROVIDER, SOURCE_KEY, "a"))
       .expect("session query should work")
@@ -3436,34 +3489,16 @@ mod tests {
   fn completing_a_pending_baseline_rejects_another_source_and_stale_cursor() {
     let index = SessionIndex::open_in_memory().expect("index should open");
     let staged_source = source("catalog-one", 10);
-    let completed_source = source("body-one", 11);
     index
       .replace_source(replacement("catalog-one", 10, vec![pending_session("a", true)]))
       .expect("catalog replacement should succeed");
-
-    assert!(matches!(
-      index.complete_session_baseline(
-        &staged_source,
-        &staged_source,
-        completion_request("a", Some("message-a"), true),
-      ),
-      Err(SessionIndexError::InvalidReplacement(message)) if message.contains("must advance")
-    ));
-    assert!(matches!(
-      index.complete_session_baseline(
-        &staged_source,
-        &source_for(PROVIDER, "other-source", "body-one", 11),
-        completion_request("a", Some("message-a"), true),
-      ),
-      Err(SessionIndexError::InvalidReplacement(message)) if message.contains("does not match staged source")
-    ));
 
     let wrong_source = SessionBaselineCompletionRequest::new(
       SessionKey::new(PROVIDER, "other-source", "a"),
       Some("message-a".to_owned()),
     );
     assert!(matches!(
-      index.complete_session_baseline(&staged_source, &completed_source, wrong_source),
+      index.complete_session_baseline(&staged_source, 11, wrong_source),
       Err(SessionIndexError::InvalidReplacement(message))
         if message.contains("does not belong to staged source")
     ));
@@ -3471,11 +3506,7 @@ mod tests {
     let stale_source = source("catalog-two", 20);
     assert_eq!(
       index
-        .complete_session_baseline(
-          &stale_source,
-          &source("body-two", 21),
-          completion_request("a", Some("message-a"), true),
-        )
+        .complete_session_baseline(&stale_source, 21, completion_request("a", Some("message-a"), true))
         .expect("stale completion should not fail"),
       SessionBaselineCompletion::Stale
     );
@@ -3488,13 +3519,12 @@ mod tests {
   }
 
   #[test]
-  fn baseline_completion_advancing_cursor_rejects_a_prepared_catalog_replacement() {
+  fn baseline_generation_rejects_a_stale_replacement_at_the_same_cursor() {
     let directory = tempdir().expect("temporary directory should exist");
     let path = directory.path().join("session-index.sqlite3");
     let first = SessionIndex::open(&path).expect("first index should open");
     let second = SessionIndex::open(&path).expect("second index should open");
     let staged_source = source("catalog-one", 10);
-    let completed_source = source("body-one", 11);
     first
       .replace_source(SourceReplacement::new(
         staged_source.clone(),
@@ -3506,17 +3536,12 @@ mod tests {
       .expect("source query should work")
       .expect("catalog source should exist");
 
-    let prepared_catalog_replacement =
-      SourceReplacement::new(source("catalog-two", 20), vec![pending_session("a", true)])
-        .with_source_cursor_precondition(SourceCursorPrecondition::existing(&staged_source));
+    let prepared_replacement = SourceReplacement::new(source("catalog-two", 20), vec![pending_session("a", true)])
+      .with_source_cursor_precondition(SourceCursorPrecondition::existing(&staged_source));
 
     assert!(matches!(
       first
-        .complete_session_baseline(
-          &staged_source,
-          &completed_source,
-          completion_request("a", Some("message-a"), true),
-        )
+        .complete_session_baseline(&staged_source, 11, completion_request("a", Some("message-a"), true),)
         .expect("completion should succeed"),
       SessionBaselineCompletion::Applied {
         attention_changed: true,
@@ -3525,8 +3550,8 @@ mod tests {
     ));
 
     let error = second
-      .replace_source(prepared_catalog_replacement)
-      .expect_err("catalog replacement prepared at the old cursor must conflict");
+      .replace_source(prepared_replacement)
+      .expect_err("source replacement prepared at the old generation must conflict");
     assert!(matches!(
       error,
       SessionIndexError::SourceCursorConflict {
@@ -3536,7 +3561,7 @@ mod tests {
       } if conflict_source == staged_source.key
         && expected.cursor == "catalog-one"
         && expected.generation == 1
-        && actual.cursor == "body-one"
+        && actual.cursor == expected.cursor
         && actual.generation == 2
     ));
   }
@@ -3906,6 +3931,9 @@ mod tests {
     let observer = SessionIndex::open(&path).expect("observer index should open");
     let writer = SessionIndex::open(&path).expect("writer index should open");
     let before = observer.data_version().expect("data version should query");
+    let external = observer.revision().unwrap();
+    let local = writer.revision().unwrap();
+    assert_eq!(observer.revision().unwrap(), external);
 
     writer
       .replace_source(baseline_replacement("one", 10, vec![session("a", Some("message-a"))]))
@@ -3913,6 +3941,8 @@ mod tests {
 
     let after = observer.data_version().expect("data version should query");
     assert_ne!(after, before);
+    assert_ne!(observer.revision().unwrap(), external);
+    assert_ne!(writer.revision().unwrap(), local);
   }
 
   #[test]

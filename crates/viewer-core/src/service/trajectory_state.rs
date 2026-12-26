@@ -1,9 +1,9 @@
 use super::*;
 use tokn_session_core::{LifecycleEvent, LifecycleScope};
 
-pub(super) fn source_record<'a>(entry: &TimelineEntry, events: &'a [AgentEvent]) -> Option<&'a AgentEvent> {
+pub(super) fn source_record<'a>(entry: &TimelineEntry, events: &'a Events) -> Option<&'a AgentEvent> {
   match entry {
-    TimelineEntry::Event { source_event_index } => events.get(*source_event_index),
+    TimelineEntry::Event { source_event_index } => events.get_display(*source_event_index),
     _ => None,
   }
 }
@@ -36,7 +36,7 @@ pub(super) fn belongs_to_turn(event: &AgentEvent, turn: &LifecycleEvent) -> bool
     && session.zip(turn.session_id.as_deref()).is_none_or(|(a, b)| a == b)
 }
 
-pub(super) fn is_goal_prelude(entry: &TimelineEntry, events: &[AgentEvent], turn: &LifecycleEvent) -> bool {
+pub(super) fn is_goal_prelude(entry: &TimelineEntry, events: &Events, turn: &LifecycleEvent) -> bool {
   let TimelineEntry::Event { source_event_index } = entry else {
     return false;
   };
@@ -67,26 +67,59 @@ pub(super) fn work_timestamp(event: &AgentEvent) -> Option<&str> {
   }
 }
 
-pub(super) fn is_turn_start(entry: &TimelineEntry, events: &[AgentEvent]) -> bool {
+pub(super) fn is_turn_start(entry: &TimelineEntry, events: &Events) -> bool {
   matches!(entry, TimelineEntry::Event { source_event_index }
     if matches!(&events[*source_event_index], AgentEvent::Lifecycle(l)
       if matches!(l.scope, LifecycleScope::Turn) && l.phase == Phase::Started))
 }
 
-/// A display boundary can split a still-active turn. Once substantive work
-/// resumes after it, the earlier segment is complete even though the turn is
-/// not. Use the separator's timestamp rather than the turn's eventual final.
-fn superseding_boundary_timestamp<'a>(trajectory: &Trajectory, events: &'a [AgentEvent]) -> Option<Option<&'a str>> {
-  let end = trajectory_source_event_indices(trajectory).into_iter().max()?;
+pub(super) struct WorkEnd<'a> {
+  pub status: &'static str,
+  pub timestamp: Option<&'a str>,
+}
+
+/// Resolve status and clock together. Only work in the same turn can make an
+/// earlier separator the end of a segment. A later prompt or reply is a hard
+/// boundary even when more substantive work follows in a different turn.
+pub(super) fn work_end<'a>(trajectory: &Trajectory, events: &'a Events) -> WorkEnd<'a> {
+  let complete = |timestamp| WorkEnd {
+    status: "complete",
+    timestamp,
+  };
+  if trajectory.goal.is_some_and(|goal| goal.reply_index.is_some()) {
+    return complete(None);
+  }
+  let end = trajectory
+    .sources
+    .last()
+    .copied()
+    .unwrap_or(trajectory.start_source_event_index);
+  let lifecycle = events.turn_lifecycle_at(end);
+  let turn_id = lifecycle.and_then(|turn| turn.started_id.as_deref());
   let mut separator = None;
-  for (index, event) in events.iter().enumerate().skip(end + 1) {
+  for index in end + 1..events.len() {
+    let event = events.display_event(index);
+    if event.is_hidden() {
+      continue;
+    }
+    match event {
+      AgentEvent::Message(m) if m.role == Role::User => return complete(None),
+      AgentEvent::Message(m) if is_final_assistant_message(m.role, m.delivery) => {
+        return complete(m.timestamp.as_deref());
+      }
+      AgentEvent::Lifecycle(l) if l.scope == LifecycleScope::Turn => {
+        if l.phase == Phase::Started {
+          return complete(None);
+        }
+        if l.phase == Phase::Finished && turn_id.is_none_or(|id| id == l.turn_id) {
+          return complete(l.timestamp.as_deref());
+        }
+      }
+      _ => {}
+    }
     let entry = TimelineEntry::Event {
       source_event_index: index,
     };
-    // Only genuine changes split the projected timeline. An observation
-    // after this trajectory's final source position therefore closes this
-    // segment once substantive work resumes, without re-projecting history
-    // for every card. Repeated settings remain inside the same trajectory.
     if is_trajectory_boundary(&entry, events)
       || matches!(
         event,
@@ -97,109 +130,18 @@ fn superseding_boundary_timestamp<'a>(trajectory: &Trajectory, events: &'a [Agen
     } else if let Some(separator) = separator
       && (matches!(event, AgentEvent::ToolCall(_)) || is_substantive_work_entry(&entry, events))
     {
-      let boundary = &events[separator];
-      return Some(match boundary {
-        AgentEvent::Message(message) if message.role == Role::User => None,
-        _ => timestamp_for_event(boundary),
-      });
+      return complete(timestamp_for_event(&events[separator]));
     }
   }
-  None
-}
-
-pub(super) fn status(trajectory: &Trajectory, events: &[AgentEvent]) -> &'static str {
-  if trajectory.goal.is_some_and(|g| g.reply_index.is_some()) {
-    return "complete";
+  let status = match lifecycle.map(|l| l.phase) {
+    Some(Phase::Started) => "working",
+    Some(Phase::Finished) => "complete",
+    _ => "unknown",
+  };
+  WorkEnd {
+    status,
+    timestamp: None,
   }
-  let end = trajectory_source_event_indices(trajectory)
-    .into_iter()
-    .max()
-    .unwrap_or(trajectory.start_source_event_index);
-  let turn_id = active_turn_id(&events[..=end]);
-  // A final reply or the next conversation boundary closes this work run.
-  // Tool completion alone never closes a turn. Metadata does not reopen one.
-  for event in &events[end + 1..] {
-    if event.is_hidden() {
-      continue;
-    }
-    match event {
-      AgentEvent::Message(m) if m.role == Role::User || is_final_assistant_message(m.role, m.delivery) => {
-        return "complete";
-      }
-      AgentEvent::Lifecycle(l) if matches!(l.scope, LifecycleScope::Turn) => {
-        if l.phase == Phase::Started || (l.phase == Phase::Finished && turn_id.is_none_or(|id| id == l.turn_id)) {
-          return "complete";
-        }
-      }
-      _ => {}
-    }
-  }
-  if superseding_boundary_timestamp(trajectory, events).is_some() {
-    return "complete";
-  }
-  for event in events[..=end].iter().rev() {
-    match event {
-      AgentEvent::Lifecycle(l) if matches!(l.scope, LifecycleScope::Turn) => {
-        if turn_id.is_some_and(|id| id != l.turn_id) {
-          continue;
-        }
-        return if l.phase == Phase::Started {
-          "working"
-        } else if l.phase == Phase::Finished {
-          "complete"
-        } else {
-          "unknown"
-        };
-      }
-      AgentEvent::Message(m) if is_final_assistant_message(m.role, m.delivery) => break,
-      AgentEvent::SessionStarted(_) => break,
-      _ => {}
-    }
-  }
-  "unknown"
-}
-
-pub(super) fn completion_timestamp<'a>(trajectory: &Trajectory, events: &'a [AgentEvent]) -> Option<&'a str> {
-  if let Some(timestamp) = superseding_boundary_timestamp(trajectory, events) {
-    return timestamp;
-  }
-  let end = trajectory_source_event_indices(trajectory).into_iter().max()?;
-  let turn_id = active_turn_id(&events[..=end]);
-  for event in &events[end + 1..] {
-    if event.is_hidden() {
-      continue;
-    }
-    match event {
-      AgentEvent::Message(m) if is_final_assistant_message(m.role, m.delivery) => return m.timestamp.as_deref(),
-      AgentEvent::Message(m) if m.role == Role::User => return None,
-      AgentEvent::Lifecycle(l) if matches!(l.scope, LifecycleScope::Turn) => {
-        if l.phase != Phase::Started && turn_id.is_some_and(|id| id != l.turn_id) {
-          continue;
-        }
-        return if l.phase == Phase::Finished {
-          l.timestamp.as_deref()
-        } else {
-          None
-        };
-      }
-      _ => {}
-    }
-  }
-  None
-}
-
-fn active_turn_id(events: &[AgentEvent]) -> Option<&str> {
-  for event in events.iter().rev() {
-    match event {
-      AgentEvent::Lifecycle(l) if matches!(l.scope, LifecycleScope::Turn) && l.phase == Phase::Started => {
-        return Some(&l.turn_id);
-      }
-      AgentEvent::Message(m) if is_final_assistant_message(m.role, m.delivery) => break,
-      AgentEvent::SessionStarted(_) => break,
-      _ => {}
-    }
-  }
-  None
 }
 
 #[cfg(test)]
@@ -236,7 +178,7 @@ mod tests {
     let TimelineEntry::Trajectory { trajectory } = &timeline_entries(&events)[0] else {
       panic!()
     };
-    assert_eq!(status(trajectory, &events), "working");
+    assert_eq!(work_end(trajectory, &project(&events)).status, "working");
   }
 
   #[test]
@@ -248,14 +190,7 @@ mod tests {
     ];
     let get = |events: Vec<AgentEvent>| {
       service_with_session(loaded_session(events))
-        .load_event_page(EventPageRequest {
-          window_mode: None,
-          session_key: key_for("fixture"),
-          cursor: None,
-          offset: None,
-          direction: PageDirection::Forward,
-          limit: None,
-        })
+        .test_timeline(key_for("fixture"))
         .unwrap()
     };
     let working = get(events.clone());
@@ -271,6 +206,92 @@ mod tests {
       next.events.last().unwrap().trajectory.as_ref().unwrap().status,
       "working"
     );
+  }
+
+  fn compaction_at(time: &str) -> AgentEvent {
+    use tokn_session_core::{CompactionEvent, CompactionState};
+    let mut event = CompactionEvent::new(Provider::Codex, Some("fixture".into()), CompactionState::Completed);
+    event.timestamp = Some(time.into());
+    AgentEvent::Compaction(event)
+  }
+
+  #[test]
+  fn a_later_turn_does_not_change_the_previous_work_end_time() {
+    let mut reply = message_event_with_role("done", Role::Assistant, MessageDelivery::Final);
+    let AgentEvent::Message(message) = &mut reply else {
+      unreachable!()
+    };
+    let end = "2026-09-03T00:00:05Z";
+    message.timestamp = Some(end.into());
+    let mut events = vec![
+      boundary(Phase::Started),
+      message_event_with_role("working", Role::Assistant, MessageDelivery::Commentary),
+      compaction_at("2026-09-03T00:00:02Z"),
+      reply,
+    ];
+    let ended_at = |observations: &[AgentEvent]| {
+      let TimelineEntry::Trajectory { trajectory } = &timeline_entries(observations)[0] else {
+        panic!()
+      };
+      trajectory_card_summary(trajectory, &project(observations)).ended_at
+    };
+    assert_eq!(ended_at(&events).as_deref(), Some(end));
+    events.push(message_event_with_role(
+      "next",
+      Role::User,
+      MessageDelivery::Unspecified,
+    ));
+    events.push(message_event_with_role(
+      "unrelated",
+      Role::Assistant,
+      MessageDelivery::Commentary,
+    ));
+    assert_eq!(ended_at(&events).as_deref(), Some(end));
+  }
+
+  #[test]
+  #[ignore = "manual active turn projection benchmark"]
+  fn benchmark_segmented_turn_clocks() {
+    use std::time::Instant;
+    for count in [100, 500] {
+      let mut events = vec![boundary(Phase::Started)];
+      for _ in 0..count {
+        events.push(message_event_with_role(
+          "working",
+          Role::Assistant,
+          MessageDelivery::Commentary,
+        ));
+        events.push(compaction_at("2026-09-03T00:00:02Z"));
+      }
+      let timeline = timeline_entries(&events);
+      let history = project(&events);
+      let mut times = vec![];
+      for _ in 0..5 {
+        let start = Instant::now();
+        let mut complete = 0;
+        let mut working = 0;
+        for entry in &timeline {
+          let TimelineEntry::Trajectory { trajectory } = entry else {
+            continue;
+          };
+          match std::hint::black_box(trajectory_card_summary(trajectory, &history))
+            .status
+            .as_ref()
+          {
+            "complete" => complete += 1,
+            "working" => working += 1,
+            _ => {}
+          }
+        }
+        times.push(start.elapsed());
+        assert_eq!((complete, working), (count - 1, 1));
+      }
+      times.sort();
+      eprintln!(
+        "{count} work segments in one active turn, five trials, median {:?}",
+        times[2]
+      );
+    }
   }
 
   #[test]
@@ -302,11 +323,18 @@ mod tests {
         })
         .collect();
       assert_eq!(runs.len(), 2);
-      assert_eq!(status(&runs[0], &events), "complete");
-      assert_eq!(completion_timestamp(&runs[0], &events), Some("2026-09-03T00:00:02Z"));
-      assert_eq!(status(&runs[1], &events), "working");
+      assert_eq!(work_end(&runs[0], &project(&events)).status, "complete");
+      assert_eq!(
+        work_end(&runs[0], &project(&events)).timestamp,
+        Some("2026-09-03T00:00:02Z")
+      );
+      assert_eq!(work_end(&runs[1], &project(&events)).status, "working");
       events.push(message_event_with_role("done", Role::Assistant, MessageDelivery::Final));
-      assert!(runs.iter().all(|run| status(run, &events) == "complete"));
+      assert!(
+        runs
+          .iter()
+          .all(|run| work_end(run, &project(&events)).status == "complete")
+      );
     }
   }
 
@@ -337,9 +365,12 @@ mod tests {
       })
       .collect();
     assert_eq!(runs.len(), 2);
-    assert_eq!(status(&runs[0], &events), "complete");
-    assert_eq!(completion_timestamp(&runs[0], &events), Some("2026-09-03T00:00:02Z"));
-    assert_eq!(status(&runs[1], &events), "working");
+    assert_eq!(work_end(&runs[0], &project(&events)).status, "complete");
+    assert_eq!(
+      work_end(&runs[0], &project(&events)).timestamp,
+      Some("2026-09-03T00:00:02Z")
+    );
+    assert_eq!(work_end(&runs[1], &project(&events)).status, "working");
   }
 
   #[test]
@@ -352,11 +383,11 @@ mod tests {
     let TimelineEntry::Trajectory { trajectory } = &timeline_entries(&events)[0] else {
       panic!()
     };
-    assert_eq!(status(trajectory, &events), "unknown");
+    assert_eq!(work_end(trajectory, &project(&events)).status, "unknown");
     events.push(message_event_with_role("done", Role::Assistant, MessageDelivery::Final));
     let TimelineEntry::Trajectory { trajectory } = &timeline_entries(&events)[0] else {
       panic!()
     };
-    assert_eq!(status(trajectory, &events), "complete");
+    assert_eq!(work_end(trajectory, &project(&events)).status, "complete");
   }
 }

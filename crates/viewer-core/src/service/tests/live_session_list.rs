@@ -509,6 +509,46 @@ fn idle_windows_and_batched_renewals_do_not_read_or_advance_the_projection() {
 }
 
 #[tokio::test]
+async fn offscreen_details_skip_the_inbox_but_refresh_filters_and_visible_ancestors() {
+  let visible = session_header("visible", None, "/project", "2026-01-03T00:00:00Z");
+  let hidden = session_header("older", None, "/project", "2026-01-02T00:00:00Z");
+  let child = session_header("child", Some("visible"), "/project", "2026-01-01T00:00:00Z");
+  let service = fixture(vec![visible, hidden.clone(), child.clone()]);
+  let page = service.open_session_list(request("inbox", 1)).unwrap();
+  assert_eq!(page.sessions[0].session.session_id, "visible");
+  let mut running = request("working", 1);
+  running.query.activity = SessionActivityFilter::Running;
+  service.open_session_list(running).unwrap();
+  let mut search = request("search", 1);
+  search.query.search = Some("visible".into());
+  service.open_session_list(search).unwrap();
+  let (events, _receiver) = tokio::sync::broadcast::channel(16);
+  use crate::service::DetailScope::{Direct, Related};
+  for (header, scope, reads) in [(&hidden, Related, 2), (&child, Direct, 2), (&child, Related, 3)] {
+    let before = service.session_lists.read_count();
+    let loaded = service.notification_work_stats().rows_loaded;
+    let key = encode_session_key(&locator_for_header(ViewerProvider::Codex, header)).unwrap();
+    crate::runtime::publish_index_refresh(
+      &service,
+      &events,
+      IndexRefresh {
+        changed: true,
+        detail_scope: Some(scope),
+        catalog_refresh_required: true,
+        updated_session_keys: vec![key],
+        ..Default::default()
+      },
+    )
+    .await;
+    service.publish_session_lists(|_| panic!("unchanged pages should not be pushed"));
+    assert_eq!(service.session_lists.read_count() - before, reads);
+    if scope == Direct {
+      assert_eq!(service.notification_work_stats().rows_loaded - loaded, 1);
+    }
+  }
+}
+
+#[tokio::test]
 async fn live_session_list_publication_follows_commits_and_directory_switches() {
   let mut record = session_header("visible", None, "/project", "2026-01-02T00:00:00Z");
   let service = fixture(vec![record.clone()]);

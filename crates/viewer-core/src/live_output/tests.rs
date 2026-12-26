@@ -89,3 +89,24 @@ fn transient_projection_bounds_text_parts_sessions_and_clears_on_loss() {
   projection.clear();
   assert!(projection.get(&target("instance")).is_none());
 }
+
+#[test]
+fn output_bursts_wake_only_the_exact_binding_and_lag_resets_only_the_output_stream() {
+  let mut pending = PendingOutputs::default();
+  for _ in 0..1000 {
+    pending.mark(&text("one", "chunk"));
+  }
+  let mut calls = 0;
+  let keys = pending.drain(|r, i, s| {
+    assert_eq!((r, i, s), ("runtime", "instance", "session"));
+    calls += 1;
+    vec!["current".into()]
+  });
+  assert_eq!(keys, [Some("current".into())]);
+  assert_eq!(calls, 1);
+  assert!(pending.is_empty());
+  pending.mark(&text("one", "last"));
+  pending.invalidate_all();
+  assert_eq!(pending.drain(|_, _, _| unreachable!()), [None]);
+  assert!(pending.is_empty());
+}

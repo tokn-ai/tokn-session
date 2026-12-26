@@ -5,8 +5,10 @@
 
 mod app_tools;
 pub mod codex;
+mod feed;
 pub mod grok;
 mod history;
+pub use feed::*;
 mod images;
 mod interactions;
 mod mcp;

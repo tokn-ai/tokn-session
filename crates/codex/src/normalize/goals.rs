@@ -52,6 +52,11 @@ pub(super) struct Goals {
 }
 
 impl Goals {
+  pub(super) fn needs_output(&self, id: &str) -> bool {
+    let id: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+    self.calls.get(&id).is_some_and(Option::is_some)
+  }
+
   pub(super) fn observe(&mut self, line: &CodexLine, session: Option<&str>) -> Option<AgentEvent> {
     let session = session?;
     let payload = &line.native()["payload"];
@@ -233,6 +238,7 @@ fn user_goal(item: &MessageItem, session: &str, timestamp: Option<&str>) -> Opti
     return None;
   }
   Some(AgentEvent::Message(MessageEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     provider: Provider::Codex,
     session_id: Some(session.into()),
     message_id: item.id.clone(),

@@ -67,7 +67,7 @@ impl ViewerRepository for Repository {
     if provider != self.provider {
       return Ok(Vec::new());
     }
-    tokn_session_client::AgentClient::list_session_headers(provider.source(), Some(self.location.clone()))
+    tokn_session_client::AgentClient::list_session_headers(provider, Some(self.location.clone()))
   }
 
   fn file_session_roots(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
@@ -78,7 +78,7 @@ impl ViewerRepository for Repository {
   }
 
   fn session_header_at_path(&self, provider: ViewerProvider, path: &Path) -> Result<SessionHeader, String> {
-    tokn_session_client::AgentClient::session_header_at_path(provider.source(), Some(self.location.clone()), path)
+    tokn_session_client::AgentClient::session_header_at_path(provider, Some(self.location.clone()), path)
   }
 
   fn session_header_exact(
@@ -105,12 +105,8 @@ impl ViewerRepository for Repository {
       .ok_or_else(|| "Exact native header is unavailable".to_owned())
   }
 
-  fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
-    tokn_session_client::AgentClient::load_session(
-      locator.provider.source(),
-      Some(self.location.clone()),
-      &locator.session_id,
-    )
+  fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
+    Fixture::read(locator.provider, Some(self.location.clone()), &locator.session_id)
   }
 }
 
@@ -422,6 +418,29 @@ fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessio
   }
 }
 
+#[cfg(unix)]
+#[test]
+fn created_histories_use_the_discovery_root_without_accepting_symlink_escapes() {
+  let directory = tempfile::tempdir().unwrap();
+  let actual = directory.path().join("source");
+  let root = directory.path().join("configured");
+  std::fs::create_dir(&actual).unwrap();
+  std::os::unix::fs::symlink(&actual, &root).unwrap();
+  let roots = [root.clone()];
+  let history = actual.join("history.jsonl");
+  assert_eq!(created_history_path(&root.join("history.jsonl"), &roots).unwrap(), None);
+  std::fs::write(&history, []).unwrap();
+  assert_eq!(
+    created_history_path(&history, &roots).unwrap(),
+    Some(root.join("history.jsonl"))
+  );
+  let outside = directory.path().join("outside.jsonl");
+  std::fs::write(&outside, []).unwrap();
+  let escape = root.join("escape.jsonl");
+  std::os::unix::fs::symlink(outside, &escape).unwrap();
+  assert!(created_history_path(&escape, &roots).is_err());
+}
+
 #[tokio::test]
 async fn codex_delayed_history_reaches_a_passive_viewer_subscription() {
   assert_delayed_codex_history_publication(false).await;
@@ -523,7 +542,7 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
   let locator = decode_session_key(key).unwrap();
   assert_eq!(locator.provider, ViewerProvider::Codex);
   assert_eq!(locator.session_id, "created-codex");
-  assert_eq!(locator.source_path, history.canonicalize().unwrap());
+  assert_eq!(locator.source_path, history);
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
   assert_eq!(peer.count("thread/resume"), 0);
@@ -581,7 +600,7 @@ async fn wait_for_creation_event(
           && event.payload["request_id"] == request_id
           && event.payload["creation_phase"] == phase
         {
-          return event.payload;
+          return std::sync::Arc::unwrap_or_clone(event.payload);
         }
       }
     }
@@ -2345,7 +2364,7 @@ fn competing_index_commit_during_creation_header_read_keeps_its_checkpoint() {
         .map_err(|error| error.to_string())?;
       Ok(self.header.clone())
     }
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("creation indexing must not read conversation bodies")
     }
   }

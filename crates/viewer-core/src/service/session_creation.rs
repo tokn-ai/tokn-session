@@ -711,6 +711,37 @@ fn creation_model_matches(
       .is_none_or(|provider| actual.model_provider.as_ref() == Some(provider))
 }
 
+/// Check containment on the real file, then use the same configured path as
+/// discovery and watcher callbacks. An early discovery must not make a single
+/// rollout appear to be two different sources through a symlinked root.
+fn created_history_path(path: &Path, roots: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+  let canonical = match path.canonicalize() {
+    Ok(path) => Some(path),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+    Err(error) => return Err(error.to_string()),
+  };
+  for root in roots {
+    let resolved = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let Some(actual) = &canonical else {
+      if path.starts_with(root) || path.starts_with(&resolved) {
+        return Ok(None);
+      }
+      continue;
+    };
+    if let Ok(suffix) = actual.strip_prefix(&resolved) {
+      let source = if suffix.as_os_str().is_empty() {
+        root.clone()
+      } else {
+        root.join(suffix)
+      };
+      if source.canonicalize().as_ref().ok() == Some(actual) {
+        return Ok(Some(source));
+      }
+    }
+  }
+  Err("The new history is outside this machine's configured session sources. Add its history root in Settings, then check this creation again.".into())
+}
+
 impl HistoryPublisher {
   fn publish(&self, receipt: &CreationSnapshot) -> Result<Option<String>, String> {
     let Some(id) = receipt
@@ -738,24 +769,12 @@ impl HistoryPublisher {
       .as_ref()
       .and_then(|created| created.native.history_path.as_ref())
     {
-      let canonical = match path.canonicalize() {
-        Ok(path) => Some(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
-      };
       let roots = self.repository.file_session_roots(provider)?;
-      let candidate = canonical.as_deref().unwrap_or(path);
-      if !roots
-        .iter()
-        .any(|root| candidate.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone())))
-      {
-        return Err("The new history is outside this machine's configured session sources. Add its history root in Settings, then check this creation again.".into());
-      }
-      let Some(canonical) = canonical else {
+      let Some(source_path) = created_history_path(path, &roots)? else {
         return Ok(None);
       };
       if provider == ViewerProvider::Codex {
-        let native = tokn_session_codex::history_header(&canonical)?;
+        let native = tokn_session_codex::history_header(&source_path)?;
         let payload = &native.native()["payload"];
         if payload["id"].as_str() != Some(id)
           || payload["cwd"]
@@ -768,7 +787,7 @@ impl HistoryPublisher {
           return Err("The created Codex history does not match its native identity and project folder".into());
         }
       }
-      self.repository.session_header_at_path(provider, &canonical)?
+      self.repository.session_header_at_path(provider, &source_path)?
     } else {
       let matching = self
         .repository
@@ -896,11 +915,9 @@ impl HistoryPublisher {
       .index
       .source_state(&index_catalog_source_key(provider))
       .map_err(|error| error.to_string())?
-      .is_some();
-    let changed = previous
       .as_ref()
-      .and_then(|state| indexed_source_raw_cursor(&state.cursor))
-      != Some(before.as_str());
+      .is_some_and(super::discovery::reconciled);
+    let changed = previous.as_ref().map(|state| state.cursor.as_str()) != Some(before.as_str());
     let mut metadata = Vec::with_capacity(headers.len());
     for header in headers {
       let session_key = IndexedSessionKey::new(source.provider.clone(), source.source_key.clone(), header.id.clone());
@@ -916,11 +933,8 @@ impl HistoryPublisher {
     if source_cursor(provider, &path)? != before {
       return Ok(None);
     }
-    let replacement = SourceReplacement::new(
-      SourceState::new(source, pending_body_cursor(&before), current_time_ms()),
-      metadata,
-    )
-    .with_source_cursor_precondition(source_cursor_precondition(previous.as_ref()));
+    let replacement = SourceReplacement::new(SourceState::new(source, before.clone(), current_time_ms()), metadata)
+      .with_source_cursor_precondition(source_cursor_precondition(previous.as_ref()));
     match self.index.replace_sources(&[replacement]) {
       Ok(_) => {}
       Err(SessionIndexError::SourceCursorConflict { .. }) => return Ok(None),

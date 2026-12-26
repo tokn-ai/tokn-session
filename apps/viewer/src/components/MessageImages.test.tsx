@@ -5,8 +5,8 @@ import { captureTransport, viewerStorageScope } from "../lib/transport";
 import { MessageCard } from "./MessageCard";
 import { InlineMessageImage, MessageImages } from "./MessageImages";
 import { ActionNotificationsProvider, useActionNotification } from "./ActionNotifications";
-import type { EventSummary, MessageImageSummary } from "../lib/types";
-vi.mock("../lib/tauri", () => ({ loadSessionImage: vi.fn(), loadEventDetail: vi.fn() }));
+import type { TimelineItem, MessageImageSummary } from "../lib/types";
+vi.mock("../lib/tauri", () => ({ loadSessionImage: vi.fn(), loadSessionDetails: vi.fn() }));
 vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), captureTransport: vi.fn(), viewerStorageScope: vi.fn() }));
 const image: MessageImageSummary = { image_id: "image-0", name: "photo.png", mime_type: "image/png", availability: "available" };
 const send = vi.fn();
@@ -115,7 +115,7 @@ describe("recorded image display", () => {
   });
   it("shows unavailable metadata without requesting bytes and retains an image-only user row", () => {
     const event = { event_key: "event", type: "message", role: "user", title: "User message", summary: "", is_hidden: false,
-      images: [{ ...image, availability: "unavailable" }] } as EventSummary;
+      images: [{ ...image, availability: "unavailable" }] } as TimelineItem;
     render(<MessageCard event={event} session_key="session" button_id="inspect" is_selected={false} on_select={vi.fn()} />);
     expect(screen.getByText(/Image unavailable/)).toBeInTheDocument();
     expect(screen.queryByText("User message")).not.toBeInTheDocument();
@@ -138,7 +138,7 @@ describe("recorded image display", () => {
 
 it.each(["user", "assistant"])("keeps recorded %s attachment order consistent with its message role", (role) => {
   const event = { event_key: "event", type: "message", role, title: "Message", summary: "Message text", is_hidden: false,
-    images: [{ ...image, availability: "unavailable" }] } as EventSummary;
+    images: [{ ...image, availability: "unavailable" }] } as TimelineItem;
   render(<MessageCard event={event} session_key="session" button_id="inspect" is_selected={false} on_select={vi.fn()} />);
   const attachment = screen.getByText(/Image unavailable/);
   const text = screen.getByText("Message text");

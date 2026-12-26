@@ -457,10 +457,7 @@ impl ViewerService {
     if source_cursor(ViewerProvider::Pi, &locator.source_path)? != before {
       return Ok(None);
     }
-    let source_changed = previous
-      .as_ref()
-      .and_then(|state| indexed_source_raw_cursor(&state.cursor))
-      != Some(before.as_str());
+    let source_changed = previous.as_ref().map(|state| state.cursor.as_str()) != Some(before.as_str());
     if self
       .session_index
       .has_other_present_session_source(&session_key)
@@ -476,7 +473,7 @@ impl ViewerService {
         .is_some();
       let metadata = catalog_session_metadata(&source_key, header.clone(), existing.as_ref(), ready, true)?;
       let replacement = SourceReplacement::new(
-        SourceState::new(source_key, pending_body_cursor(&before), current_time_ms()),
+        SourceState::new(source_key, before.clone(), current_time_ms()),
         vec![metadata],
       )
       .with_source_cursor_precondition(source_cursor_precondition(previous.as_ref()));
@@ -698,6 +695,7 @@ mod tests {
   async fn a_cold_created_session_opens_through_the_existing_snapshot_reader() {
     let (_directory, service, project, locator) = fixture();
     let key = encode_session_key(&locator).unwrap();
+    service.relay.configure(Default::default()).unwrap();
     let reader = service.clone();
     let expected = key.clone();
     tokio::task::spawn_blocking(move || {
@@ -705,7 +703,7 @@ mod tests {
         .index_managed_pi_session(&key, Some(&locator.session_id), &project.project_id)
         .unwrap()
         .unwrap();
-      let request = serde_json::from_value::<crate::updates::OpenSessionRequest>(json!({
+      let request = serde_json::from_value::<tokn_session_service::delivery::OpenSessionRequest>(json!({
         "subscription_id":"created-pi", "session_key":key, "level":"steps",
       }))
       .unwrap();
@@ -956,7 +954,7 @@ for line in sys.stdin:
         self.resume.lock().unwrap().recv().unwrap();
         Ok(self.header.clone())
       }
-      fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+      fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
         panic!("creation binding must not load bodies")
       }
     }

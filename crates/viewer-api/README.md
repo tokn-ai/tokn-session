@@ -11,8 +11,7 @@ tokn-viewer-api --api-only
 
 The default API binds to `127.0.0.1:5558`. Non-loopback bindings require a
 Bearer token through `TOKN_VIEWER_TOKEN` or `--token`; exact browser origins can
-be allowed with `--allow-origin`. `--local` reads provider history without a
-managed Relay child.
+be allowed with `--allow-origin`. The API uses an embedded session service.
 
 Frontend assets are built separately and are not embedded in the crate. Pass
 `--web-root /path/to/viewer/dist` to serve a compiled viewer, or `--api-only`

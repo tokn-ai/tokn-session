@@ -594,8 +594,20 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     state.gates.insert(id.to_owned(), Arc::downgrade(&gate));
     gate
   }
+  /// Validate the exact event producer without constructing an inventory or
+  /// enumerating its session bindings for each output fragment.
+  pub fn connected_provider(&self, runtime_id: &str, instance_id: &str) -> Option<Provider> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let info = &state.runtimes.get(runtime_id)?.info;
+    (info.instance_id == instance_id && info.status == "connected").then_some(info.provider)
+  }
+
   pub fn inventory(&self) -> RuntimeInventory {
     let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut counts = BTreeMap::new();
+    for binding in state.bindings.values().chain(state.suspended_bindings.values()) {
+      *counts.entry(&binding.target.runtime_id).or_insert(0) += 1;
+    }
     RuntimeInventory {
       version: 1,
       runtimes: state
@@ -605,12 +617,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .chain(state.quarantined.values().map(|record| &record.info))
         .map(|record| {
           let mut info = record.clone();
-          info.session_count = state
-            .bindings
-            .values()
-            .chain(state.suspended_bindings.values())
-            .filter(|binding| binding.target.runtime_id == info.runtime_id)
-            .count();
+          info.session_count = counts.get(&info.runtime_id).copied().unwrap_or(0);
           info
         })
         .collect(),

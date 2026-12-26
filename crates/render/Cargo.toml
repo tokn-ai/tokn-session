@@ -11,3 +11,4 @@ readme = "README.md"
 [dependencies]
 serde_json.workspace = true
 tokn-session-core.workspace = true
+tokn-session-engine.workspace = true

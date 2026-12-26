@@ -57,6 +57,9 @@ pub(crate) fn classify(native: &Value) -> Option<(MetadataKind, String)> {
 /// title payload match the known contract. Unknown or malformed plugin data is
 /// ignored so an earlier valid last-writer value remains usable.
 pub(crate) fn session_title(native: &Value) -> Option<String> {
+  if native.get("type")?.as_str()? != "session/title" {
+    return None;
+  }
   match decode(native)? {
     KnownMetadata::Title { title, .. } => Some(title),
     _ => None,

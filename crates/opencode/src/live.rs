@@ -21,6 +21,7 @@ impl OpenCodeLiveNormalizer {
 
     Ok(match event {
       RunEvent::Text(part) => vec![wrap_agent_event(AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provenance: None,
@@ -35,6 +36,7 @@ impl OpenCodeLiveNormalizer {
         timestamp: timestamp(raw_timestamp),
       }))],
       RunEvent::Reasoning(part) => vec![wrap_agent_event(AgentEvent::Reasoning(ReasoningEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         provenance: None,
         provider: Provider::OpenCode,
         session_id,

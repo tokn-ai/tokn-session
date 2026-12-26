@@ -312,9 +312,14 @@ async fn wait_for_child_report(model: &ModelServer, offset: usize, id: &str, sta
 async fn wait_for_parent_reply(parent: &Session) -> TestResult {
   tokio::time::timeout(Duration::from_secs(25), async {
     loop {
-      if parent.history(None, 100).await?.events.iter().any(|row| {
-        row.kind == "message" && row.role.as_deref() == Some("assistant") && row.summary.contains(PARENT_REPLY)
-      }) {
+      if parent
+        .read_window(tokn_session_sdk::viewer::UpdateLevel::Messages, None)
+        .await?
+        .timeline()
+        .any(|row| {
+          row.event_type == "message" && row.role.as_deref() == Some("assistant") && row.summary.contains(PARENT_REPLY)
+        })
+      {
         return Ok(());
       }
       tokio::time::sleep(Duration::from_millis(80)).await;

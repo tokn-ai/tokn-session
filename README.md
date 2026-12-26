@@ -1,14 +1,22 @@
 # tokn-session
 
-`tokn-session` is a provider-agnostic session layer for agent tools. It can
-discover and normalize historical sessions from Pi, Codex, OpenCode, ZCode,
-Qoder, Grok Build, WorkBuddy, and DeepSeek Harness (DSH), while preserving provider-native detail
-needed for display and debugging.
+Tokn is a session engine for reading and following agent conversations. The
+[Viewer](#desktop-viewer) puts Pi, Codex, OpenCode, ZCode, Qoder, Grok Build,
+WorkBuddy and DeepSeek Harness sessions in one inbox. Open a conversation,
+follow the current turn, expand tools and earlier work on demand, or inspect
+the source observations behind a reply.
 
-The Rust CLI lists and shows sessions, opens them in the interactive `resume`
-screen, and can create or append to supported providers. Steering and message
-editing connect directly to native agents through the Rust adapters. A relay
-provides normalized live events to the terminal and Discord pet applications.
+The [source reader](crates/session-source/README.md) follows provider files
+and databases. The [engine](crates/session-engine/README.md) turns normalized
+records into immutable revisions. The [session service](crates/session-service/README.md)
+shares the same subscriptions and history windows across the Viewer,
+[Rust SDK](crates/sdk/README.md) and [CLI](crates/cli/README.md). Read earlier
+turns without losing the live edge. Use `show --format jsonl` to export
+individual source observations.
+
+This development branch changes the wire formats. Build the Viewer, host and
+SDK from the same checkout. See [performance measurements](docs/viewer-performance.md)
+for what has been measured and where full reads are still needed.
 
 ## Installation
 

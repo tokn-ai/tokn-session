@@ -1,11 +1,21 @@
 import type {
   EventDetail,
-  EventSummary,
+  TimelineItem,
   JsonValue,
   SessionChildrenState,
   SessionSummary,
   ViewerProvider,
 } from "./types";
+
+export function isVisiblePrompt(event: Pick<TimelineItem, "type" | "role" | "is_hidden" | "prompt_continuation">) {
+  return event.type === "message" && event.role === "user" && !event.is_hidden && !event.prompt_continuation;
+}
+
+export function workingTrajectoryEvent(events: readonly TimelineItem[]): TimelineItem | undefined {
+  for (let i = events.length - 1; i >= 0; --i) {
+    if (events[i].trajectory?.status === "working") return events[i];
+  }
+}
 
 export const SESSION_PAGE_SIZE = 60;
 export const EVENT_PAGE_SIZE = 80;
@@ -29,7 +39,7 @@ function readableString(value: JsonValue | undefined): string | null {
 }
 
 export function readableEventContent(
-  summary: EventSummary,
+  summary: TimelineItem,
   detail: EventDetail | null,
 ): ReadableEventContent | null {
   if (!detail || detail.event_key !== summary.event_key || detail.is_hidden || summary.is_hidden) {
@@ -85,9 +95,15 @@ export function eventButtonId(eventKey: string): string {
 }
 
 export function sessionDisplayTitle(session: SessionSummary): string {
-  return session.title?.trim()
-    || session.preview?.trim()
-    || (session.is_subagent ? subagentLabel(session) : UNTITLED_SESSION);
+  const title = session.title?.trim() || session.preview?.trim();
+  if (title) return title;
+  if (session.is_subagent) return subagentLabel(session);
+  if (!session.discovery_pending) return UNTITLED_SESSION;
+  const id = session.session_id.trim();
+  if (!id) return UNTITLED_SESSION;
+  // Time-ordered thread IDs often share a prefix in a single batch.
+  const label = id.length > 14 ? `${id.slice(0, 5)}…${id.slice(-7)}` : id;
+  return `Session ${label}`;
 }
 
 /** A stable fallback label for a child whose provider did not persist a title. */
@@ -140,10 +156,10 @@ export function mergeSessions(
 }
 
 export function mergeEvents(
-  current: EventSummary[],
-  incoming: EventSummary[],
+  current: TimelineItem[],
+  incoming: TimelineItem[],
   position: "before" | "after",
-): EventSummary[] {
+): TimelineItem[] {
   const ordered = position === "before" ? [...incoming, ...current] : [...current, ...incoming];
   const seen = new Set<string>();
   return ordered.filter((event) => {
@@ -239,7 +255,7 @@ export function knownSessionAncestors(
 
 export function preserveEventSelection(
   currentKey: string | null,
-  events: EventSummary[],
+  events: TimelineItem[],
 ): string | null {
   if (currentKey && events.some((event) => event.event_key === currentKey)) {
     return currentKey;

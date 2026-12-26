@@ -180,16 +180,32 @@ async fn one_viewer_api_preserves_local_and_hosted_access_policies() {
     .unwrap();
   assert_eq!(absent.status(), StatusCode::NOT_FOUND);
 
-  let scoped = post(
+  let scope = json!({"subscription_prefix":"scope"});
+  let denied = post(&local, "events", TOKEN, None, scope.clone()).await.unwrap();
+  assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+  let invalid = post(
     &local,
     "events",
     LOCAL_TOKEN,
     None,
-    json!({"subscription_prefix":"scope"}),
+    json!({"subscription_prefix":"scope:other"}),
   )
   .await
   .unwrap();
-  assert_eq!(scoped.status(), StatusCode::METHOD_NOT_ALLOWED);
+  assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+  let scoped = post(&local, "events", LOCAL_TOKEN, None, scope).await.unwrap();
+  assert_eq!(scoped.status(), StatusCode::OK);
+  assert_eq!(scoped.headers()[header::CONTENT_TYPE], "application/x-ndjson");
+  let mut scoped_records = scoped.into_body();
+  assert!(event_record(&mut scoped_records).await.contains(r#""event":"ready""#));
+  for id in ["scope2:timeline", "other:timeline", "scope:timeline"] {
+    events
+      .send(ViewerEvent::new("session-updated", json!({"subscription_id":id})))
+      .unwrap();
+  }
+  let delivered: Value = serde_json::from_str(&event_record(&mut scoped_records).await).unwrap();
+  assert_eq!(delivered["payload"]["subscription_id"], "scope:timeline");
 
   let stream = |app: &Router, token: &str| {
     app.clone().oneshot(
@@ -215,6 +231,11 @@ async fn one_viewer_api_preserves_local_and_hosted_access_policies() {
     .unwrap();
   assert!(
     event_record(&mut local_records)
+      .await
+      .contains("managed-session-changed")
+  );
+  assert!(
+    event_record(&mut scoped_records)
       .await
       .contains("managed-session-changed")
   );

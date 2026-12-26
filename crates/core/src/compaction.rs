@@ -1,7 +1,8 @@
 //! Compaction observations, not conversation replies or turn completion.
 use crate::{AgentEvent, Provider};
+use imbl::{HashMap, Vector};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,7 +38,7 @@ pub enum CompactionTokenScope {
   ReplacedContext,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CompactionTokens {
   pub scope: CompactionTokenScope,
   pub tokens: u64,
@@ -45,7 +46,7 @@ pub struct CompactionTokens {
   pub estimated: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CompactionContext {
   pub first_kept_entry_id: Option<String>,
   pub last_summarized_entry_id: Option<String>,
@@ -60,7 +61,7 @@ pub struct CompactionContext {
   pub summary_message_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CompactionEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -174,35 +175,49 @@ pub struct CompactionOperation {
   pub source_event_indices: Vec<usize>,
 }
 
-/// One display operation per known identity; the underlying append-only event
-/// stream remains untouched. The first source index is a stable detail key.
-pub fn compaction_operations(events: &[AgentEvent]) -> Vec<CompactionOperation> {
-  let mut positions = HashMap::new();
-  let mut operations: Vec<CompactionOperation> = Vec::new();
-  for (index, event) in events.iter().enumerate() {
-    let AgentEvent::Compaction(event) = event else {
-      continue;
-    };
+/// Retains the first observation as the identity of a compaction, even
+/// when later records supply its outcome, token counts or summary.
+#[derive(Clone, Debug, Default)]
+pub struct CompactionAssembler {
+  positions: HashMap<(Provider, Option<String>, String), usize>,
+  operations: Vector<Arc<CompactionOperation>>,
+}
+
+impl CompactionAssembler {
+  pub fn ingest(&mut self, index: usize, event: &CompactionEvent) -> &Arc<CompactionOperation> {
     let key = event
       .compaction_id
       .as_ref()
       .filter(|id| !id.is_empty())
       .map(|id| (event.provider, event.session_id.clone(), id.clone()));
-    if let Some(position) = key.as_ref().and_then(|key| positions.get(key)).copied() {
-      let operation: &mut CompactionOperation = &mut operations[position];
+    let position = if let Some(position) = key.as_ref().and_then(|key| self.positions.get(key)).copied() {
+      let operation = Arc::make_mut(&mut self.operations[position]);
       operation.event.update(event);
       operation.source_event_indices.push(index);
+      position
     } else {
+      let position = self.operations.len();
       if let Some(key) = key {
-        positions.insert(key, operations.len());
+        self.positions.insert(key, position);
       }
-      operations.push(CompactionOperation {
+      self.operations.push_back(Arc::new(CompactionOperation {
         event: event.clone(),
         source_event_indices: vec![index],
-      });
+      }));
+      position
+    };
+    &self.operations[position]
+  }
+}
+
+pub fn compaction_operations(events: &[AgentEvent]) -> Vec<CompactionOperation> {
+  let mut assembler = CompactionAssembler::default();
+  for (index, event) in events.iter().enumerate() {
+    if let AgentEvent::Compaction(event) = event {
+      assembler.ingest(index, event);
     }
   }
-  operations
+  assembler.operations.into_iter().map(Arc::unwrap_or_clone).collect()
 }
 
 #[cfg(test)]

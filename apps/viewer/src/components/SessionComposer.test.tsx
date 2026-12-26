@@ -13,7 +13,7 @@ const SESSION: SessionSummary = {
   is_subagent: false, provider: "codex", title: "First session", preview: null,
   project: null, cwd: null, updated_at_ms: null, timestamp: null,
   agent_path: null, agent_nickname: null, agent_role: null, child_count: 0,
-  message_count: null, event_count: null, history_status: null, has_unread: false,
+  has_unread: false,
 };
 const OTHER_SESSION = { ...SESSION, session_key: "codex:other", session_id: "other" };
 const OWNED_PI = { ...SESSION, provider: "pi" as const, session_key: "pi:owned", session_id: "owned" };

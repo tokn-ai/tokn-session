@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tokn_session_core::{LoadedSession, SessionHeader, SessionHeaderCatalog, SessionRef};
+use tokn_session_core::{SessionHeader, SessionHeaderCatalog, SessionRef};
 use tokn_session_opencode::OpenCodeSessionSource;
 
 /// Read-only access to ZCode's OpenCode-compatible SQLite session store.
@@ -43,12 +43,12 @@ impl ZCodeSessionSource {
     self.inner.hydrate_session_header(header)
   }
 
-  pub fn load_session(&self, session_id: &str) -> Result<LoadedSession, String> {
-    self.inner.load_session(session_id)
-  }
-
-  pub fn load_session_exact(&self, session_id: &str) -> Result<LoadedSession, String> {
-    self.inner.load_session_exact(session_id)
+  pub fn load_session_records_exact(
+    &self,
+    id: &str,
+    native: bool,
+  ) -> Result<tokn_session_core::SessionRecords, String> {
+    self.inner.load_session_records_exact(id, native)
   }
 
   pub fn database_path(&self) -> Result<PathBuf, String> {

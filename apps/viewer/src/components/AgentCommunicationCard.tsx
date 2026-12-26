@@ -1,14 +1,14 @@
-import type { EventDetail, EventSummary } from "../lib/types";
+import type { EventDetail, TimelineItem } from "../lib/types";
 import { readableEventContent } from "../lib/state";
 import type { TechnicalCardHeading } from "./CardPresentation";
 import { MarkdownContent } from "./MarkdownContent";
 import { DetailRefreshError } from "./DetailRefreshError";
 
-export function isAgentCommunication(event: EventSummary): boolean {
+export function isAgentCommunication(event: TimelineItem): boolean {
   return event.type === "agent_activity" && event.agent_activity?.communication != null;
 }
 
-export function agentCommunicationHeading(event: EventSummary): TechnicalCardHeading {
+export function agentCommunicationHeading(event: TimelineItem): TechnicalCardHeading {
   const activity = event.agent_activity;
   const sender = activity?.actor_agent_path?.trim()
     || activity?.actor_session_id?.trim()
@@ -33,7 +33,7 @@ export function AgentCommunicationCard({
   is_loading,
   on_retry,
 }: {
-  event: EventSummary;
+  event: TimelineItem;
   detail: EventDetail | null;
   error: string | null;
   is_loading: boolean;

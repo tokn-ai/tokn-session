@@ -109,13 +109,18 @@ impl ViewerService {
     request: SessionInteractionsRequest,
     sdk: bool,
   ) -> Result<SessionInteractions, String> {
-    let target = self.control_target(request.session_key).await?;
-    let mut result = SessionInteractions {
-      session_key: target.session_key.clone(),
+    let inspection = self.inspect_control(request.session_key).await?;
+    let empty = |session_key| SessionInteractions {
+      session_key,
       runtime_id: None,
       instance_id: None,
       interactions: Vec::new(),
     };
+    let target = match inspection {
+      session_control::ControlInspection::ReadOnlyOpenCode { session_key } if !sdk => return Ok(empty(session_key)),
+      other => other.require_control()?,
+    };
+    let mut result = empty(target.session_key.clone());
     if !native_interaction_provider(target.input.provider, sdk) {
       return Ok(result);
     }
@@ -397,7 +402,7 @@ mod tests {
       tokn_session_zcode::ZCodeSessionSource::new(Some(self.0.clone())).session_header_exact(id)
     }
 
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("interaction inspection must not parse saved messages");
     }
   }
@@ -461,7 +466,7 @@ mod tests {
       tokn_session_qoder::read_session_header_exact(path, id)
     }
 
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("Qoder interaction inspection must not parse saved messages");
     }
   }

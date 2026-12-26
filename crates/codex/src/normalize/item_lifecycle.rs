@@ -298,6 +298,7 @@ fn normalize_canonical_agent_message(
     )]);
   }
   Some(vec![AgentEvent::Message(MessageEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     response_metadata: None,
     images: Vec::new(),
     provenance: None,

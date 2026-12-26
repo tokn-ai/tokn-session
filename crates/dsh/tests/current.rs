@@ -1,4 +1,6 @@
 //! Synthetic native-format examples derived from the pinned upstream codecs.
+mod common;
+use common::SelectFixture;
 use serde_json::{Value, json};
 use tokn_session_core::{AgentEvent, MessageDelivery, Role, SessionHistoryStatus, UsageKind};
 use tokn_session_dsh::DshSessionSource;
@@ -48,11 +50,12 @@ fn every_released_generation_keeps_conversation_and_exact_identity() {
       ],
     );
     let source = DshSessionSource::new(None);
-    let loaded = source.load_session_path_with_id(&path, "fixture").unwrap();
+    let loaded = source
+      .load_session_records_path_with_id(&path, "fixture", false, 128 * 1024 * 1024)
+      .unwrap();
     assert_eq!(
       loaded
-        .events
-        .iter()
+        .observations()
         .filter_map(|event| if let AgentEvent::Message(event) = event {
           Some(event.text.as_str())
         } else {
@@ -62,7 +65,11 @@ fn every_released_generation_keeps_conversation_and_exact_identity() {
       ["question", "answer"]
     );
     assert_eq!(source.session_header_exact(&path, "fixture").unwrap().id, "fixture");
-    assert!(source.load_session_path_with_id(&path, "other").is_err());
+    assert!(
+      source
+        .load_session_records_path_with_id(&path, "other", false, 128 * 1024 * 1024)
+        .is_err()
+    );
   }
 }
 
@@ -90,14 +97,15 @@ fn current_seed_ownership_uses_last_tagged_cut_not_resume_boundary() {
         ),
       ],
     );
-    let loaded = DshSessionSource::new(None).load_session_path(&path).unwrap();
+    let loaded = DshSessionSource::new(None)
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .unwrap();
     assert_eq!(loaded.history_status, SessionHistoryStatus::FilteredSubagent);
     assert_eq!(loaded.reference.parent_session_id.as_deref(), Some("parent"));
     assert_eq!(loaded.reference.preview.as_deref(), Some("child task"));
     assert_eq!(
       loaded
-        .events
-        .iter()
+        .observations()
         .filter_map(|event| if let AgentEvent::Message(event) = event {
           Some(event.text.as_str())
         } else {
@@ -157,10 +165,11 @@ fn current_role_stream_accounting_and_surface_metadata_remain_truthful() {
       event("turn/end", 7, json!({"turn":1,"reason":{"kind":"forked"}})),
     ],
   );
-  let loaded = DshSessionSource::new(None).load_session_path(&path).unwrap();
+  let loaded = DshSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   let messages = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| {
       if let AgentEvent::Message(event) = event {
         Some(event)
@@ -177,10 +186,9 @@ fn current_role_stream_accounting_and_surface_metadata_remain_truthful() {
     Some(vec![0, 1])
   );
   assert_eq!(messages[3].delivery, MessageDelivery::Unspecified);
-  assert_eq!(loaded.events.iter().filter(|event| matches!(event,AgentEvent::Usage(event) if event.kind == UsageKind::ModelCall && event.input_tokens == 5)).count(),2);
+  assert_eq!(loaded.observations().filter(|event| matches!(event,AgentEvent::Usage(event) if event.kind == UsageKind::ModelCall && event.input_tokens == 5)).count(),2);
   let result = loaded
-    .events
-    .iter()
+    .observations()
     .find_map(|event| {
       if let AgentEvent::ToolCall(event) = event {
         event.output.as_ref().map(|_| event)
@@ -197,8 +205,7 @@ fn current_role_stream_accounting_and_surface_metadata_remain_truthful() {
   );
   assert!(
     !loaded
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event, AgentEvent::Unknown(_)))
   );
 }
@@ -216,7 +223,11 @@ fn malformed_current_seed_sequence_and_ranges_fail_without_tail_repair() {
   ] {
     let (_dir, path) = write(4, seeded, rows);
     let before = std::fs::read(&path).unwrap();
-    assert!(DshSessionSource::new(None).load_session_path(&path).is_err());
+    assert!(
+      DshSessionSource::new(None)
+        .load_session_records_path(&path, false, 128 * 1024 * 1024)
+        .is_err()
+    );
     assert_eq!(std::fs::read(path).unwrap(), before);
   }
 }
@@ -238,7 +249,7 @@ fn canonical_generation_selection_ignores_retained_predecessors_and_never_falls_
   assert_eq!(references.len(), 1);
   assert_eq!(references[0].path, path);
   assert_eq!(
-    source.load_session("fixture").unwrap().reference.preview.as_deref(),
+    source.read_id("fixture").unwrap().reference.preview.as_deref(),
     Some("current input")
   );
   let future = dir.path().join("session.v5.jsonl");
@@ -298,8 +309,12 @@ fn malformed_known_role_and_interruption_values_remain_native_unknown_records() 
     ),
   ] {
     let (_directory, path) = write(4, false, vec![row.clone()]);
-    let loaded = DshSessionSource::new(None).load_session_path(&path).unwrap();
-    assert!(matches!(&loaded.events[1],AgentEvent::Unknown(event) if event.native.as_ref()==Some(&row)));
-    assert_eq!(loaded.events.len(), 2);
+    let loaded = DshSessionSource::new(None)
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .unwrap();
+    assert!(
+      matches!(loaded.observations().nth(1).unwrap(),AgentEvent::Unknown(event) if event.native.as_ref()==Some(&row))
+    );
+    assert_eq!(loaded.observations().count(), 2);
   }
 }

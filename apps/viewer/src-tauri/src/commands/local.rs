@@ -1,7 +1,7 @@
 //! The local webview uses typed SDK operations through an explicit IPC surface.
 use crate::local_viewer::LocalViewer;
 use tauri::{AppHandle, State};
-use tokn_session_sdk::{DaemonError, Error, InputReceipt, InputReceiptLookup, Message, Uuid, viewer::*};
+use tokn_session_sdk::{DaemonError, Error, InputReceipt, InputReceiptLookup, Message, SessionDelta, Uuid, viewer::*};
 use tokn_viewer_core::model::SubmitSessionInputRequest;
 
 #[tauri::command]
@@ -30,18 +30,15 @@ viewer_commands! {
   open_session_list(request: OpenSessionListRequest) -> SessionListUpdate;
   renew_session_lists(ids: Vec<String> => &ids) -> SessionSubscriptionRenewal;
   release_session_list(request: SessionListSubscriptionRequest) -> bool;
-  open_session(request: OpenSessionRequest) -> SessionUpdate;
+  open_session(request: OpenSessionRequest) -> SessionDelta;
   release_session(request: SessionReleaseRequest) -> SessionReleaseResponse;
   renew_session_subscriptions(ids: Vec<String> => &ids) -> SessionSubscriptionRenewal;
   subscribe_background_updates(request: BackgroundUpdatesRequest) -> BackgroundUpdatesSubscription;
   renew_background_subscriptions(ids: Vec<String> => &ids) -> BackgroundSubscriptionRenewal;
-  load_event_page(request: EventPageRequest) -> EventPage;
-  load_event_detail(request: LoadEventDetailRequest) -> EventDetail;
-  load_trajectory_event_page(request: LoadTrajectoryEventPageRequest) -> TrajectoryEventPage;
   acknowledge_session_attention(request: AcknowledgeSessionAttentionRequest) -> AcknowledgeSessionAttentionResponse;
   update_session_view(request: SessionViewRequest) -> ();
-  load_session_details(request: SessionDetailsRequest) -> EventDetail;
-  inspect_session_event(request: LoadEventDetailRequest) -> EventDetail;
+  load_session_details(request: SessionItemRequest) -> EventDetail;
+  inspect_session_event(request: SessionItemRequest) -> EventDetail;
   get_session_index_progress() -> SessionIndexProgress;
   retry_session_index() -> SessionIndexProgress;
   get_relay_status() -> RelayStatus;

@@ -28,7 +28,7 @@ export interface SettingsPageProps {
 export type SettingsSection = "viewer" | "sources" | "hosting" | "tools" | "viewer_services" | "agent_runtimes";
 
 const READER_PHASES: Record<RelayStatus["phase"], string> = {
-  local: "Local history", starting: "Starting", connecting: "Connecting", live: "Live",
+  starting: "Starting", connecting: "Connecting", live: "Live",
   reconnecting: "Reconnecting", retrying: "Retrying", failed: "Needs attention",
 };
 
@@ -121,9 +121,9 @@ function ReaderSettings({ reader, on_apply }: {
     {!reader.editable && <p className="settings-page__notice">{reader.edit_reason ?? "Reader settings are read-only on this machine."}</p>}
     <form onSubmit={(event) => { event.preventDefault(); void apply(); }}>
       <div className="settings-page__row">
-        <div><label htmlFor={`${id}-mode`}>Reader mode</label><p id={`${id}-description`}>{settings.mode === "automatic" ? "Read saved sessions and receive live updates automatically." : settings.mode === "external" ? "Connect to a separately managed Relay service on this machine." : "Read saved sessions without a live Relay connection."}</p></div>
+        <div><label htmlFor={`${id}-mode`}>Reader mode</label><p id={`${id}-description`}>{settings.mode === "automatic" ? "Read saved sessions and receive live updates automatically." : "Connect to a separately managed Relay service on this machine."}</p></div>
         <div className="settings-page__select"><select aria-describedby={`${id}-description`} id={`${id}-mode`} value={settings.mode} disabled={disabled} onChange={(event) => change({ mode: event.currentTarget.value as RelaySettings["mode"] })}>
-          <option value="automatic">Automatic (recommended)</option><option value="external">External Relay</option><option value="local">Local history only</option>
+          <option value="automatic">Automatic (recommended)</option><option value="external">External Relay</option>
         </select><ChevronIcon /></div>
       </div>
       {settings.mode === "external" && <div className="settings-page__row settings-page__row--stacked"><div><label htmlFor={`${id}-endpoint`}>Relay endpoint</label><p id={`${id}-endpoint-description`}>The address of the Relay snapshot service.</p></div>

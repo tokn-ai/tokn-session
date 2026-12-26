@@ -59,7 +59,7 @@ impl EventRecords {
     }
     let end = self.chunk.iter().position(|byte| *byte == b'\n');
     let bytes = self.chunk.split_to(end.map_or(self.chunk.len(), |offset| offset + 1));
-    if self.partial.len().saturating_add(bytes.len()) > tokn_viewer_core::service_protocol::MAX_RETAINED_WINDOW_BYTES {
+    if self.partial.len().saturating_add(bytes.len()) > tokn_session_service::protocol::MAX_RETAINED_WINDOW_BYTES {
       return Err(stream_error("Daemon event exceeds the size limit"));
     }
     self.partial.extend_from_slice(&bytes);

@@ -1,13 +1,12 @@
 mod print;
 mod session_source;
-mod source;
 
 use std::path::{Path, PathBuf};
 
-use tokn_session_core::{LoadedSession, LoadedSessionTree, SessionRef};
+use tokn_session_core::SessionTree;
 
 pub use print::{AppendAction, AppendSessionRequest, CreateSessionRequest};
-pub use source::Source;
+pub use tokn_session_core::Provider as Source;
 pub use tokn_session_core::{FileSessionCatalog, SessionHeader, SessionHeaderCatalog};
 
 pub struct AgentClient;
@@ -20,6 +19,16 @@ impl AgentClient {
   /// API for latency-sensitive viewers and other metadata-only consumers.
   pub fn list_session_headers(source: Source, session_dir: Option<PathBuf>) -> Result<Vec<SessionHeader>, String> {
     session_source::session_source(source, session_dir)?.list_session_headers()
+  }
+
+  /// Return the first 'limit' headers in discovery order. A zero limit
+  /// requests the full list. File sources can skip older headers entirely.
+  pub fn recent_session_headers(
+    source: Source,
+    session_dir: Option<PathBuf>,
+    limit: usize,
+  ) -> Result<Vec<SessionHeader>, String> {
+    session_source::session_source(source, session_dir)?.recent_session_headers(limit)
   }
 
   /// Observes readable headers and whether absence is authoritative. Missing
@@ -96,36 +105,41 @@ impl AgentClient {
     session_source::session_source(source, None)?.hydrate_session_header(header)
   }
 
-  /// Lists sessions with provider-specific message counts.
-  ///
-  /// This preserves the CLI's counted-list behavior and may scan every session
-  /// body. Prefer [`AgentClient::list_session_headers`] when counts are not
-  /// required.
-  pub fn list_sessions(source: Source, session_dir: Option<PathBuf>) -> Result<Vec<SessionRef>, String> {
-    session_source::session_source(source, session_dir)?.list_sessions()
-  }
-
-  pub fn load_session(source: Source, session_dir: Option<PathBuf>, session: &str) -> Result<LoadedSession, String> {
-    session_source::session_source(source, session_dir)?.load_session(session)
-  }
-
-  pub fn load_session_tree(
+  /// Resolve a single id, unambiguous prefix, or explicit path using only headers.
+  pub fn resolve_session(
     source: Source,
     session_dir: Option<PathBuf>,
-    session: &str,
-  ) -> Result<LoadedSessionTree, String> {
-    let plan = tree_discovery_plan(source, session_dir, session);
-    let client = session_source::session_source(source, plan.session_dir)?;
-    let Some(path) = plan.explicit_path else {
-      return client.load_session_tree(session);
-    };
-
-    let root = client.load_session_path(&path)?;
-    let mut references = client.list_session_relations()?;
-    if let Some(supplemental_dir) = plan.supplemental_dir {
-      references.extend(session_source::session_source(source, Some(supplemental_dir))?.list_session_relations()?);
+    selector: &str,
+  ) -> Result<SessionHeader, String> {
+    let client = session_source::session_source(source, session_dir)?;
+    if let Some(path) = selected_path(source, selector) {
+      return client.selected_path(&path);
     }
-    client.load_session_tree_from(root, references)
+    if let Some(header) = client.native_match(selector)? {
+      return Ok(header);
+    }
+    session_source::select_header(source, &client.list_session_headers()?, selector)
+  }
+
+  pub fn resolve_tree(source: Source, session_dir: Option<PathBuf>, selector: &str) -> Result<SessionTree, String> {
+    if source == Source::WorkBuddy {
+      // Message ancestry does not imply a parent session.
+      return Ok(SessionTree {
+        header: Self::resolve_session(source, session_dir, selector)?,
+        children: Vec::new(),
+      });
+    }
+    let plan = tree_discovery_plan(source, session_dir, selector);
+    let client = session_source::session_source(source, plan.session_dir)?;
+    let mut headers = client.list_session_headers()?;
+    let root = match plan.explicit_path {
+      Some(path) => client.selected_path(&path)?,
+      None => session_source::select_header(source, &headers, selector)?,
+    };
+    if let Some(dir) = plan.supplemental_dir {
+      headers.extend(Self::list_session_headers(source, Some(dir))?);
+    }
+    Ok(session_source::session_tree(root, headers))
   }
 
   pub fn create_session(request: CreateSessionRequest) -> Result<(), String> {
@@ -144,24 +158,24 @@ struct TreeDiscoveryPlan {
   explicit_path: Option<PathBuf>,
 }
 
+fn selected_path(source: Source, selector: &str) -> Option<PathBuf> {
+  let path = Path::new(selector);
+  let candidate = if source == Source::Codex {
+    tokn_session_codex::resolve_rollout_path(path)
+  } else {
+    path.to_path_buf()
+  };
+  (candidate.is_file() || (source == Source::Grok && candidate.is_dir())).then_some(candidate)
+}
+
 fn tree_discovery_plan(source: Source, session_dir: Option<PathBuf>, session: &str) -> TreeDiscoveryPlan {
-  if matches!(source, Source::OpenCode | Source::WorkBuddy | Source::ZCode) {
+  let Some(session_path) = selected_path(source, session) else {
     return TreeDiscoveryPlan {
       session_dir,
       supplemental_dir: None,
       explicit_path: None,
     };
-  }
-
-  let session_path = Path::new(session);
-  if !session_path.is_file() {
-    return TreeDiscoveryPlan {
-      session_dir,
-      supplemental_dir: None,
-      explicit_path: None,
-    };
-  }
-
+  };
   let supplemental_dir = session_dir.is_none().then(|| {
     session_path
       .parent()
@@ -172,7 +186,7 @@ fn tree_discovery_plan(source: Source, session_dir: Option<PathBuf>, session: &s
   TreeDiscoveryPlan {
     session_dir,
     supplemental_dir,
-    explicit_path: Some(session_path.to_path_buf()),
+    explicit_path: Some(session_path),
   }
 }
 
@@ -409,76 +423,69 @@ mod tests {
       std::fs::write(folder.join("session.jsonl"), content).unwrap();
     }
     let path = dir.path().join("root/session.jsonl");
-    let tree = AgentClient::load_session_tree(Source::Dsh, Some(dir.path().into()), path.to_str().unwrap()).unwrap();
-    assert_eq!(tree.session.reference.id, "root");
+    let tree = AgentClient::resolve_tree(Source::Dsh, Some(dir.path().into()), path.to_str().unwrap()).unwrap();
+    assert_eq!(tree.header.id, "root");
     assert_eq!(tree.children.len(), 1);
-    assert_eq!(tree.children[0].session.reference.id, "child");
-    assert_eq!(tree.children[0].session.reference.message_count, 3);
+    assert_eq!(tree.children[0].header.id, "child");
+    assert_eq!(tree.children[0].header.parent_session_id.as_deref(), Some("root"));
   }
 
   #[test]
   fn loads_codex_session_tree_recursively() {
     let fixtures = fixture_path("codex");
-    let tree =
-      AgentClient::load_session_tree(Source::Codex, Some(fixtures), "tree-root").expect("fixture tree should load");
+    let tree = AgentClient::resolve_tree(Source::Codex, Some(fixtures), "tree-root").expect("fixture tree should load");
 
-    assert_eq!(tree.session.reference.id, "tree-root");
+    assert_eq!(tree.header.id, "tree-root");
     assert_eq!(tree.children.len(), 1);
-    assert_eq!(tree.children[0].session.reference.id, "tree-child");
+    assert_eq!(tree.children[0].header.id, "tree-child");
     assert_eq!(
-      tree.children[0]
-        .session
-        .reference
-        .path
-        .file_name()
-        .and_then(|name| name.to_str()),
+      tree.children[0].header.path.file_name().and_then(|name| name.to_str()),
       Some("tree_child.jsonl")
     );
     assert_eq!(tree.children[0].children.len(), 1);
-    assert_eq!(tree.children[0].children[0].session.reference.id, "tree-grandchild");
+    assert_eq!(tree.children[0].children[0].header.id, "tree-grandchild");
   }
 
   #[test]
   fn discovers_codex_siblings_for_an_explicit_session_path() {
     let fixtures = fixture_path("codex");
     let root = fixtures.join("tree_root.jsonl");
-    let tree = AgentClient::load_session_tree(
+    let tree = AgentClient::resolve_tree(
       Source::Codex,
       Some(fixtures),
       root.to_str().expect("fixture path should be utf-8"),
     )
     .expect("fixture tree should load");
 
-    assert_eq!(tree.session.reference.id, "tree-root");
+    assert_eq!(tree.header.id, "tree-root");
     assert_eq!(tree.children.len(), 1);
-    assert_eq!(tree.children[0].session.reference.id, "tree-child");
+    assert_eq!(tree.children[0].header.id, "tree-child");
   }
 
   #[test]
   fn loads_pi_session_tree_from_parent_paths() {
     let fixtures = fixture_path("pi");
-    let tree =
-      AgentClient::load_session_tree(Source::Pi, Some(fixtures), "pi-tree-root").expect("fixture tree should load");
+    let tree = AgentClient::resolve_tree(Source::Pi, Some(fixtures), "pi-tree-root").expect("fixture tree should load");
 
-    assert_eq!(tree.session.reference.id, "pi-tree-root");
+    assert_eq!(tree.header.id, "pi-tree-root");
     assert_eq!(tree.children.len(), 1);
-    assert_eq!(tree.children[0].session.reference.id, "pi-tree-child");
+    assert_eq!(tree.children[0].header.id, "pi-tree-child");
   }
 
   #[test]
   fn discovers_pi_siblings_for_an_explicit_session_path() {
     let fixtures = fixture_path("pi");
     let root = fixtures.join("tree_parent.jsonl");
-    let tree = AgentClient::load_session_tree(
+    let tree = AgentClient::resolve_tree(
       Source::Pi,
       Some(fixtures),
       root.to_str().expect("fixture path should be utf-8"),
     )
     .expect("fixture tree should load");
 
-    assert_eq!(tree.session.reference.id, "pi-tree-root");
+    assert_eq!(tree.header.id, "pi-tree-root");
     assert_eq!(tree.children.len(), 1);
-    assert_eq!(tree.children[0].session.reference.id, "pi-tree-child");
+    assert_eq!(tree.children[0].header.id, "pi-tree-child");
   }
 
   #[test]
@@ -499,15 +506,15 @@ mod tests {
   fn explicit_codex_path_finds_descendants_in_other_discovery_subdirectories() {
     let fixtures = fixture_path("codex/tree_cross_day");
     let root = fixtures.join("day_one/root.jsonl");
-    let tree = AgentClient::load_session_tree(
+    let tree = AgentClient::resolve_tree(
       Source::Codex,
       Some(fixtures),
       root.to_str().expect("fixture path should be utf-8"),
     )
     .expect("cross-directory fixture tree should load");
 
-    assert_eq!(tree.session.reference.id, "cross-day-root");
+    assert_eq!(tree.header.id, "cross-day-root");
     assert_eq!(tree.children.len(), 1);
-    assert_eq!(tree.children[0].session.reference.id, "cross-day-child");
+    assert_eq!(tree.children[0].header.id, "cross-day-child");
   }
 }

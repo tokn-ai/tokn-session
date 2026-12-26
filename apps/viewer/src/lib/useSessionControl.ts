@@ -1,3 +1,4 @@
+import { useSubscriptionRead } from "./useSubscriptionRead";
 import { createContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createUuid } from "./id";
 import { getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
@@ -62,7 +63,7 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     latest_view.current = apply(old.owner === target ? old : emptyView(target));
     setView(latest_view.current);
   }, []);
-  const readStatus = useCallback(async (quiet: boolean, acknowledge_stop = false) => {
+  const readStatus = useCallback(async (quiet = false, acknowledge_stop = false) => {
     if (!session_key || busy.current || !active.current || latest_owner.current !== owner) return;
     if (!quiet) update(owner, (old) => ({ ...old, checking: true, error: null, stop_error: acknowledge_stop ? null : old.stop_error }));
     const current = generation.current;
@@ -129,22 +130,38 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     });
     return () => { active.current = false; ++generation.current; stop(); };
   }, [owner, transport, update]);
-  useEffect(() => { void readStatus(false); }, [readStatus, session?.is_running, refresh_key]);
+  const readConnected = useSubscriptionRead(readStatus, refresh_key, live_activity, session?.is_running);
 
   useEffect(() => {
     if (!session_key || (!live_activity && !watch_codex_rpc)) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let stopOutput: (() => void) | undefined;
+    if (provider === "qoder" || provider === "grok") {
+      void transport.listen<{ session_key: string | null }>("session-live-output-changed", ({ payload }) => {
+        if (!cancelled && (payload.session_key === null || payload.session_key === session_key)) void readStatus(true);
+      }).then((stop) => {
+        if (cancelled) stop();
+        else {
+          stopOutput = stop;
+          // The routing listener may have already refreshed while this
+          // listener was still connecting. Catch up on the missing interval.
+          if (unlisten) void readStatus(true);
+        }
+      }).catch(() => {
+        if (!cancelled) update(owner, (old) => ({ ...old, error: "Live output is unavailable. Refresh to check this session." }));
+      });
+    }
     void transport.listen("rpc-runtimes-changed", () => {
       if (!cancelled) void readStatus(watch_codex_rpc);
     }).then((stop) => {
       if (cancelled) stop();
-      else { unlisten = stop; void readStatus(watch_codex_rpc); }
+      else { unlisten = stop; void (watch_codex_rpc ? readStatus(true) : readConnected()); }
     }).catch(() => {
       if (!cancelled) update(owner, (old) => ({ ...old, error: "Live control updates are unavailable. Retry control to check this session." }));
     });
-    return () => { cancelled = true; unlisten?.(); };
-  }, [owner, live_activity, watch_codex_rpc, readStatus, session_key, transport, update]);
+    return () => { cancelled = true; unlisten?.(); stopOutput?.(); };
+  }, [owner, provider, live_activity, watch_codex_rpc, readStatus, readConnected, session_key, transport, update]);
 
   function actionStatus() {
     const current = latest_view.current;

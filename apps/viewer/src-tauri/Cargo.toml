@@ -1,7 +1,7 @@
 [package]
 name = "tokn-session-viewer"
 version.workspace = true
-description = "Read-only desktop viewer for agent sessions"
+description = "Desktop viewer for live and historical agent sessions"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -36,8 +36,7 @@ tauri-plugin-opener = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-viewer-core.workspace = true
 tokn-viewer-connection.workspace = true
-tokn-session-relay.workspace = true
-tokn-session-hub = { path = "../../../crates/hub" }
+tokn-session-hub.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

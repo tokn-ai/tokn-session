@@ -15,7 +15,7 @@ const creation_options: SessionCreationOptions = { project_id: "project", provid
 const summary: SessionSummary = {
   session_key: "pi:real", session_id: "real", parent_session_id: null, is_subagent: false, provider: "pi", title: "New task", preview: "Hello",
   project: "Repo", cwd: "/repo", updated_at_ms: 1, timestamp: null, agent_path: null, agent_nickname: null, agent_role: null,
-  child_count: 0, message_count: null, event_count: null, history_status: null, has_unread: false,
+  child_count: 0, has_unread: false,
 };
 function state(request_id: string, overrides: Partial<ManagedSessionSnapshot> = {}): ManagedSessionSnapshot {
   return { revision: 1, request_id, project_id: project.project_id, provider: "pi", status: "starting", session_id: "real", session_key: "pi:real", session: null, message: null, pending_dialog: null, ...overrides };

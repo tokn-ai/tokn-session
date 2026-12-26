@@ -1,4 +1,4 @@
-import type { EventDetail, EventSummary } from "../lib/types";
+import type { EventDetail, TimelineItem } from "../lib/types";
 import { MarkdownContent } from "./MarkdownContent";
 import { readableEventContent } from "../lib/state";
 import { DetailRefreshError } from "./DetailRefreshError";
@@ -10,7 +10,7 @@ const SCOPE_LABELS: Record<string, string> = {
 };
 
 export function CompactionCard({ event, detail, error, is_loading, on_retry }: {
-  event: EventSummary;
+  event: TimelineItem;
   detail: EventDetail | null;
   error: string | null;
   is_loading: boolean;

@@ -8,10 +8,11 @@ fn normalize(records: Vec<Value>) -> Vec<Value> {
   let mut lines = vec![header.to_string()];
   lines.extend(records.into_iter().map(|record| record.to_string()));
   std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-  let session = DshSessionSource::new(None).load_session_path(&path).unwrap();
+  let session = DshSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   session
-    .events
-    .into_iter()
+    .into_observations()
     .skip(1)
     .map(|event| serde_json::to_value(event).unwrap())
     .collect()

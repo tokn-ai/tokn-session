@@ -284,6 +284,7 @@ impl WorkBuddyNormalizer {
           None
         };
       events.push(AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata,
         images: Vec::new(),
         provenance: None,
@@ -362,6 +363,7 @@ impl WorkBuddyNormalizer {
     let mut events = Vec::new();
     if text.is_some() {
       events.push(AgentEvent::Reasoning(ReasoningEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         provenance: None,
         provider: Provider::WorkBuddy,
         session_id: Some(session_id.clone()),

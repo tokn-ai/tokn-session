@@ -5,10 +5,10 @@ use tokn_opencode_protocol::rollout::{
   v1::{FilePart, MessageItem, PartItem, TokenUsage, ToolState, ToolStateItem},
 };
 use tokn_session_core::{
-  AgentEvent, MessageDelivery, MessageEvent, MessageImage, MessageImageSource, MessageProvenance, MetadataEvent,
-  MetadataKind, ModelOrigin, Phase, Provider, ProviderChanged, ReasoningEvent, ResponseMetadata, Role, SessionStarted,
-  ToolCallEvent, ToolRecordKind, ToolTransport, UnknownEvent, UsageEvent, UsageKind, tool_kind_for_optional_name,
-  tool_summary_for_io,
+  AgentEvent, MessageDelivery, MessageEvent, MessageProvenance, MetadataEvent, MetadataKind, ModelOrigin, Phase,
+  Provider, ProviderChanged, ReasoningEvent, RecordedImage, RecordedImageSource, ResponseMetadata, Role,
+  SessionStarted, ToolCallEvent, ToolRecordKind, ToolTransport, UnknownEvent, UsageEvent, UsageKind,
+  tool_kind_for_optional_name, tool_summary_for_io,
 };
 
 mod v2;
@@ -363,6 +363,7 @@ impl OpenCodeNormalizer {
     let mut events = Vec::with_capacity(unknowns.len() + 1);
     if !text.is_empty() || !images.is_empty() {
       events.push(AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images,
         provenance,
@@ -443,6 +444,7 @@ impl OpenCodeNormalizer {
 
     match item {
       PartItem::Text(part) => vec![AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provenance: provenance.clone(),
@@ -457,6 +459,7 @@ impl OpenCodeNormalizer {
         timestamp: timestamp(time_created),
       })],
       PartItem::File(file) if is_image_file(&file) => vec![AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: vec![recorded_file_image(file, part_id)],
         provenance: provenance.clone(),
@@ -478,6 +481,7 @@ impl OpenCodeNormalizer {
           .and_then(Value::as_str)
           .map(str::to_string);
         vec![AgentEvent::Reasoning(ReasoningEvent {
+          text_update: tokn_session_core::TextUpdate::Snapshot,
           provenance: provenance.clone(),
           provider: self.provider,
           session_id: Some(self.session_id.clone()),
@@ -617,6 +621,7 @@ impl OpenCodeNormalizer {
     }
     annotate_response_messages(
       &mut events,
+      message_native.get("finish").and_then(Value::as_str),
       recorded_response_model(self.provider, message_native, self.current_zcode_models),
     );
     events.extend(malformed_usage);
@@ -650,12 +655,17 @@ fn recorded_response_model(provider: Provider, native: &Value, current_zcode_mod
   )
 }
 
-fn annotate_response_messages(events: &mut [AgentEvent], metadata: Option<ResponseMetadata>) {
+fn annotate_response_messages(events: &mut [AgentEvent], finish: Option<&str>, metadata: Option<ResponseMetadata>) {
   for event in events {
     if let AgentEvent::Message(message) = event
       && message.role == Role::Assistant
       && message.provenance.as_ref().and_then(|provenance| provenance.display) != Some(false)
     {
+      // A tool handoff completes a model call within the same user turn.
+      // Keep text and images available in Work without announcing a final reply.
+      if finish == Some("tool-calls") {
+        message.delivery = MessageDelivery::Commentary;
+      }
       message.response_metadata.clone_from(&metadata);
     }
   }
@@ -666,10 +676,10 @@ fn is_image_file(file: &FilePart) -> bool {
     || file.url.as_deref().is_some_and(|url| url.starts_with("data:image/"))
 }
 
-fn recorded_file_image(file: FilePart, part_id: String) -> MessageImage {
+fn recorded_file_image(file: FilePart, part_id: String) -> RecordedImage {
   let image_id = file.identity.id.unwrap_or(part_id);
   if let Some(url) = file.url {
-    return MessageImage::from_url(image_id, url, file.mime, file.filename);
+    return RecordedImage::from_url(image_id, url, file.mime, file.filename);
   }
   let path = file
     .source
@@ -677,13 +687,13 @@ fn recorded_file_image(file: FilePart, part_id: String) -> MessageImage {
     .filter(|source| source["type"] == "file")
     .and_then(|source| source.get("path"))
     .and_then(Value::as_str);
-  MessageImage {
+  RecordedImage {
     image_id,
     mime_type: file.mime,
     name: file.filename,
     source: path
-      .map(|path| MessageImageSource::LocalFile { path: path.into() })
-      .unwrap_or(MessageImageSource::Unavailable { reference: None }),
+      .map(|path| RecordedImageSource::LocalFile { path: path.into() })
+      .unwrap_or(RecordedImageSource::Unavailable { reference: None }),
   }
 }
 
@@ -1287,11 +1297,11 @@ mod tests {
       );
       assert_eq!(message.images[0].name.as_deref(), Some("picture.png"));
       assert!(
-        matches!(&message.images[1].source, tokn_session_core::MessageImageSource::LocalFile { path } if path.to_str() == Some("/tmp/a b.png"))
+        matches!(&message.images[1].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("/tmp/a b.png"))
       );
       assert!(matches!(
         &message.images[2].source,
-        tokn_session_core::MessageImageSource::Unavailable { .. }
+        tokn_session_core::RecordedImageSource::Unavailable { .. }
       ));
       assert_eq!(document.native_type.as_deref(), Some("part.file"));
       let events = normalizer.normalize_message(message_row(
@@ -1303,8 +1313,50 @@ mod tests {
         )],
       ));
       assert!(
-        matches!(&events[..], [AgentEvent::Message(message)] if message.role == Role::Assistant && matches!(&message.images[0].source, tokn_session_core::MessageImageSource::LocalFile { path } if path.to_str() == Some("relative.png")))
+        matches!(&events[..], [AgentEvent::Message(message)] if message.role == Role::Assistant && matches!(&message.images[0].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("relative.png")))
       );
+    }
+  }
+
+  #[test]
+  fn tool_handoff_text_is_commentary_and_a_stop_is_still_final() {
+    use tokn_session_core::Provider;
+    for (finish, delivery) in [
+      ("tool-calls", MessageDelivery::Commentary),
+      ("stop", MessageDelivery::Final),
+    ] {
+      for provider in [Provider::OpenCode, Provider::ZCode] {
+        let mut normalizer = OpenCodeNormalizer::with_provider("session".into(), provider);
+        let events = normalizer.normalize_message(message_row(
+          "reply",
+          json!({"role":"assistant","time":{"created":1,"completed":2},"finish":finish}),
+          vec![
+            part_row("text", json!({"type":"text","text":"checking"})),
+            part_row("image", json!({"type":"file","mime":"image/png","url":"relative.png"})),
+          ],
+        ));
+        let messages: Vec<_> = events
+          .iter()
+          .filter_map(|event| match event {
+            AgentEvent::Message(message) => Some(message),
+            _ => None,
+          })
+          .collect();
+        assert_eq!(messages.len(), 2);
+        assert!(
+          messages
+            .iter()
+            .all(|message| message.delivery == delivery && message.phase == Phase::Finished)
+        );
+      }
+      let mut normalizer = OpenCodeNormalizer::new("session".into());
+      let message = serde_json::from_value::<V2MessageData>(json!({
+        "type":"assistant","id":"reply","agent":"build","model":{"providerID":"provider","id":"model"},
+        "content":[{"type":"text","text":"checking"}],"time":{"created":1,"completed":2},"finish":finish
+      }))
+      .unwrap();
+      let events = normalizer.normalize_v2_message(&message);
+      assert_eq!(response_message(&events).delivery, delivery);
     }
   }
 

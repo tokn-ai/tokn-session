@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokn_session_core::{AgentEvent, NormalizedRecord, Role};
-use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionCache, OpenCodeSessionSource};
+use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionSource};
 use tokn_session_zcode::ZCodeSessionSource;
 
 fn database() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -14,6 +14,13 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
   (root, path)
 }
 
+fn initial_record(record: &CompactRecord) -> &NormalizedRecord {
+  match record {
+    CompactRecord::Changed(row) => row,
+    CompactRecord::Reused(_) => panic!("a first read must supply every record"),
+  }
+}
+
 fn records_json<'a>(records: impl IntoIterator<Item = &'a NormalizedRecord>) -> Vec<Value> {
   records
     .into_iter()
@@ -22,7 +29,7 @@ fn records_json<'a>(records: impl IntoIterator<Item = &'a NormalizedRecord>) -> 
 }
 
 #[test]
-fn current_native_selection_and_order_match_direct_cached_and_compact_reads() {
+fn current_native_selection_and_order_match_direct_and_incremental_reads() {
   let (_root, path) = database();
   let source = OpenCodeSessionSource::for_zcode(Some(path.clone()));
   let direct = source.load_session_records_exact("sess_current", true).unwrap();
@@ -79,24 +86,11 @@ fn current_native_selection_and_order_match_direct_cached_and_compact_reads() {
     .collect();
   assert_eq!(kinds, ["reasoning", "screenshot", "text", "image", "tool", "usage"]);
   let json = records_json(&direct.records);
-  let mut cache = OpenCodeSessionCache::default();
-  let cached = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
-    .unwrap();
-  assert_eq!(records_json(cached.records.iter().map(AsRef::as_ref)), json);
   let mut compact = OpenCodeCompactCache::default();
   let first = source
     .load_session_records_compact_exact("sess_current", true, &mut compact)
     .unwrap();
-  let changed: Vec<_> = first
-    .records
-    .iter()
-    .map(|record| match record {
-      CompactRecord::Changed(record) => record.as_ref(),
-      CompactRecord::Reused(_) => panic!("first read must materialize records"),
-    })
-    .collect();
-  assert_eq!(records_json(changed), json);
+  assert_eq!(records_json(first.records.iter().map(initial_record)), json);
   let header_source = ZCodeSessionSource::new(Some(path));
   let header = header_source.session_header_exact("sess_current").unwrap();
   assert_eq!(
@@ -106,15 +100,11 @@ fn current_native_selection_and_order_match_direct_cached_and_compact_reads() {
 }
 
 #[test]
-fn sequence_only_reordering_is_observed_by_follow_and_compact_caches() {
+fn sequence_only_reordering_is_observed_by_the_incremental_reader() {
   let (_root, path) = database();
   let source = OpenCodeSessionSource::for_zcode(Some(path.clone()));
-  let mut cache = OpenCodeSessionCache::default();
   let mut compact = OpenCodeCompactCache::default();
   let first = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
-    .unwrap();
-  source
     .load_session_records_compact_exact("sess_current", true, &mut compact)
     .unwrap();
   Connection::open(path)
@@ -122,13 +112,6 @@ fn sequence_only_reordering_is_observed_by_follow_and_compact_caches() {
     .execute("update message set sequence=4 where id='z_user'", [])
     .unwrap();
   let direct = source.load_session_records_exact("sess_current", true).unwrap();
-  let cached = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
-    .unwrap();
-  assert_eq!(
-    records_json(cached.records.iter().map(AsRef::as_ref)),
-    records_json(&direct.records)
-  );
   let next = source
     .load_session_records_compact_exact("sess_current", true, &mut compact)
     .unwrap();
@@ -137,11 +120,11 @@ fn sequence_only_reordering_is_observed_by_follow_and_compact_caches() {
     .iter()
     .map(|record| match record {
       CompactRecord::Changed(record) => record.as_ref(),
-      CompactRecord::Reused(position) => first.records[*position].as_ref(),
+      CompactRecord::Reused(position) => initial_record(&first.records[*position]),
     })
     .collect();
   assert_eq!(records_json(materialized), records_json(&direct.records));
-  assert_eq!(cached.reference.preview.as_deref(), Some("Visible second prompt"));
+  assert_eq!(next.reference.preview.as_deref(), Some("Visible second prompt"));
 }
 
 #[test]
@@ -150,12 +133,8 @@ fn append_only_edits_replace_the_visible_branch_on_all_read_paths() {
   let source = OpenCodeSessionSource::for_zcode(Some(path.clone()));
   let headers = ZCodeSessionSource::new(Some(path.clone()));
   let connection = Connection::open(&path).unwrap();
-  let mut cache = OpenCodeSessionCache::default();
   let mut compact = OpenCodeCompactCache::default();
   let mut previous = source.load_session_records_exact("sess_current", true).unwrap().records;
-  source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
-    .unwrap();
   source
     .load_session_records_compact_exact("sess_current", true, &mut compact)
     .unwrap();
@@ -224,13 +203,6 @@ fn append_only_edits_replace_the_visible_branch_on_all_read_paths() {
       Some("Visible first prompt")
     );
 
-    let cached = source
-      .load_session_records_cached_exact("sess_current", true, &mut cache)
-      .unwrap();
-    assert_eq!(
-      records_json(cached.records.iter().map(AsRef::as_ref)),
-      records_json(&direct.records)
-    );
     let next = source
       .load_session_records_compact_exact("sess_current", true, &mut compact)
       .unwrap();
@@ -249,7 +221,7 @@ fn append_only_edits_replace_the_visible_branch_on_all_read_paths() {
   assert_eq!(physical_count, 6);
   assert_eq!(
     opencode
-      .load_session_exact("sess_current")
+      .load_session_records_exact("sess_current", false)
       .unwrap()
       .reference
       .message_count,
@@ -300,13 +272,14 @@ fn incomplete_block_indexes_preserve_physical_order_and_part_sequence_edits_are_
     )
     .unwrap();
   let source = OpenCodeSessionSource::for_zcode(Some(path));
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   let first = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .load_session_records_compact_exact("sess_current", true, &mut cache)
     .unwrap();
   let reply = first
     .records
     .iter()
+    .map(initial_record)
     .find(|record| record.record_id == "message:a_reply")
     .unwrap();
   assert!(
@@ -318,15 +291,25 @@ fn incomplete_block_indexes_preserve_physical_order_and_part_sequence_edits_are_
     .unwrap();
   let direct = source.load_session_records_exact("sess_current", true).unwrap();
   let next = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .load_session_records_compact_exact("sess_current", true, &mut cache)
     .unwrap();
   assert_eq!(
-    records_json(next.records.iter().map(AsRef::as_ref)),
+    records_json(next.records.iter().map(|record| match record {
+      CompactRecord::Changed(row) => row.as_ref(),
+      CompactRecord::Reused(position) => initial_record(&first.records[*position]),
+    })),
     records_json(&direct.records)
   );
   let reply = next
     .records
     .iter()
+    .filter_map(|record| {
+      if let CompactRecord::Changed(row) = record {
+        Some(row)
+      } else {
+        None
+      }
+    })
     .find(|record| record.record_id == "message:a_reply")
     .unwrap();
   assert!(matches!(&reply.events[1], AgentEvent::Message(message) if !message.images.is_empty()));
@@ -385,12 +368,12 @@ fn optional_sequence_columns_and_opencode_identity_keep_legacy_behavior() {
       "message:z_user"
     ]
   );
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   let cached = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .load_session_records_compact_exact("sess_current", true, &mut cache)
     .unwrap();
   assert_eq!(
-    records_json(cached.records.iter().map(AsRef::as_ref)),
+    records_json(cached.records.iter().map(initial_record)),
     records_json(&direct.records)
   );
 }
@@ -437,12 +420,12 @@ fn migrated_store_does_not_resurrect_rollback_models_when_current_members_are_mi
     reply.native.as_ref().unwrap().pointer("/data/providerID"),
     Some(&Value::String("stale".into()))
   );
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   let cached = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .load_session_records_compact_exact("sess_current", true, &mut cache)
     .unwrap();
   assert_eq!(
-    records_json(cached.records.iter().map(AsRef::as_ref)),
+    records_json(cached.records.iter().map(initial_record)),
     records_json(&direct.records)
   );
 }
@@ -472,9 +455,9 @@ fn malformed_rollback_snapshot_does_not_hide_current_user_preview_or_model() {
       .any(|event| matches!(event, AgentEvent::ProviderChanged(model)
     if model.model_provider.as_deref() == Some("current") && model.model_id.as_deref() == Some("primary")))
   );
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   let cached = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .load_session_records_compact_exact("sess_current", true, &mut cache)
     .unwrap();
   assert_eq!(cached.reference.preview.as_deref(), Some("Visible first prompt"));
 }
@@ -512,19 +495,13 @@ fn native_task_type_is_preserved_with_lineage_in_every_metadata_path() {
     assert_eq!(listed[0].parent_session_id.as_deref(), Some("sess_parent"));
     assert_eq!(
       source
-        .load_session_exact("sess_current")
+        .load_session_records_exact("sess_current", false)
         .unwrap()
         .reference
         .agent_role
         .as_deref(),
       Some(kind)
     );
-    let mut cache = OpenCodeSessionCache::default();
-    let cached = shared
-      .load_session_records_cached_exact("sess_current", false, &mut cache)
-      .unwrap();
-    assert_eq!(cached.header.agent_role.as_deref(), Some(kind));
-    assert_eq!(cached.reference.agent_role.as_deref(), Some(kind));
     let mut compact = OpenCodeCompactCache::default();
     let compact = shared
       .load_session_records_compact_exact("sess_current", false, &mut compact)
@@ -563,7 +540,7 @@ fn native_task_type_is_preserved_with_lineage_in_every_metadata_path() {
   assert!(source.list_session_headers().unwrap()[0].agent_role.is_none());
   assert!(
     source
-      .load_session_exact("sess_current")
+      .load_session_records_exact("sess_current", false)
       .unwrap()
       .reference
       .agent_role
@@ -586,12 +563,12 @@ fn opencode_reads_do_not_interpret_zcode_extensions() {
   // unrelated migration view would also throw an integer overflow.
   let source = OpenCodeSessionSource::new(Some(path));
   let direct = source.load_session_records_exact("sess_current", true).unwrap();
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   let cached = source
-    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .load_session_records_compact_exact("sess_current", true, &mut cache)
     .unwrap();
   assert_eq!(
-    records_json(cached.records.iter().map(AsRef::as_ref)),
+    records_json(cached.records.iter().map(initial_record)),
     records_json(&direct.records)
   );
 }

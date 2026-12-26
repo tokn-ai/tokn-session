@@ -1,5 +1,7 @@
 import { viewerStorageScope } from "./transport";
-import type { EventPageResponse, EventSummary, LoadEventPageRequest } from "./types";
+import type { SessionView, TimelineItem } from "./types";
+import type { OpenSessionRequest } from "./types";
+export type WindowRequest = Pick<OpenSessionRequest, "session_key" | "history_cursor">;
 
 export interface ReadingAnchor {
   slot_key: string;
@@ -12,6 +14,7 @@ export interface ReadingPosition {
   anchors: ReadingAnchor[];
   last_event: string;
   at_end: boolean;
+  window_cursor?: string;
 }
 
 const STORAGE_KEY = "tokn.viewer.reading-positions.v1";
@@ -37,6 +40,8 @@ export function readReadingPosition(session_key: string): ReadingPosition | null
     const key = positionKey(session_key);
     const value = pendingPositions.get(key) ?? positions()[key];
     if (!value || typeof value.last_event !== "string" || typeof value.at_end !== "boolean"
+      || (value.window_cursor !== undefined && (typeof value.window_cursor !== "string"
+        || !/^at\.history\.v1\.(?:[0-9a-f]{2}){1,128}\.[0-9a-f]{1,16}$/.test(value.window_cursor)))
       || !Array.isArray(value.anchors) || !value.anchors.length
       || !value.anchors.every((anchor) => typeof anchor.slot_key === "string"
         && typeof anchor.type === "string" && (anchor.timestamp === null || typeof anchor.timestamp === "string")
@@ -71,37 +76,37 @@ export function flushReadingPositions() {
   pendingPositions.clear();
 }
 
-export function readingEventKey(event: EventSummary): string {
+export function readingEventKey(event: TimelineItem): string {
   return JSON.stringify([event.slot_key ?? event.event_key, event.type, event.timestamp]);
 }
 
-export function matchesReadingAnchor(event: EventSummary, anchor: ReadingAnchor): boolean {
+export function matchesReadingAnchor(event: TimelineItem, anchor: ReadingAnchor): boolean {
   return (event.slot_key ?? event.event_key) === anchor.slot_key
     && event.type === anchor.type && event.timestamp === anchor.timestamp;
 }
 
 /** Recover retained history before publishing a replacement page to the UI. */
-export async function loadReadingWindow(
+export async function loadReadingWindow<T extends SessionView>(
   session_key: string,
   position: Pick<ReadingPosition, "anchors"> | null,
-  load: (request: LoadEventPageRequest) => Promise<EventPageResponse>,
+  load: (request: WindowRequest) => Promise<T>,
   is_current: () => boolean,
-  initial_page?: EventPageResponse,
-): Promise<EventPageResponse> {
-  let page = initial_page ?? await load({ session_key, window_mode: "retained", direction: "backward" });
+  initial_page?: T,
+): Promise<T> {
+  let page = initial_page ?? await load({ session_key });
   let fallback = page;
   const cursors = new Set<string>();
   while (position && is_current() && page.previous_cursor
-    && !page.events.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
+    && !page.timeline.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
     const cursor = page.previous_cursor;
     if (cursors.has(cursor)) break;
     cursors.add(cursor);
-    page = await load({ session_key, window_mode: "earlier", direction: "backward", cursor });
-    if (position.anchors.some((anchor) => page.events.some((event) => matchesReadingAnchor(event, anchor)))) {
+    page = await load({ session_key, history_cursor: cursor });
+    if (position.anchors.some((anchor) => page.timeline.some((event) => matchesReadingAnchor(event, anchor)))) {
       fallback = page;
     }
   }
-  if (position && !page.events.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
+  if (position && !page.timeline.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
     // A rollback, changed projection, or removed row can invalidate a bookmark.
     // Never publish the whole backfilled history merely because the search
     // exhausted it: that turns a missing anchor into a jump to session start.

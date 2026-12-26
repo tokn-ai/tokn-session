@@ -446,10 +446,9 @@ async fn wait_for_child_reply(client: &Client, parent: &Session, parent_id: &str
         assert_eq!(record.parent_session_id.as_deref(), Some(parent_id));
         if client
           .session_by_key(record.session_key.clone())
-          .history(None, 50)
+          .read_window(tokn_session_sdk::viewer::UpdateLevel::Messages, None)
           .await?
-          .events
-          .iter()
+          .timeline()
           .any(|event| event.role.as_deref() == Some("assistant") && event.summary.contains(RIGHT.reply))
         {
           return Ok(());

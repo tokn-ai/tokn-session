@@ -40,6 +40,53 @@ describe("image resource cache", () => {
     expect(loadSessionImage).toHaveBeenCalledTimes(3);
     first_host.clear(); second_host.clear();
   });
+  it("releases URLs as rows leave the window and preserves a same-commit remount", async () => {
+    const cache = new ImageBlobCache(send);
+    const first = cache.acquire(request);
+    const url = await first.ready;
+    first.release();
+    const remounted = cache.acquire(request);
+    expect(await remounted.ready).toBe(url);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    remounted.release();
+    remounted.release();
+    await Promise.resolve();
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith(url);
+    const revisited = cache.acquire(request);
+    expect(await revisited.ready).not.toBe(url);
+    revisited.release();
+  });
+  it("counts detached requests until completion and skips decoding a late page", async () => {
+    const cache = new ImageBlobCache(send, 100, 1);
+    const detached = cache.acquire(request);
+    detached.release();
+    const blocked = cache.acquire({ ...request, image_id: "next" });
+    await expect(blocked.ready).rejects.toThrow("Too many images");
+    await expect(detached.ready).rejects.toThrow("no longer visible");
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    const next = cache.acquire({ ...request, image_id: "next" });
+    await expect(next.ready).resolves.toMatch(/^blob:/);
+    next.release();
+  });
+  it("avoids repeated reads for failures on overlapping pages until expiry or retry", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    try {
+      const cache = new ImageBlobCache(send);
+      vi.mocked(loadSessionImage).mockRejectedValueOnce("unavailable").mockRejectedValueOnce("unavailable");
+      await expect(cache.acquire(request, "a").ready).rejects.toBe("unavailable");
+      await expect(cache.acquire(request, "a").ready).rejects.toThrow("unavailable");
+      expect(loadSessionImage).toHaveBeenCalledOnce();
+      now.mockReturnValue(30_000);
+      await expect(cache.acquire(request, "a").ready).rejects.toBe("unavailable");
+      await expect(cache.acquire(request, "b").ready).resolves.toMatch(/^blob:/);
+      cache.retry(request, "a");
+      await expect(cache.acquire(request, "a").ready).resolves.toMatch(/^blob:/);
+      expect(loadSessionImage).toHaveBeenCalledTimes(4);
+      cache.clear();
+    } finally {
+      now.mockRestore();
+    }
+  });
   it("discards a late disconnected response before allocating its URL", async () => {
     let resolve!: (value: LoadSessionImageResponse) => void;
     vi.mocked(loadSessionImage).mockReturnValue(new Promise((done) => { resolve = done; }));

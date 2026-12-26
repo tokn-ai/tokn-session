@@ -8,6 +8,9 @@ use crate::{
 };
 use tokn_interaction_core::InteractionError;
 
+pub(super) const OPENCODE_READ_ONLY: &str =
+  "Only verified OpenCode V2 history can use an OpenCode RPC runtime; V1 and mixed histories remain read-only";
+
 impl ViewerService {
   pub async fn get_rpc_runtime_profiles(&self) -> Result<RpcRuntimeProfilesSnapshot, String> {
     self.check_managed_workspace()?;
@@ -261,10 +264,10 @@ impl ViewerService {
     let key = encode_session_key(&decode_session_key(&request.session_key)?)?;
     Ok(self.sessions.runtimes.binding(&key))
   }
-  pub(super) fn verify_opencode_control(&self, locator: &SessionLocator) -> Result<(), String> {
+  pub(super) fn opencode_control_supported(&self, locator: &SessionLocator) -> Result<bool, String> {
     use tokn_session_opencode::{OpenCodeHistoryFormat, OpenCodeSessionSource};
     match OpenCodeSessionSource::new(Some(locator.source_path.clone())).history_format_exact(&locator.session_id)? {
-      OpenCodeHistoryFormat::V2 => Ok(()),
+      OpenCodeHistoryFormat::V2 => Ok(true),
       OpenCodeHistoryFormat::Empty
         if self
           .sessions
@@ -283,12 +286,9 @@ impl ViewerService {
             })
           }) =>
       {
-        Ok(())
+        Ok(true)
       }
-      _ => Err(
-        "Only verified OpenCode V2 history can use an OpenCode RPC runtime; V1 and mixed histories remain read-only"
-          .into(),
-      ),
+      _ => Ok(false),
     }
   }
   fn verify_rpc_history(&self, key: &str) -> Result<(tokn_interaction_core::Provider, String), String> {
@@ -299,47 +299,18 @@ impl ViewerService {
       ViewerProvider::Dsh => tokn_interaction_core::Provider::Dsh,
       ViewerProvider::ZCode => tokn_interaction_core::Provider::ZCode,
       ViewerProvider::Grok => tokn_interaction_core::Provider::Grok,
-      ViewerProvider::OpenCode => {
-        self.verify_opencode_control(&locator)?;
-        tokn_interaction_core::Provider::OpenCode
-      }
+      ViewerProvider::OpenCode => tokn_interaction_core::Provider::OpenCode,
       _ => return Err("This provider has no RPC runtime adapter".into()),
     };
-    let catalog = self
-      .indexed_session_inventory(locator.provider)?
-      .ok_or("Session catalog is not ready")?;
-    let header = catalog
-      .headers
-      .into_iter()
-      .find(|header| locator_for_header(locator.provider, header) == locator)
-      .ok_or("Session is not in this machine's catalog")?;
-    let current = self
-      .repository
-      .session_header_exact(locator.provider, &header.path, &locator.session_id)
-      .map_err(|_| "Session history is unavailable")?;
-    if current.id != locator.session_id {
-      return Err("Session history identity changed; refresh the catalog".into());
-    }
-    if locator.provider == ViewerProvider::Dsh
-      && (current.parent_session_id.is_some() || current.agent_role.as_deref() == Some("subagent"))
-    {
-      return Err("Control DSH subagents through their parent session".into());
-    }
-    if locator.provider == ViewerProvider::ZCode && !super::input::zcode_is_directly_controllable(&current) {
-      return Err("Control ZCode subagents through their parent session".into());
-    }
-    if locator.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&current) {
-      return Err("Grok Build only supports direct control of independent sessions".into());
-    }
-    if locator.provider == ViewerProvider::Codex
-      && (current.parent_session_id.is_some()
-        || current
-          .agent_path
-          .as_deref()
-          .is_some_and(|path| path != "/root" && !path.is_empty()))
-    {
+    let header = self.indexed_input_header(&locator)?;
+    // Explicit RPC binding has always required an absent Codex parent,
+    // including when a legacy record has an empty parent identifier.
+    if locator.provider == ViewerProvider::Codex && header.parent_session_id.is_some() {
       return Err("Control Codex subagents through their parent thread".into());
     }
-    Ok((provider, current.id))
+    let current = self
+      .inspect_input_header(key.to_owned(), locator, header)?
+      .require_control()?;
+    Ok((provider, current.input.session_id))
   }
 }

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn only_visible_finished_final_replies_expose_recorded_response_metadata() {
   let raw = json!({
-    "type":"message", "provider":"codex", "role":"assistant", "delivery":"final", "phase":"finished",
+    "type":"message","text_update":"snapshot", "provider":"codex", "role":"assistant", "delivery":"final", "phase":"finished",
     "text":"Fixture reply",
     "response_metadata":{
       "model":{"model":{"model_provider":"fixture-provider","model_id":"fixture-model"},"origin":"request"},

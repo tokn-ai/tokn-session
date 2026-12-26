@@ -1,11 +1,12 @@
 //! Read-only access to native rollout representations. All cursors and history
 //! cutoffs address decoded JSONL bytes, never compressed filesystem offsets.
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{
-  Arc, OnceLock,
+  Arc, Mutex, OnceLock, Weak,
   atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ const DEFAULT_READ_DURATION: Duration = Duration::from_secs(120);
 struct ScratchUsage {
   limit: u64,
   used: AtomicU64,
+  idle: Mutex<VecDeque<Weak<ScratchSlot>>>,
 }
 
 /// Shared quota for temporary decoded Codex files, charged until their last
@@ -32,6 +34,7 @@ impl CodexScratchBudget {
       usage: Arc::new(ScratchUsage {
         limit,
         used: AtomicU64::new(0),
+        idle: Mutex::default(),
       }),
     }
   }
@@ -41,19 +44,31 @@ impl CodexScratchBudget {
   }
 
   fn reserve(&self, bytes: u64) -> Result<(), String> {
-    self
-      .usage
-      .used
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-        used.checked_add(bytes).filter(|next| *next <= self.usage.limit)
-      })
-      .map(|_| ())
-      .map_err(|_| {
-        format!(
+    let reserve = || {
+      self
+        .usage
+        .used
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+          used.checked_add(bytes).filter(|next| *next <= self.usage.limit)
+        })
+        .is_ok()
+    };
+    if reserve() {
+      return Ok(());
+    }
+    // An idle window must never prevent a different reader from decoding.
+    // A claimed (in-use) file remains charged and cannot be evicted.
+    let mut idle = self.usage.idle.lock().unwrap();
+    while !reserve() {
+      let Some(slot) = idle.pop_front() else {
+        return Err(format!(
           "Codex history scratch disk budget exhausted ({} bytes)",
           self.usage.limit
-        )
-      })
+        ));
+      };
+      evict(slot);
+    }
+    Ok(())
   }
 
   fn release(&self, bytes: u64) {
@@ -119,6 +134,52 @@ pub(crate) struct ScratchFile {
   file: Option<File>,
   scratch: CodexScratchBudget,
   charged: u64,
+}
+
+type ScratchSlot = Mutex<Option<ScratchFile>>;
+
+/// The reader owns the only strong reference to an idle decoded file.
+/// Closing a view releases it even if the process has plenty of disk quota.
+pub(crate) struct IdleScratch(Arc<ScratchSlot>);
+
+impl IdleScratch {
+  pub(crate) fn claim(self) -> Option<ScratchFile> {
+    self.0.lock().unwrap().take()
+  }
+}
+
+fn evict(slot: Weak<ScratchSlot>) {
+  if let Some(slot) = slot.upgrade() {
+    drop(slot.lock().unwrap().take());
+  }
+}
+
+impl ScratchFile {
+  fn store(&mut self, bytes: &[u8]) -> Result<(), String> {
+    self.scratch.reserve(bytes.len() as u64)?;
+    self.charged += bytes.len() as u64;
+    self
+      .write_all(bytes)
+      .map_err(|err| format!("failed to write Codex history scratch file: {err}"))
+  }
+
+  pub(crate) fn park(self) -> Option<IdleScratch> {
+    // Never pin a native file handle or uncharged empty scratch file.
+    if self.charged == 0 {
+      return None;
+    }
+    let scratch = self.scratch.clone();
+    let slot = Arc::new(Mutex::new(Some(self)));
+    let mut idle = scratch.usage.idle.lock().unwrap();
+    // Bound descriptors independently of the byte quota, even for tiny files.
+    const MAX_IDLE_FILES: usize = 32;
+    idle.retain(|slot| slot.strong_count() != 0);
+    if idle.len() == MAX_IDLE_FILES {
+      evict(idle.pop_front().unwrap());
+    }
+    idle.push_back(Arc::downgrade(&slot));
+    Some(IdleScratch(slot))
+  }
 }
 
 impl Deref for ScratchFile {
@@ -345,33 +406,85 @@ pub(crate) fn seekable(
     charged: 0,
   };
   let mut input = reader_with_budget(&path, work)?;
-  let mut chunk = [0; 64 * 1024];
-  loop {
-    work.check()?;
-    let length = end.map_or(chunk.len(), |end| {
-      (end - decoded.charged).min(chunk.len() as u64) as usize
-    });
-    if length == 0 {
-      break;
-    }
-    let read = input
-      .read(&mut chunk[..length])
-      .map_err(|err| format!("failed to decode {}: {err}", path.display()))?;
-    if read == 0 {
-      if end.is_some() {
-        return Err("Codex history changed while reading its prefix".into());
-      }
-      break;
-    }
-    scratch.reserve(read as u64)?;
-    decoded.charged += read as u64;
-    decoded
-      .write_all(&chunk[..read])
-      .map_err(|err| format!("failed to write Codex history scratch file: {err}"))?;
-  }
+  decode_into(&mut *input, &path, end, work, &mut decoded)?;
   decoded.rewind().map_err(|err| err.to_string())?;
   work.check()?;
   Ok(decoded)
+}
+
+// Large single-frame archives cannot be decoded backwards. Overlap writes
+// to the anonymous file with the sequential decode. Only two blocks can be
+// in flight, and the writer reserves quota before every write.
+const DECODE_BLOCK: usize = 512 * 1024;
+
+fn decode_into(
+  input: &mut dyn Read,
+  path: &Path,
+  end: Option<u64>,
+  work: &ReadWorkBudget,
+  output: &mut ScratchFile,
+) -> Result<(), String> {
+  let mut remaining = end.unwrap_or(u64::MAX);
+  let mut fill = |buffer: &mut Vec<u8>| -> Result<usize, String> {
+    work.check()?;
+    buffer.clear();
+    let limit = remaining.min(DECODE_BLOCK as u64);
+    let n = (&mut *input)
+      .take(limit)
+      .read_to_end(buffer)
+      .map_err(|err| format!("failed to decode {}: {err}", path.display()))?;
+    if end.is_some() && (n as u64) < limit {
+      return Err("Codex history changed while reading its prefix".into());
+    }
+    remaining -= n as u64;
+    Ok(n)
+  };
+
+  let mut first = Vec::with_capacity(DECODE_BLOCK);
+  let n = fill(&mut first)?;
+  output.store(&first)?;
+  if n < DECODE_BLOCK || end == Some(n as u64) {
+    return Ok(());
+  }
+
+  let copied = std::thread::scope(|scope| {
+    let (send, ready) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let (recycle, free) = std::sync::mpsc::channel();
+    let sink = &mut *output;
+    let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+      for block in ready {
+        work.check()?;
+        sink.store(&block)?;
+        if recycle.send(block).is_err() {
+          break;
+        }
+      }
+      Ok::<_, String>(())
+    });
+    let Ok(writer) = writer else { return Ok(false) };
+    let mut block = first;
+    let mut spare = Some(Vec::with_capacity(DECODE_BLOCK));
+    while fill(&mut block)? != 0 {
+      if send.send(block).is_err() {
+        break;
+      }
+      let Some(next) = spare.take().or_else(|| free.recv().ok()) else {
+        break;
+      };
+      block = next;
+    }
+    drop(send);
+    writer.join().map_err(|_| "Codex scratch writer stopped")??;
+    Ok::<_, String>(true)
+  })?;
+  // A constrained host can still read a session without an extra thread.
+  if !copied {
+    let mut block = Vec::with_capacity(DECODE_BLOCK);
+    while fill(&mut block)? != 0 {
+      output.store(&block)?;
+    }
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -388,6 +501,37 @@ mod tests {
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes).unwrap();
     bytes
+  }
+
+  #[test]
+  fn large_compressed_reads_keep_order_and_release_scratch_on_either_side_of_the_pipe() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = (0..DECODE_BLOCK * 5 + 17).map(|i| (i % 239) as u8).collect::<Vec<_>>();
+    let path = compressed(root.path(), "large.jsonl.zst", &bytes);
+    let work = ReadWorkBudget::default();
+    let scratch = CodexScratchBudget::new(bytes.len() as u64);
+    for end in [None, Some(DECODE_BLOCK * 2), Some(DECODE_BLOCK * 3 + 9)] {
+      let mut decoded = seekable(&path, end.map(|n| n as u64), &scratch, &work).unwrap();
+      let count = end.unwrap_or(bytes.len());
+      assert_eq!(scratch.used_bytes(), count as u64);
+      assert_eq!(read_bytes(&mut *decoded), &bytes[..count]);
+    }
+    assert_eq!(scratch.used_bytes(), 0);
+    let limited = CodexScratchBudget::new(DECODE_BLOCK as u64);
+    assert!(
+      seekable(&path, None, &limited, &work)
+        .err()
+        .unwrap()
+        .contains("scratch disk budget")
+    );
+    assert_eq!(limited.used_bytes(), 0);
+    assert!(
+      seekable(&path, Some(bytes.len() as u64 + 1), &scratch, &work)
+        .err()
+        .unwrap()
+        .contains("prefix")
+    );
+    assert_eq!(scratch.used_bytes(), 0);
   }
 
   #[test]

@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef } from "react";
 import { bindMarkdownImages } from "../lib/markdownImages";
-import type { EventSummary } from "../lib/types";
+import type { TimelineItem } from "../lib/types";
 import { formatRecordedDuration, formatTimestamp, providerLabel } from "../lib/state";
 import { useMessageTranslation } from "../lib/useMessageTranslation";
 import { MessageImages } from "./MessageImages";
@@ -12,7 +12,7 @@ import { useTranslationEngine, useTranslationStatus } from "./TranslationProvide
 import "./Transcript.css";
 
 interface MessageCardProps {
-  event: EventSummary;
+  event: TimelineItem;
   session_key?: string;
   button_id: string;
   is_selected: boolean;

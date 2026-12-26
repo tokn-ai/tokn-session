@@ -3,45 +3,55 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) use tokn_session_service::index::{
+  INDEX_CATALOG_SOURCE_KEY, index_catalog_source_key, index_path_string, index_session_key, index_source_key_for_path,
+  indexed_session_header,
+};
 
+#[cfg(test)]
+use crate::repository::Fixture;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokn_session_client::SessionHeader;
+#[cfg(test)]
+use tokn_session_core::assemble_tool_operations;
 use tokn_session_core::{
-  AgentActivity, AgentEvent, LifecycleOutcome, LoadedSession, MessageDelivery, Phase, Provider, ResponseMetadata, Role,
+  AgentActivity, AgentEvent, LifecycleOutcome, MessageDelivery, Phase, Provider, ResponseMetadata, Role,
   SessionHeaderCatalog, TerminalAction, ToolCallEvent, ToolKind, ToolOperation, ToolOperationStatus, ToolSummary,
-  UsageKind, assemble_tool_operations,
+  UsageKind,
 };
+use tokn_session_engine::{ActivitySummary, Events};
 use tokn_session_index::{
   IndexedSession, SessionBaselineCompletionRequest, SessionIndex, SessionIndexError, SessionKey as IndexedSessionKey,
-  SessionMetadata, SourceCursorPrecondition, SourceKey, SourceReplacement, SourceState,
-  StagedSessionBaselineSourceCount,
+  SessionMetadata, SessionProgress, SourceCursorPrecondition, SourceKey, SourceReplacement, SourceState,
 };
 use tokn_session_render::render_event_summary;
+use tokn_session_source::window::{Inspection, SessionWindow, encoded_size};
 
 use crate::model::{
   AcknowledgeSessionAttentionRequest, AcknowledgeSessionAttentionResponse, AgentActivityCardSummary,
-  CatalogRefreshScope, EventDetail, EventPage, EventPageRequest, EventSummary, IndexActivity, IndexWorkerError,
-  ListSessionChildrenRequest, ListSessionChildrenResponse, ListSessionsRequest, ListSessionsResponse,
-  LoadEventDetailRequest, LoadTrajectoryEventPageRequest, PageDirection, ProviderBody, ReasoningCardSummary,
-  SessionActivityFilter, SessionIndexProgress, SessionLocator, SessionOrder, SessionSummary, SourceError,
-  ToolCardSummary, ToolOutputPreview, ToolOutputSection, TrajectoryCardSummary, TrajectoryEventPage,
-  TrajectoryToolPreview, UsageCardSummary, ViewerProvider, bounded_limit, decode_event_cursor, decode_event_key,
-  decode_list_cursor, decode_session_key, decode_trajectory_event_cursor, decode_trajectory_key, encode_event_cursor,
-  encode_event_key, encode_list_cursor, encode_session_key, encode_trajectory_event_cursor, encode_trajectory_key,
-  parse_updated_at_ms, requested_offset,
+  CatalogRefreshScope, EventDetail, IndexActivity, IndexWorkerError, ListSessionChildrenRequest,
+  ListSessionChildrenResponse, ListSessionsRequest, ListSessionsResponse, ProviderBody, ReasoningCardSummary,
+  SessionActivityFilter, SessionIndexProgress, SessionItemRequest, SessionLocator, SessionOrder, SessionSummary,
+  SourceError, TimelineItem, TimelineWindow, ToolCardSummary, ToolOutputPreview, ToolOutputSection,
+  TrajectoryCardSummary, TrajectoryToolPreview, UsageCardSummary, ViewerProvider, bounded_limit, decode_event_key,
+  decode_list_cursor, decode_session_key, decode_trajectory_key, encode_event_key, encode_list_cursor,
+  encode_session_key, encode_trajectory_key, parse_updated_at_ms, requested_offset,
 };
-use crate::repository::activity::Activity;
 use crate::repository::{NativeRepository, SessionBodyIndexing, ViewerRepository};
+#[cfg(test)]
+use tokn_session_engine::Activity;
 
 mod agent_activity;
 mod compaction;
+mod discovery;
 mod event_filter;
 mod goal_projection;
 mod grok_project_override;
 mod image_resources;
+mod index_priority;
 mod input;
 mod managed_sessions;
 mod mcp_capabilities;
@@ -77,8 +87,16 @@ pub use session_extensions::{
 mod session_models;
 mod subagent_capabilities;
 pub use subagent_capabilities::SessionSubagentCapabilities;
+mod timeline;
+use timeline::*;
+mod details;
 mod trajectory_state;
+#[cfg(test)]
+use details::tool_operation_detail;
+use details::{DetailMode, serialized_value_size, source_event_detail};
 mod windows;
+use windows::ProjectItem;
+pub(crate) use windows::{SemanticRow, UpdatePayloads};
 mod zcode_mcp_apply;
 mod zcode_subagent_config;
 pub use zcode_mcp_apply::{
@@ -108,13 +126,10 @@ const MAX_TRAJECTORY_TOOL_LABEL_CHARS: usize = 96;
 const MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS: usize = 100;
 const MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES: usize = 64 * 1024;
 const MAX_INDEXED_TIMESTAMP_CHARS: usize = 256;
-const INDEX_CATALOG_SOURCE_KEY: &str = "catalog.v1";
+
 const INDEX_MISSING_SOURCE_CURSOR: &str = "missing.v1";
-const INDEX_PENDING_BODY_CURSOR_PREFIX: &str = "catalog.v3.";
-const INDEX_COMPLETED_BODY_CURSOR_PREFIX: &str = "body.v3.";
-const LEGACY_PENDING_BODY_CURSOR_PREFIX: &str = "catalog.v2.";
-const LEGACY_COMPLETED_BODY_CURSOR_PREFIX: &str = "body.v2.";
 const INDEX_BODY_SCAN_BATCH_SIZE: usize = 8;
+pub(crate) const INDEX_PENDING_BODY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const TOOL_OUTPUT_TRUNCATION_MARKER: &str = "\n\u{2026} output truncated \u{2026}\n";
 
 #[derive(Clone)]
@@ -127,6 +142,9 @@ pub struct ViewerService {
   pub(crate) project_registry: Arc<crate::projects::ProjectRegistryState>,
   index_refresh_gate: Arc<Mutex<()>>,
   index_progress: IndexProgressStore,
+  pub(crate) index_priorities: Arc<index_priority::IndexPriorities>,
+  /// Only the scheduler's clone publishes incremental first-run changes.
+  pub(crate) discovery_updates: Option<mpsc::Sender<IndexRefresh>>,
   index_retry_sender: Arc<Mutex<Option<mpsc::UnboundedSender<SessionIndexWake>>>>,
   /// Header-discovery failures remain visible until a later full catalog
   /// succeeds, even if a direct body retry happens to work in the meantime.
@@ -137,7 +155,8 @@ pub struct ViewerService {
   /// another process even when this process's next catalog scan is a no-op.
   observed_index_data_version: Arc<Mutex<Option<i64>>>,
   failed_body_jobs: Arc<Mutex<HashMap<(SourceKey, String), FailedBodyJob>>>,
-  loaded_session_cache: Arc<Mutex<Option<CachedSession>>>,
+  #[cfg(test)]
+  fixture_cache: Arc<Mutex<Option<CachedFixture>>>,
   input_broker: crate::input::InputBroker,
   interactions: tokn_interaction_core::InteractionService,
   pub(crate) sessions: crate::session_supervisor::SessionSupervisor,
@@ -187,6 +206,8 @@ struct ManualRetryRequest {
 
 enum IndexProgressSettlement {
   Idle,
+  LoadingDetails,
+  WaitingForFiles,
   WaitingToRetry {
     retry_at_ms: Option<i64>,
     worker_error: Option<IndexWorkerError>,
@@ -219,6 +240,15 @@ impl IndexProgressSettlement {
   fn apply(self, progress: &mut SessionIndexProgress) {
     match self {
       Self::Idle => set_index_progress_idle(progress),
+      Self::LoadingDetails => {
+        set_index_progress_idle(progress);
+        progress.is_refreshing = true;
+        progress.activity = IndexActivity::Body;
+      }
+      Self::WaitingForFiles => {
+        set_index_progress_idle(progress);
+        progress.activity = IndexActivity::WaitingForFiles;
+      }
       Self::WaitingToRetry {
         retry_at_ms,
         worker_error,
@@ -366,11 +396,11 @@ impl IndexProgressStore {
   }
 }
 
-struct CachedSession {
+#[cfg(test)]
+struct CachedFixture {
   locator: SessionLocator,
   source_revision: SourceRevision,
-  loaded: Arc<LoadedSession>,
-  retained_start: Option<usize>,
+  loaded: Arc<SessionWindow>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -379,6 +409,7 @@ struct SourceRevision {
   files: Vec<Option<FileRevision>>,
 }
 
+#[cfg(test)]
 impl SourceRevision {
   /// A loaded snapshot already resolved its physical dependencies. Revalidate
   /// those files without rediscovering and parsing the same history lineage
@@ -402,10 +433,25 @@ struct FileRevision {
 #[derive(Clone)]
 struct SessionListCandidate {
   provider: ViewerProvider,
+  discovery_pending: bool,
   header: SessionHeader,
   child_count: usize,
   is_subagent: bool,
   attention: SessionAttention,
+}
+
+impl SessionListCandidate {
+  fn summary(self) -> Result<SessionSummary, String> {
+    let mut summary = session_summary_with_child_count(
+      self.provider,
+      self.header,
+      self.child_count,
+      self.is_subagent,
+      self.attention,
+    )?;
+    summary.discovery_pending = self.discovery_pending;
+    Ok(summary)
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -420,12 +466,12 @@ struct SessionAttention {
 #[derive(Default)]
 struct SessionHeaderInventory {
   headers: Vec<SessionHeader>,
+  discovery_pending: bool,
   direct_attention: HashMap<SessionLocator, SessionAttention>,
 }
 
-/// One SQLite-only sidebar snapshot. A provider becomes visible only after
-/// its catalog sentinel commits, so the UI never observes a partial first
-/// catalog or falls back to provider storage while it is pending.
+/// One SQLite-only sidebar snapshot. Verified file batches and the marker
+/// commit together, so a list request never scans provider storage.
 struct IndexedSessionInventories {
   by_provider: HashMap<ViewerProvider, SessionHeaderInventory>,
   pending_providers: Vec<ViewerProvider>,
@@ -436,6 +482,14 @@ struct IndexedSessionInventories {
 /// Presentation fields and source revision are intentionally absent: Codex can
 /// update those while a large discovery pass is still running.
 type SessionCatalogTopology = BTreeMap<String, BTreeSet<String>>;
+
+/// Running state is the only detail propagated to another session. A
+/// finished child's title, preview or unread count belongs to that child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DetailScope {
+  Direct,
+  Related,
+}
 
 /// Result of one background reconciliation pass. It deliberately carries no
 /// session contents: the Tauri shell receives only a sidebar-refresh signal
@@ -448,6 +502,10 @@ pub(crate) struct IndexRefresh {
   pub changed: bool,
   /// False only when compact notifications cover every changed sidebar field.
   pub catalog_refresh_required: bool,
+  /// Filling in a title or preview can affect search, but cannot reorder an
+  /// unfiltered page. Every affected row is identified by a session key.
+  #[serde(skip)]
+  pub detail_scope: Option<DetailScope>,
   /// Full compact reconciliation is only needed when session membership or
   /// relationships may have changed without an exact set of affected keys.
   /// A sidebar metadata refresh alone does not invalidate every live session.
@@ -465,6 +523,9 @@ pub(crate) struct IndexRefresh {
   /// frontend only needs the existing compact refresh payload.
   #[serde(skip)]
   pub has_pending_body_jobs: bool,
+  /// The remaining sources could not advance until their writes settle.
+  #[serde(skip)]
+  pub waiting_for_files: bool,
   /// Internal scheduler hint for a catalog that changed structurally while it
   /// was being observed. This is not a provider-read error; the previous
   /// committed catalog remains safe to show.
@@ -505,10 +566,34 @@ pub(crate) enum SessionIndexWake {
 struct ProviderIndexRefresh {
   changed: bool,
   presentation_changed: bool,
+  running_activity: bool,
   background_reconciliation_required: bool,
   attention_session_keys: Vec<String>,
   retry_catalog_soon: bool,
   retry_changed_file_paths: BTreeSet<PathBuf>,
+}
+
+impl IndexRefresh {
+  fn observe_queue(&mut self, jobs: &[PendingBodyJob]) {
+    self.has_pending_body_jobs = jobs.iter().any(|job| job.state != BodyJobState::Failed);
+    self.waiting_for_files = self.has_pending_body_jobs && !jobs.iter().any(|job| job.state == BodyJobState::Ready);
+  }
+
+  pub(crate) fn needs_retry(&self) -> bool {
+    !self.has_pending_body_jobs
+      && (self.retry_catalog_soon || !self.retry_changed_file_paths.is_empty() || self.has_catalog_errors)
+  }
+
+  fn record_details(&mut self, key: String, update: &ProviderIndexRefresh) {
+    self.changed = true;
+    self.catalog_refresh_required |= update.presentation_changed;
+    self.background_reconciliation_required |= update.background_reconciliation_required;
+    self.updated_session_keys.push(key);
+    let scope = self.detail_scope.get_or_insert(DetailScope::Direct);
+    if update.running_activity {
+      *scope = DetailScope::Related;
+    }
+  }
 }
 
 /// The durable state needed to turn a bounded provider header read into safe
@@ -530,22 +615,33 @@ struct ProjectDiscoveryEvidence {
   complete: bool,
 }
 
-/// A source whose metadata catalog has committed but whose message body still
-/// needs to be inspected. Its staged cursor prevents two viewer processes from
-/// independently turning the same new message into two unread revisions.
+/// A committed session whose body still needs inspection. The observed source
+/// generation prevents two processes from counting the same reply twice.
 #[derive(Clone)]
 struct PendingBodyJob {
   provider: ViewerProvider,
   source: SourceState,
-  raw_cursor: String,
   locator: SessionLocator,
   priority: i64,
-  deprioritized: bool,
+  state: BodyJobState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum BodyJobState {
+  Ready,
+  Failed,
+  WaitingForFile,
+}
+
+impl BodyJobState {
+  fn runnable(self, retry_failed: bool) -> bool {
+    self == Self::Ready || (retry_failed && self == Self::Failed)
+  }
 }
 
 #[derive(Clone)]
 struct FailedBodyJob {
-  raw_cursor: String,
+  cursor: String,
   source_generation: i64,
   message: String,
 }
@@ -574,6 +670,7 @@ fn body_queue_progress(jobs: &[PendingBodyJob]) -> (usize, usize, Vec<ProviderBo
     .into_iter()
     .map(|provider| ProviderBody {
       provider,
+      in_progress: false,
       total_jobs: 0,
       completed_jobs: 0,
       pending_jobs: 0,
@@ -586,7 +683,7 @@ fn body_queue_progress(jobs: &[PendingBodyJob]) -> (usize, usize, Vec<ProviderBo
       .find(|current| current.provider == job.provider)
       .expect("every pending body job should use a known viewer provider");
     current.pending_jobs = current.pending_jobs.saturating_add(1);
-    if job.deprioritized {
+    if job.state == BodyJobState::Failed {
       current.failed_jobs = current.failed_jobs.saturating_add(1);
     }
   }
@@ -595,15 +692,13 @@ fn body_queue_progress(jobs: &[PendingBodyJob]) -> (usize, usize, Vec<ProviderBo
   (pending_jobs, failed_jobs, providers)
 }
 
-/// Builds a durable per-provider body-progress summary from current source
-/// aggregates. Present baselined rows remain complete after a source leaves
-/// the pending queue; cursor generations are concurrency tokens, not counts
-/// of sessions that still belong to the current catalog.
-fn indexed_body_queue_progress(counts: &[StagedSessionBaselineSourceCount]) -> (usize, Vec<ProviderBody>) {
+/// Map durable counts to the stable provider order shown by the Viewer.
+fn indexed_body_queue_progress(counts: &[SessionProgress]) -> (usize, Vec<ProviderBody>) {
   let mut providers = ViewerProvider::ALL
     .into_iter()
     .map(|provider| ProviderBody {
       provider,
+      in_progress: false,
       total_jobs: 0,
       completed_jobs: 0,
       pending_jobs: 0,
@@ -619,16 +714,9 @@ fn indexed_body_queue_progress(counts: &[StagedSessionBaselineSourceCount]) -> (
       // longer supports. Its scheduler would ignore the row too.
       continue;
     };
-    let completed_jobs = count.present_sessions.saturating_sub(count.pending_sessions);
-    // An inconsistent completed source can retain an unbaselined row until
-    // the next catalog repairs it. Only staged cursors can produce jobs, so
-    // do not announce that row as queued before the scheduler can load it.
-    let pending_jobs = pending_body_raw_cursor(&count.source_cursor)
-      .map(|_| count.pending_sessions)
-      .unwrap_or_default();
-    provider.completed_jobs = provider.completed_jobs.saturating_add(completed_jobs);
-    provider.pending_jobs = provider.pending_jobs.saturating_add(pending_jobs);
-    provider.total_jobs = provider.completed_jobs.saturating_add(provider.pending_jobs);
+    provider.completed_jobs = count.present_sessions.saturating_sub(count.pending_sessions);
+    provider.pending_jobs = count.pending_sessions;
+    provider.total_jobs = count.present_sessions;
   }
   let pending_jobs = providers.iter().map(|provider| provider.pending_jobs).sum();
   (pending_jobs, providers)
@@ -642,6 +730,9 @@ fn provider_body_mut(providers: &mut [ProviderBody], provider: ViewerProvider) -
 }
 
 fn update_body_progress_totals(body: &mut crate::model::BodyIndexProgress) {
+  for provider in &mut body.providers {
+    provider.in_progress &= provider.pending_jobs > provider.failed_jobs;
+  }
   body.pending_jobs = body.providers.iter().map(|provider| provider.pending_jobs).sum();
   body.failed_jobs = body.providers.iter().map(|provider| provider.failed_jobs).sum();
 }
@@ -650,7 +741,7 @@ fn record_body_progress_handled(body: &mut crate::model::BodyIndexProgress, job:
   let current = provider_body_mut(&mut body.providers, job.provider);
   current.completed_jobs = current.completed_jobs.saturating_add(1);
   current.pending_jobs = current.pending_jobs.saturating_sub(1);
-  if job.deprioritized {
+  if job.state == BodyJobState::Failed {
     current.failed_jobs = current.failed_jobs.saturating_sub(1);
   }
   // A valid durable snapshot has `total = completed + pending`. Keep that
@@ -694,44 +785,6 @@ struct SessionRelationIndex {
   child_counts: Vec<usize>,
 }
 
-/// One visible historical timeline row. Tool operations intentionally retain
-/// their source event index as the stable detail key while hiding intermediate
-/// invocation/progress/result fragments from the presentation timeline.
-#[derive(Clone, Debug)]
-enum TimelineEntry {
-  Event {
-    source_event_index: usize,
-  },
-  ToolOperation {
-    source_event_index: usize,
-    operation: ToolOperation,
-  },
-  /// A synthetic high-level item over a maximal run of visible work entries,
-  /// including intermediate assistant messages. Its source children remain
-  /// addressable through their own ordinary `event.v1.*` keys.
-  Trajectory {
-    trajectory: Trajectory,
-  },
-}
-
-#[derive(Clone, Debug)]
-struct Trajectory {
-  /// The first base-timeline source position, used only in the opaque
-  /// `trajectory.v1.*` key. Unlike the run's final position, this remains
-  /// stable while an active trajectory gains appended events.
-  start_source_event_index: usize,
-  /// Recorded goal work can own an earlier goal marker and later usage. Keep
-  /// its clock inside the actual execution and the reply in the conversation.
-  goal: Option<GoalSegment>,
-  entries: Vec<TimelineEntry>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GoalSegment {
-  source_floor: usize,
-  reply_index: Option<usize>,
-}
-
 impl ViewerService {
   /// Host-only composition point for provider runtimes. Frontend/remote adapters
   /// must enforce their own authenticated control permission before execution.
@@ -772,6 +825,7 @@ impl ViewerService {
     owner: crate::runtimes::RuntimeOwnership,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
   ) -> Result<Self, String> {
+    let _stage = tokn_session_source::timing::stage("start_native_host");
     let session_index =
       SessionIndex::open(index_path).map_err(|error| format!("failed to open the viewer session index: {error}"))?;
     let mut service = Self::with_repository(Arc::new(NativeRepository::default()), Arc::new(session_index), owner);
@@ -836,19 +890,22 @@ impl ViewerService {
     let interactions = tokn_interaction_core::InteractionService::default();
     let service = Self {
       runtime_owner: owner,
-      relay: crate::relay::ViewerRelay::with_host(Some(session_index.clone()), owner),
+      relay: crate::relay::ViewerRelay::with_host(session_index.clone(), owner),
       indexer_lock: None,
       repository,
       session_index,
       project_registry: Arc::new(crate::projects::ProjectRegistryState::default()),
       index_refresh_gate: Arc::new(Mutex::new(())),
       index_progress: IndexProgressStore::new(INDEX_BODY_SCAN_BATCH_SIZE),
+      index_priorities: Arc::default(),
+      discovery_updates: None,
       index_retry_sender: Arc::new(Mutex::new(None)),
       catalog_errors: Arc::new(Mutex::new(HashMap::new())),
       index_errors: Arc::new(Mutex::new(HashMap::new())),
       observed_index_data_version: Arc::new(Mutex::new(observed_index_data_version)),
       failed_body_jobs: Arc::new(Mutex::new(HashMap::new())),
-      loaded_session_cache: Arc::new(Mutex::new(None)),
+      #[cfg(test)]
+      fixture_cache: Arc::new(Mutex::new(None)),
       updates: Arc::new(Mutex::new(crate::updates::UpdateStore::default())),
       background: Arc::new(Mutex::new(crate::background::BackgroundStore::default())),
       session_lists: Arc::default(),
@@ -947,6 +1004,17 @@ impl ViewerService {
     roots
   }
 
+  #[cfg(target_os = "macos")]
+  pub(crate) fn recent_watch_paths(&self) -> Vec<PathBuf> {
+    self
+      .repository
+      .discovery_hints(ViewerProvider::Codex)
+      .unwrap_or_default()
+      .into_iter()
+      .map(|(_, path)| path)
+      .collect()
+  }
+
   /// Supplies the scheduler wake channel created during Tauri setup. The
   /// service never owns the scheduler task and therefore cannot refresh a
   /// provider directly from a UI command.
@@ -958,9 +1026,17 @@ impl ViewerService {
     *current = Some(sender);
   }
 
-  /// Enqueues an immediate scheduler wake for a user-requested retry. The
-  /// resulting snapshot intentionally says `waiting_to_retry`: acceptance by
-  /// the queue is not evidence that a provider scan has begun.
+  /// A manual retry releases failures for the current revision. Automatic
+  /// passes keep them parked until the source changes.
+  pub(crate) fn allow_index_retries(&self) {
+    if let Ok(mut failures) = self.failed_body_jobs.lock() {
+      failures.clear();
+    }
+    self.index_priorities.release_files(true);
+  }
+
+  /// Enqueues an immediate manual retry. The worker sets the active state
+  /// when it actually begins reading.
   pub fn request_session_index_retry(&self) -> Result<SessionIndexProgress, String> {
     let sender = self
       .index_retry_sender
@@ -968,11 +1044,6 @@ impl ViewerService {
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .clone()
       .ok_or_else(|| "session index scheduler is not available".to_string())?;
-    // An explicit retry makes unchanged failed bodies eligible again. Automatic
-    // passes retain those failures until the source changes.
-    if let Ok(mut failures) = self.failed_body_jobs.lock() {
-      failures.clear();
-    }
     // Publish before waking an idle scheduler. If work is already active, do
     // not overwrite its truthful catalog/body state; the internal generation
     // still ensures the queued wake cannot be erased by that pass finishing.
@@ -981,6 +1052,7 @@ impl ViewerService {
     {
       lock.request_retry()?;
     }
+    self.allow_index_retries();
     let request = self.index_progress.request_manual_retry();
     if sender.send(SessionIndexWake::FullCatalog).is_ok() {
       return Ok(request.snapshot);
@@ -1039,6 +1111,7 @@ impl ViewerService {
       progress.worker_error = None;
       progress.retry_at_ms = None;
       progress.catalog.active_provider = None;
+      progress.catalog.discovery = None;
       progress.catalog.processed_providers = 0;
       progress.catalog.total_providers = total_providers;
       progress.catalog.scope = scope;
@@ -1081,32 +1154,17 @@ impl ViewerService {
     });
   }
 
-  /// Settles the synchronous worker transition without producing a false
-  /// up-to-date state between a completed pass and the scheduler choosing its
-  /// next delay. The scheduler replaces a `None` retry time with its exact
-  /// deadline immediately after it receives the refresh result.
+  /// Committing a slice of healthy work is a continuation. Only the scheduler
+  /// knows the deadline for an actual recovery attempt.
   fn finish_session_index_refresh(&self, result: &Result<IndexRefresh, String>) {
-    let catalog_has_errors = self
-      .catalog_errors
-      .lock()
-      .map(|errors| !errors.is_empty())
-      .unwrap_or(true);
-    let needs_retry = match result {
-      Ok(refresh) => {
-        refresh.has_pending_body_jobs
-          || refresh.retry_catalog_soon
-          || !refresh.retry_changed_file_paths.is_empty()
-          || catalog_has_errors
-      }
-      Err(_) => true,
-    };
-    let settlement = if needs_retry {
-      IndexProgressSettlement::WaitingToRetry {
+    let settlement = match result {
+      Ok(refresh) if refresh.waiting_for_files => IndexProgressSettlement::WaitingForFiles,
+      Ok(refresh) if refresh.has_pending_body_jobs => IndexProgressSettlement::LoadingDetails,
+      Ok(refresh) if !refresh.needs_retry() => IndexProgressSettlement::Idle,
+      _ => IndexProgressSettlement::WaitingToRetry {
         retry_at_ms: None,
         worker_error: None,
-      }
-    } else {
-      IndexProgressSettlement::Idle
+      },
     };
     self.index_progress.settle_after_latest_refresh(settlement);
   }
@@ -1147,15 +1205,10 @@ impl ViewerService {
     }
   }
 
-  fn staged_body_progress_counts(&self) -> Result<Vec<StagedSessionBaselineSourceCount>, String> {
+  fn staged_body_progress_counts(&self) -> Result<Vec<SessionProgress>, String> {
     self
       .session_index
-      .staged_session_baseline_source_counts(&[
-        INDEX_PENDING_BODY_CURSOR_PREFIX,
-        INDEX_COMPLETED_BODY_CURSOR_PREFIX,
-        LEGACY_PENDING_BODY_CURSOR_PREFIX,
-        LEGACY_COMPLETED_BODY_CURSOR_PREFIX,
-      ])
+      .session_progress()
       .map(|counts| {
         counts
           .into_iter()
@@ -1191,12 +1244,23 @@ impl ViewerService {
       progress.worker_error = None;
       progress.retry_at_ms = None;
       progress.catalog.active_provider = Some(provider);
+      progress.catalog.discovery = None;
     });
   }
 
   fn finish_catalog_provider(&self, provider: ViewerProvider, failed: bool, resolves_catalog_error: bool) {
+    let available = resolves_catalog_error
+      && (self.relay.external_catalog_covers(provider)
+        || matches!(
+          self.session_index.source_state(&index_catalog_source_key(provider)),
+          Ok(Some(_))
+        ));
     self.index_progress.update(|progress| {
       progress.catalog.active_provider = None;
+      progress.catalog.discovery = None;
+      if available {
+        progress.catalog.pending_providers.retain(|&p| p != provider);
+      }
       progress.catalog.processed_providers = progress
         .catalog
         .processed_providers
@@ -1225,6 +1289,9 @@ impl ViewerService {
       current.failed_jobs = queued.failed_jobs.min(current.pending_jobs);
     }
     self.index_progress.update(|progress| {
+      for provider in &mut providers {
+        provider.in_progress = provider_body_mut(&mut progress.body.providers, provider.provider).in_progress;
+      }
       progress.body.active_provider = None;
       progress.body.batch_size = INDEX_BODY_SCAN_BATCH_SIZE;
       progress.body.providers = providers;
@@ -1234,17 +1301,14 @@ impl ViewerService {
   }
 
   fn replace_body_progress_after_catalog(&self, jobs: &[PendingBodyJob], catalog_changed: bool) -> Result<(), String> {
-    // A changed catalog can reset or remove a staged source, and a non-empty
-    // queue needs current durable totals. When both are false, the existing
-    // in-memory progress is already authoritative and rerunning the grouped
-    // aggregate would scan every present indexed session on each idle pass.
+    // Idle passes can keep the last committed counters.
     if catalog_changed || !jobs.is_empty() {
       self.replace_body_progress_queue(jobs)?;
     }
     Ok(())
   }
 
-  fn replace_indexed_body_progress_counts(&self, counts: &[StagedSessionBaselineSourceCount]) {
+  fn replace_indexed_body_progress_counts(&self, counts: &[SessionProgress]) {
     let (_, providers) = indexed_body_queue_progress(counts);
     self.index_progress.update(|progress| {
       progress.body.active_provider = None;
@@ -1263,6 +1327,7 @@ impl ViewerService {
       progress.worker_error = None;
       progress.retry_at_ms = None;
       progress.body.active_provider = Some(provider);
+      provider_body_mut(&mut progress.body.providers, provider).in_progress = true;
     });
   }
 
@@ -1283,7 +1348,7 @@ impl ViewerService {
   }
 
   fn record_body_progress_failure(&self, job: &PendingBodyJob) {
-    if job.deprioritized {
+    if job.state == BodyJobState::Failed {
       return;
     }
     self.index_progress.update(|progress| {
@@ -1342,6 +1407,7 @@ impl ViewerService {
         }
         candidates.push(SessionListCandidate {
           provider,
+          discovery_pending: inventory.discovery_pending,
           header,
           child_count: relations.child_counts[index],
           is_subagent,
@@ -1391,18 +1457,13 @@ impl ViewerService {
     let next_cursor = (end < candidates.len()).then(|| encode_list_cursor(end));
     let mut sessions = Vec::with_capacity(end - start);
     for candidate in candidates[start..end].iter().cloned() {
-      match session_summary_with_child_count(
-        candidate.provider,
-        candidate.header,
-        candidate.child_count,
-        candidate.is_subagent,
-        candidate.attention,
-      ) {
+      let provider = candidate.provider;
+      match candidate.summary() {
         Ok(mut summary) => {
           apply_project_group(&mut summary, &project_order);
           sessions.push(summary);
         }
-        Err(message) => record_source_error(&mut source_errors, candidate.provider, message),
+        Err(message) => record_source_error(&mut source_errors, provider, message),
       }
     }
 
@@ -1475,6 +1536,7 @@ impl ViewerService {
       .filter_map(|(index, header)| {
         (relations.parent_indices[index] == Some(parent_index)).then_some(SessionListCandidate {
           provider: parent_locator.provider,
+          discovery_pending: inventory.discovery_pending,
           header,
           child_count: relations.child_counts[index],
           is_subagent: true,
@@ -1490,28 +1552,30 @@ impl ViewerService {
     let sessions = candidates[start..end]
       .iter()
       .cloned()
-      .map(|candidate| {
-        session_summary_with_child_count(
-          candidate.provider,
-          candidate.header,
-          candidate.child_count,
-          candidate.is_subagent,
-          candidate.attention,
-        )
-      })
+      .map(SessionListCandidate::summary)
       .collect::<Result<Vec<_>, _>>()?;
 
     Ok(ListSessionChildrenResponse { sessions, next_cursor })
   }
 
   pub fn validate_session_key(&self, key: &str) -> Result<(), String> {
+    self.validated_session(key, false).map(drop)
+  }
+
+  pub(crate) fn validated_session(&self, key: &str, opening: bool) -> Result<SessionLocator, String> {
     self.check_session_scope(key)?;
     let locator = decode_session_key(key)?;
     if !self.relay.external_catalog_covers(locator.provider) {
-      return crate::index_queries::snapshot_entry(&self.session_index, &locator)?
-        .filter(|entry| entry.header.path == locator.source_path && entry.header.id == locator.session_id)
-        .map(|_| ())
-        .ok_or_else(|| "Session is not in this machine's catalog".into());
+      let session = tokn_session_service::index::admitted_session(&self.session_index, &locator)?
+        .ok_or_else(|| "Session is not in this machine's catalog".to_string())?;
+      let header = indexed_session_header(&session)?;
+      if header.path != locator.source_path || header.id != locator.session_id {
+        return Err("Session is not in this machine's catalog".into());
+      }
+      if opening && !session.attention_baselined {
+        self.index_priorities.selected(locator.clone());
+      }
+      return Ok(locator);
     }
     let inventory = self
       .indexed_session_inventory(locator.provider)?
@@ -1521,7 +1585,7 @@ impl ViewerService {
       .iter()
       .any(|header| locator_for_header(locator.provider, header) == locator)
     {
-      Ok(())
+      Ok(locator)
     } else {
       Err("Session is not in this machine's catalog".into())
     }
@@ -1537,7 +1601,7 @@ impl ViewerService {
           provider,
           SessionHeaderInventory {
             headers: self.relay.headers(provider),
-            direct_attention: HashMap::new(),
+            ..Default::default()
           },
         )
       }));
@@ -1546,15 +1610,18 @@ impl ViewerService {
       .session_index
       .source_state(&index_catalog_source_key(provider))
       .map_err(|error| format!("failed to read the local {provider:?} session catalog: {error}"))?;
-    if catalog.is_none() {
+    let Some(marker) = catalog else {
       return Ok(None);
-    }
+    };
 
     let indexed = self
       .session_index
       .list_present_sessions_for_provider(provider.as_str())
       .map_err(|error| format!("failed to read the local {provider:?} session index: {error}"))?;
-    let mut inventory = SessionHeaderInventory::default();
+    let mut inventory = SessionHeaderInventory {
+      discovery_pending: !discovery::reconciled(&marker),
+      ..Default::default()
+    };
     for session in indexed {
       // An invalid row is not a reason to fall back to provider storage. The
       // root listing can report it as a source warning; an on-demand child or
@@ -1600,15 +1667,21 @@ impl ViewerService {
       }
       return Ok(result);
     }
-    let mut committed_providers = HashSet::new();
+    let mut by_provider = HashMap::new();
     let mut pending_providers = Vec::new();
     for &provider in providers {
       let catalog = self
         .session_index
         .source_state(&index_catalog_source_key(provider))
         .map_err(|error| format!("failed to read the local {provider:?} session catalog: {error}"))?;
-      if catalog.is_some() {
-        committed_providers.insert(provider);
+      if let Some(marker) = catalog {
+        by_provider.insert(
+          provider,
+          SessionHeaderInventory {
+            discovery_pending: !discovery::reconciled(&marker),
+            ..Default::default()
+          },
+        );
       } else {
         pending_providers.push(provider);
       }
@@ -1618,11 +1691,6 @@ impl ViewerService {
       .session_index
       .list_present_sessions()
       .map_err(|error| format!("failed to read the local session index: {error}"))?;
-    let mut by_provider = committed_providers
-      .iter()
-      .copied()
-      .map(|provider| (provider, SessionHeaderInventory::default()))
-      .collect::<HashMap<_, _>>();
     let mut source_errors = Vec::new();
 
     for session in indexed {
@@ -1721,6 +1789,7 @@ impl ViewerService {
           .extend(paths);
       }
       refresh.has_pending_body_jobs = body_refresh.refresh.has_pending_body_jobs;
+      refresh.waiting_for_files = body_refresh.refresh.waiting_for_files;
       refresh.attention_session_keys.sort();
       refresh.attention_session_keys.dedup();
       self.finalize_index_refresh(
@@ -1736,7 +1805,7 @@ impl ViewerService {
   /// loaded. The Tauri scheduler uses this path on its normal cadence so a
   /// cold index can notify the sidebar as soon as each complete catalog
   /// sentinel is durable; body reconciliation follows in later bounded
-  /// passes on the scheduler's five-second cadence.
+  /// passes between watcher updates.
   pub(crate) fn refresh_session_catalog(&self) -> Result<IndexRefresh, String> {
     let _refresh_gate = self
       .index_refresh_gate
@@ -1748,7 +1817,7 @@ impl ViewerService {
       let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
       self.replace_body_progress_after_catalog(&remaining_jobs, catalog_refresh.refresh.changed)?;
       let mut refresh = catalog_refresh.refresh;
-      refresh.has_pending_body_jobs = !remaining_jobs.is_empty();
+      refresh.observe_queue(&remaining_jobs);
       self.finalize_index_refresh(
         refresh,
         combined_index_errors(
@@ -1780,7 +1849,7 @@ impl ViewerService {
       let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
       self.replace_body_progress_after_catalog(&remaining_jobs, catalog_refresh.refresh.changed)?;
       let mut refresh = catalog_refresh.refresh;
-      refresh.has_pending_body_jobs = !remaining_jobs.is_empty();
+      refresh.observe_queue(&remaining_jobs);
       let catalog_errors = self.catalog_errors_snapshot();
       refresh.has_catalog_errors = !catalog_errors.is_empty();
       self.finalize_index_refresh(
@@ -1880,11 +1949,9 @@ impl ViewerService {
     }
   }
 
-  /// The catalog commits first, so even a large historical provider becomes
-  /// listable before its message bodies are inspected. Process a bounded,
-  /// global newest-first batch afterwards; a malformed rollout cannot starve
-  /// older pending sources and no one refresh can become a whole-history
-  /// parse again.
+  /// Publish after a small number of commits or a time budget. The scheduler
+  /// immediately continues draining eligible work, with priority reconsidered
+  /// before each read and live file notifications handled between commits.
   fn refresh_pending_body_jobs(
     &self,
     unavailable: &HashSet<ViewerProvider>,
@@ -1894,23 +1961,25 @@ impl ViewerService {
     let mut attention_session_keys = HashSet::new();
     let mut pending_jobs = self.pending_body_jobs(unavailable)?;
     self.replace_body_progress_queue(&pending_jobs)?;
-    let mut processed = 0;
-    for index in 0..pending_jobs.len() {
-      if processed >= INDEX_BODY_SCAN_BATCH_SIZE {
+    let started = std::time::Instant::now();
+    for processed in 0..INDEX_BODY_SCAN_BATCH_SIZE {
+      if !retry_failed
+        && processed > 0
+        && (self.index_priorities.headers_pending() || started.elapsed() >= std::time::Duration::from_millis(200))
+      {
         break;
       }
-      let job = pending_jobs[index].clone();
-      if job.deprioritized && !retry_failed {
-        continue;
-      }
+      let Some(job) = self.next_body_job(&mut pending_jobs, unavailable, retry_failed)? else {
+        break;
+      };
       self.set_body_active_provider(job.provider);
       match self.refresh_pending_body_job(&job) {
-        Ok(BodyJobRefresh::Deferred) => continue,
+        Ok(BodyJobRefresh::Deferred) => self.index_priorities.wait_for_file(&job.source),
         Ok(BodyJobRefresh::SourceChanged)
           if matches!(job.provider, ViewerProvider::Codex | ViewerProvider::Pi)
             && is_targeted_file_path(&job.locator.source_path) =>
         {
-          processed += 1;
+          self.index_priorities.wait_for_file(&job.source);
           self.clear_failed_body_job(&job);
           self.record_body_progress_stale();
           // A normal append can outrun the staged source both before and
@@ -1923,7 +1992,7 @@ impl ViewerService {
             .insert(job.locator.source_path.clone());
         }
         Ok(BodyJobRefresh::SourceChanged | BodyJobRefresh::Stale) => {
-          processed += 1;
+          self.index_priorities.wait_for_file(&job.source);
           self.clear_failed_body_job(&job);
           self.record_body_progress_stale();
           // Another indexed generation can carry unknown title, preview,
@@ -1937,19 +2006,13 @@ impl ViewerService {
           provider_refresh,
           next_source,
         }) => {
-          processed += 1;
           self.clear_failed_body_job(&job);
           self.record_body_progress_completion(&job);
-          refresh.changed |= provider_refresh.changed;
-          refresh.catalog_refresh_required |= provider_refresh.presentation_changed;
-          refresh.background_reconciliation_required |= provider_refresh.background_reconciliation_required;
-          refresh.updated_session_keys.push(encode_session_key(&job.locator)?);
-          refresh.changed = true;
+          refresh.record_details(encode_session_key(&job.locator)?, &provider_refresh);
           attention_session_keys.extend(provider_refresh.attention_session_keys);
-          Self::retarget_pending_body_jobs(&mut pending_jobs[index + 1..], &job.source, next_source);
+          Self::retarget_pending_body_jobs(&mut pending_jobs, &job.source, next_source);
         }
         Err(message) => {
-          processed += 1;
           self.record_failed_body_job(&job, message);
           self.record_body_progress_failure(&job);
         }
@@ -1960,7 +2023,7 @@ impl ViewerService {
     // body-only pass can make progress without waiting for another catalog.
     let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
     self.replace_body_progress_queue(&remaining_jobs)?;
-    refresh.has_pending_body_jobs = remaining_jobs.iter().any(|job| !job.deprioritized);
+    refresh.observe_queue(&remaining_jobs);
     refresh.attention_session_keys = attention_session_keys.into_iter().collect();
     Ok(BodyBackfillRefresh {
       refresh,
@@ -2002,6 +2065,9 @@ impl ViewerService {
     // added, removed, or changes even if no session row happened to change;
     // otherwise a recovered source could leave a stale warning on screen.
     if let Ok(mut current_errors) = self.index_errors.lock() {
+      if *current_errors != errors {
+        refresh.detail_scope = None;
+      }
       refresh.catalog_refresh_required |= *current_errors != errors;
       refresh.changed |= *current_errors != errors;
       *current_errors = errors;
@@ -2019,6 +2085,9 @@ impl ViewerService {
     refresh.changed |= shared_change;
     refresh.catalog_refresh_required |= shared_change;
     refresh.background_reconciliation_required |= shared_change;
+    if refresh.background_reconciliation_required {
+      refresh.detail_scope = None;
+    }
     Ok(refresh)
   }
 
@@ -2056,8 +2125,10 @@ impl ViewerService {
       .session_index
       .source_state(&catalog_key)
       .map_err(|error| format!("failed to read the {provider:?} index baseline: {error}"))?;
-    let provider_ready = catalog.is_some();
-    let exact_cwds = catalog.as_ref().is_some_and(|catalog| catalog.cursor == "headers.v3");
+    let provider_ready = catalog.as_ref().is_some_and(discovery::reconciled);
+    let exact_cwds = catalog
+      .as_ref()
+      .is_some_and(|state| matches!(state.cursor.as_str(), "headers.v3" | discovery::IN_PROGRESS));
     let existing_sources = self
       .session_index
       .list_sources(provider.as_str())
@@ -2126,7 +2197,7 @@ impl ViewerService {
         .get(source_key.source_key.as_str())
         .and_then(|sessions| (sessions.len() == 1).then_some(sessions[0]));
 
-      if previous.and_then(|state| indexed_source_raw_cursor(&state.cursor)) == Some(cursor.as_str())
+      if previous.map(|state| state.cursor.as_str()) == Some(cursor.as_str())
         && let Some(existing) = existing
         && let Ok(header) = indexed_session_header(existing)
       {
@@ -2143,6 +2214,7 @@ impl ViewerService {
       }
       headers.push(header);
     }
+    self.repository.retain_current_headers(provider, &mut headers);
     if apply_catalog_metadata {
       self.repository.apply_catalog_metadata(provider, &mut headers)?;
     }
@@ -2167,6 +2239,7 @@ impl ViewerService {
     provider: ViewerProvider,
     evidence: &mut ProjectDiscoveryEvidence,
   ) -> Result<ProviderIndexRefresh, String> {
+    self.discover_first_sessions(provider)?;
     let snapshot = self.catalog_index_snapshot(provider)?;
     let catalog = self.provider_catalog_headers(provider, &snapshot, true)?;
     let mut complete = catalog.complete && self.catalog_covers_previous_sources(provider, &snapshot);
@@ -2239,11 +2312,8 @@ impl ViewerService {
     let mut replacements = Vec::new();
     let mut checked_sources = Vec::new();
 
-    // File-backed sources each contain one session. OpenCode groups all rows
-    // under its database path, so one catalog source can contain many rows.
-    // This pass only stores bounded headers; its staged cursor records that a
-    // later body job must establish notification state for the observed source
-    // revision.
+    // Each session has its own baseline, even when many sessions share one
+    // database revision. Only the provider may change the source cursor.
     for (source_key_string, source_headers) in headers_by_source {
       let source_path = paths_by_source
         .get(&source_key_string)
@@ -2252,38 +2322,10 @@ impl ViewerService {
       let previous = existing_by_key.get(&source_key_string).copied();
       let source_key = SourceKey::new(provider.as_str(), source_key_string);
       let source_headers = canonical_session_headers(source_headers);
-      let source_changed = previous.and_then(|state| indexed_source_raw_cursor(&state.cursor)) != Some(cursor.as_str());
+      let source_changed = previous.map(|state| state.cursor.as_str()) != Some(cursor.as_str());
       if provider_ready && previous.is_some() && source_changed {
         self.relay.changed_source(provider, source_path);
       }
-      let source_has_pending_session = source_headers.iter().any(|header| {
-        let key = IndexedSessionKey::new(
-          source_key.provider.clone(),
-          source_key.source_key.clone(),
-          header.id.clone(),
-        );
-        existing_by_session_key
-          .get(&key)
-          .is_some_and(|session| !session.attention_baselined || needs_activity_upgrade(session))
-      });
-      let source_has_new_session = source_headers.iter().any(|header| {
-        let key = IndexedSessionKey::new(
-          source_key.provider.clone(),
-          source_key.source_key.clone(),
-          header.id.clone(),
-        );
-        !existing_by_session_key.contains_key(&key)
-      });
-      let body_pending = source_changed || source_has_pending_session || source_has_new_session;
-      let staged_cursor = if body_pending {
-        previous
-          .filter(|state| !source_changed && pending_body_raw_cursor(&state.cursor) == Some(cursor.as_str()))
-          .map(|state| state.cursor.clone())
-          .unwrap_or_else(|| pending_body_cursor(&cursor))
-      } else {
-        completed_body_cursor(&cursor)
-      };
-
       let sessions = source_headers
         .iter()
         .map(|header| {
@@ -2302,8 +2344,17 @@ impl ViewerService {
           // Codex commonly moves a completed rollout to the archive directory.
           // The new path must not masquerade as a freshly-created conversation.
           if existing.is_none()
-            && let Some(relocated) =
-              relocated_session_reference(&source_key, &metadata, &current_source_keys, &existing_by_session_id)
+            && let Some(relocated) = relocated_session_reference(
+              &metadata.key,
+              metadata.timestamp.as_deref(),
+              metadata.parent_session_id.as_deref(),
+              existing_by_session_id
+                .get(&metadata.key.session_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|row| !current_source_keys.contains(&row.key.source_key)),
+            )
           {
             // A move replaces the old source inventory before the archive body
             // can be read. Preserve an existing unread dot in the staged target
@@ -2335,14 +2386,13 @@ impl ViewerService {
           .copied()
           .unwrap_or_default(),
       );
-      let cursor_matches_catalog = previous.is_some_and(|state| state.cursor == staged_cursor);
-      if source_matches_catalog && cursor_matches_catalog {
+      if source_matches_catalog && !source_changed {
         continue;
       }
 
       checked_sources.push((source_key.source_key.clone(), source_path.clone(), cursor.clone()));
       replacements.push(
-        SourceReplacement::new(SourceState::new(source_key, staged_cursor, indexed_at_ms), sessions)
+        SourceReplacement::new(SourceState::new(source_key, cursor, indexed_at_ms), sessions)
           .with_source_cursor_precondition(source_cursor_precondition(previous)),
       );
     }
@@ -2363,7 +2413,7 @@ impl ViewerService {
       });
     }
 
-    if replacements.is_empty() && snapshot.exact_cwds {
+    if replacements.is_empty() && snapshot.exact_cwds && provider_ready {
       evidence.complete = complete;
       return Ok(ProviderIndexRefresh::default());
     }
@@ -2453,9 +2503,8 @@ impl ViewerService {
       );
     }
 
-    // Every safe source selected above commits in one transaction. The
-    // readiness sentinel is included only for a stable complete pass; a
-    // cursor race therefore cannot publish a partial first-run provider tree.
+    // Reconcile removals, moves and the completed scan marker atomically.
+    // An interrupted first scan leaves verified additions available.
     if replacements.is_empty() {
       return Ok(ProviderIndexRefresh {
         retry_catalog_soon,
@@ -2532,12 +2581,8 @@ impl ViewerService {
     })
   }
 
-  /// Reconciles ordinary writes to already-indexed file-backed session
-  /// sources. This deliberately does not create or tombstone sources: a
-  /// create, remove, or move can change a provider's membership and must go
-  /// through [`Self::refresh_provider_catalog`] so relocation and unread state
-  /// remain atomic. A target that cannot prove its old source is still the
-  /// same source simply asks the scheduler for that full path.
+  /// Stage appends and verified new files without walking the entire tree.
+  /// Only full reconciliation may move or tombstone an existing identity.
   fn refresh_changed_file_provider_catalog(
     &self,
     provider: ViewerProvider,
@@ -2560,7 +2605,8 @@ impl ViewerService {
       .session_index
       .source_state(&index_catalog_source_key(provider))
       .map_err(|error| format!("failed to read the {provider:?} index baseline: {error}"))?
-      .is_some();
+      .as_ref()
+      .is_some_and(discovery::reconciled);
     let mut explicit_managed_sources = !provider_ready && provider == ViewerProvider::Pi;
     if explicit_managed_sources {
       for path in paths {
@@ -2589,6 +2635,11 @@ impl ViewerService {
     let mut replacements = Vec::new();
     let mut retry_catalog_soon = false;
     let mut retry_changed_file_paths = BTreeSet::new();
+    let mut changed = Vec::new();
+    let mut new_headers = Vec::new();
+    let mut new_files = HashMap::new();
+    let mut new_folders = BTreeSet::new();
+    let mut roots = None;
     let mut background_reconciliation_required = false;
     let indexed_at_ms = current_time_ms();
 
@@ -2609,9 +2660,15 @@ impl ViewerService {
         .source_state(&source_key)
         .map_err(|error| format!("failed to read indexed {provider:?} source: {error}"))?
       else {
-        // A watcher can race initial discovery, a session move, or a previous
-        // full scan. Do not turn an unfamiliar path into a new source here.
-        retry_catalog_soon = true;
+        let roots = roots.get_or_insert_with(|| self.repository.file_session_roots(provider).unwrap_or_default());
+        if !provider_ready || !discovery::new_file_in_roots(path, roots) {
+          retry_catalog_soon = true;
+        } else if let Some((header, cursor)) = self.new_file_header(provider, path) {
+          new_files.insert(path.clone(), (source_key, cursor));
+          new_headers.push(header);
+        } else {
+          retry_changed_file_paths.insert(path.clone());
+        }
         continue;
       };
       if previous.cursor == INDEX_MISSING_SOURCE_CURSOR {
@@ -2641,7 +2698,7 @@ impl ViewerService {
       // Once that revision is staged, its pending body state is already owned
       // by the body queue; a duplicate hint needs neither a header read nor a
       // catalog replacement.
-      if indexed_source_raw_cursor(&previous.cursor) == Some(cursor.as_str()) {
+      if previous.cursor == cursor {
         continue;
       }
       let header = match self.repository.session_header_at_path(provider, path) {
@@ -2707,20 +2764,45 @@ impl ViewerService {
         continue;
       }
 
+      changed.push(locator_for_header(provider, &header));
       let metadata = catalog_session_metadata(&source_key, header, Some(&existing), true, true)?;
       background_reconciliation_required |= metadata.parent_session_id != existing.parent_session_id;
       // Ordinary appends remain path-only. A changed launch folder needs a
       // fresh provider inventory before updating shared folder membership.
       retry_catalog_soon |= metadata.cwd != existing.cwd;
       replacements.push(
-        SourceReplacement::new(
-          SourceState::new(source_key, pending_body_cursor(&cursor), indexed_at_ms),
-          vec![metadata],
-        )
-        .with_source_cursor_precondition(SourceCursorPrecondition::existing(&previous)),
+        SourceReplacement::new(SourceState::new(source_key, cursor, indexed_at_ms), vec![metadata])
+          .with_source_cursor_precondition(SourceCursorPrecondition::existing(&previous)),
       );
     }
 
+    if !new_headers.is_empty() {
+      self.repository.apply_discovery_metadata(provider, &mut new_headers);
+      for header in new_headers {
+        let Some((key, cursor)) = new_files.remove(&header.path) else {
+          retry_catalog_soon = true;
+          continue;
+        };
+        if source_cursor(provider, &header.path).ok().as_ref() != Some(&cursor) {
+          retry_changed_file_paths.insert(header.path);
+          continue;
+        }
+        if let Some(cwd) = header
+          .cwd
+          .as_deref()
+          .filter(|cwd| crate::projects::valid_discovered_cwd(cwd))
+        {
+          new_folders.insert(cwd.to_owned());
+        }
+        changed.push(locator_for_header(provider, &header));
+        let metadata = catalog_session_metadata(&key, header, None, true, true)?;
+        replacements.push(
+          SourceReplacement::new(SourceState::new(key, cursor, indexed_at_ms), vec![metadata])
+            .with_source_cursor_precondition(SourceCursorPrecondition::UnseenSession),
+        );
+        background_reconciliation_required = true;
+      }
+    }
     if replacements.is_empty() {
       return Ok(ProviderIndexRefresh {
         retry_catalog_soon,
@@ -2729,17 +2811,28 @@ impl ViewerService {
       });
     }
     match self.session_index.replace_sources(&replacements) {
-      Ok(_) => Ok(ProviderIndexRefresh {
-        changed: true,
-        presentation_changed: false,
-        background_reconciliation_required,
-        attention_session_keys: Vec::new(),
-        retry_catalog_soon,
-        retry_changed_file_paths,
-      }),
+      Ok(_) => {
+        self.index_priorities.changed(changed);
+        // A new folder is a positive observation only. Missing folders
+        // require a complete scan before their membership can change.
+        if !new_folders.is_empty()
+          && self
+            .reconcile_discovered_project_folders(provider, &new_folders, false)
+            .is_err()
+        {
+          retry_catalog_soon = true;
+        }
+        Ok(ProviderIndexRefresh {
+          changed: true,
+          background_reconciliation_required,
+          retry_catalog_soon,
+          retry_changed_file_paths,
+          ..Default::default()
+        })
+      }
       Err(SessionIndexError::SourceCursorConflict { .. }) => Ok(ProviderIndexRefresh {
-        // A sibling viewer committed a newer indexed source. Reread SQLite
-        // and use the full topology path before replacing anything else.
+        // A competing revision, duplicate identity or relocation needs a
+        // complete pass before replacing anything.
         changed: true,
         background_reconciliation_required: true,
         retry_catalog_soon: true,
@@ -2749,7 +2842,7 @@ impl ViewerService {
     }
   }
 
-  /// Refreshes only known file-backed source paths reported by the native
+  /// Refreshes only the file-backed source paths reported by the native
   /// watcher. The body queue stays shared and bounded exactly as it does after
   /// a complete catalog pass; this method merely avoids re-enumerating every
   /// rollout to stage work for an active session append.
@@ -2811,7 +2904,7 @@ impl ViewerService {
       }
       let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
       self.replace_body_progress_after_catalog(&remaining_jobs, refresh.changed)?;
-      refresh.has_pending_body_jobs = !remaining_jobs.is_empty();
+      refresh.observe_queue(&remaining_jobs);
       let catalog_errors = self
         .catalog_errors
         .lock()
@@ -2827,70 +2920,92 @@ impl ViewerService {
     result
   }
 
-  /// Returns the bounded global queue of cataloged sources whose bodies still
-  /// need inspection. All jobs are ordered by provider update time first, then
-  /// source-file modification time, so recent conversations become fully
-  /// actionable before old history.
+  /// Read an indexed slice, not the entire backlog for each small pass.
+  /// Active failures stay visible even after newer work pushes them off the
+  /// first page. Deferred and unavailable sources cannot starve older work.
   fn pending_body_jobs(&self, unavailable: &HashSet<ViewerProvider>) -> Result<Vec<PendingBodyJob>, String> {
-    let sessions = self
-      .session_index
-      .list_unbaselined_present_sessions()
-      .map_err(|error| format!("failed to read indexed session metadata: {error}"))?;
-    let mut sessions_by_source = HashMap::<SourceKey, Vec<IndexedSession>>::new();
-    for session in sessions {
-      sessions_by_source
-        .entry(session.key.source_key())
-        .or_default()
-        .push(session);
-    }
-
-    let mut jobs = Vec::new();
-    let failed_jobs = self
+    const PAGE: usize = INDEX_BODY_SCAN_BATCH_SIZE * 2;
+    let mut failures = self
       .failed_body_jobs
       .lock()
       .map(|jobs| jobs.clone())
       .unwrap_or_default();
-    for (source_key, source_sessions) in sessions_by_source {
-      let Some(provider) = ViewerProvider::ALL
+    let mut jobs = Vec::new();
+    let mut offset = 0;
+    let mut ready = 0;
+    let mut waiting = false;
+    self.index_priorities.release_files(false);
+    let provider_for = |key: &SourceKey| {
+      ViewerProvider::ALL
         .into_iter()
-        .find(|provider| provider.as_str() == source_key.provider)
-      else {
-        continue;
-      };
-      if unavailable.contains(&provider) || self.relay.external_catalog_covers(provider) {
-        continue;
-      }
-      let Some(source) = self
+        .find(|&p| p.as_str() == key.provider && !unavailable.contains(&p) && !self.relay.external_catalog_covers(p))
+    };
+    loop {
+      let rows = self
         .session_index
-        .source_state(&source_key)
-        .map_err(|error| format!("failed to read indexed {provider:?} source: {error}"))?
-      else {
-        continue;
-      };
-      let Some(raw_cursor) = pending_body_raw_cursor(&source.cursor).map(str::to_owned) else {
-        continue;
-      };
-      for session in source_sessions {
-        let priority = session_body_priority(&session);
-        let header = indexed_session_header(&session)?;
-        let locator = locator_for_header(provider, &header);
-        let deprioritized = failed_jobs
-          .get(&(source.key.clone(), locator.session_id.clone()))
-          .is_some_and(|failure| failure.raw_cursor == raw_cursor && failure.source_generation == source.generation);
+        .pending_session_batch(PAGE, offset)
+        .map_err(|error| format!("failed to read pending session metadata: {error}"))?;
+      let last = rows.len() < PAGE;
+      offset += rows.len();
+      for (session, source) in rows {
+        let Some(provider) = provider_for(&source.key) else {
+          continue;
+        };
+        let locator = locator_for_header(provider, &indexed_session_header(&session)?);
+        let failed = failures
+          .remove(&(source.key.clone(), locator.session_id.clone()))
+          .is_some_and(|failure| failure.cursor == source.cursor && failure.source_generation == source.generation);
+        let state = if failed {
+          BodyJobState::Failed
+        } else if self.index_priorities.waiting_for_file(&source) {
+          // One marker keeps the scheduler alive even when every source is
+          // waiting. Continue to older pages in search of eligible work.
+          if waiting {
+            continue;
+          }
+          waiting = true;
+          BodyJobState::WaitingForFile
+        } else {
+          ready += 1;
+          BodyJobState::Ready
+        };
         jobs.push(PendingBodyJob {
           provider,
-          source: source.clone(),
-          raw_cursor: raw_cursor.clone(),
+          source,
           locator,
-          priority,
-          deprioritized,
+          priority: session_body_priority(&session),
+          state,
         });
       }
+      if last || ready >= INDEX_BODY_SCAN_BATCH_SIZE {
+        break;
+      }
+    }
+    for ((key, id), failure) in failures {
+      let Some(provider) = provider_for(&key) else { continue };
+      let session_key = IndexedSessionKey::new(&key.provider, &key.source_key, id);
+      let Some((session, source)) = self
+        .session_index
+        .pending_session(&session_key)
+        .map_err(|e| e.to_string())?
+      else {
+        continue;
+      };
+      if source.generation != failure.source_generation || source.cursor != failure.cursor {
+        continue;
+      }
+      jobs.push(PendingBodyJob {
+        provider,
+        source,
+        locator: locator_for_header(provider, &indexed_session_header(&session)?),
+        priority: session_body_priority(&session),
+        state: BodyJobState::Failed,
+      });
     }
     jobs.sort_by(|left, right| {
       left
-        .deprioritized
-        .cmp(&right.deprioritized)
+        .state
+        .cmp(&right.state)
         .then_with(|| right.priority.cmp(&left.priority))
         .then_with(|| left.provider.as_str().cmp(right.provider.as_str()))
         .then_with(|| left.source.key.source_key.cmp(&right.source.key.source_key))
@@ -2904,7 +3019,7 @@ impl ViewerService {
       failed_jobs.insert(
         (job.source.key.clone(), job.locator.session_id.clone()),
         FailedBodyJob {
-          raw_cursor: job.raw_cursor.clone(),
+          cursor: job.source.cursor.clone(),
           source_generation: job.source.generation,
           message,
         },
@@ -2916,7 +3031,7 @@ impl ViewerService {
     if let Ok(mut failed_jobs) = self.failed_body_jobs.lock() {
       let key = (job.source.key.clone(), job.locator.session_id.clone());
       if failed_jobs.get(&key).is_some_and(|failure| {
-        failure.raw_cursor == job.raw_cursor && failure.source_generation == job.source.generation
+        failure.cursor == job.source.cursor && failure.source_generation == job.source.generation
       }) {
         failed_jobs.remove(&key);
       }
@@ -2932,7 +3047,7 @@ impl ViewerService {
       let key = (job.source.key.clone(), job.locator.session_id.clone());
       if let Some(failure) = failed_jobs
         .get(&key)
-        .filter(|failure| failure.raw_cursor == job.raw_cursor && failure.source_generation == job.source.generation)
+        .filter(|failure| failure.cursor == job.source.cursor && failure.source_generation == job.source.generation)
       {
         errors.entry(job.provider).or_insert_with(|| failure.message.clone());
       }
@@ -2940,16 +3055,11 @@ impl ViewerService {
     errors
   }
 
-  /// A successful body completion advances the source cursor as an optimistic
-  /// concurrency generation. Retarget still-queued siblings so a shared
-  /// source (notably the OpenCode database) can use the rest of this bounded
-  /// batch instead of treating every sibling as stale.
+  /// Every completed row advances the source generation. Sibling jobs for
+  /// the same unchanged provider revision can still finish in this batch.
   fn retarget_pending_body_jobs(jobs: &mut [PendingBodyJob], previous_source: &SourceState, next_source: SourceState) {
-    let Some(next_raw_cursor) = pending_body_raw_cursor(&next_source.cursor) else {
-      return;
-    };
     for job in jobs {
-      if job.source.key == previous_source.key && job.source == *previous_source && job.raw_cursor == next_raw_cursor {
+      if job.source == *previous_source {
         job.source = next_source.clone();
       }
     }
@@ -2966,7 +3076,7 @@ impl ViewerService {
     if current_source.as_ref() != Some(&job.source) {
       return Ok(BodyJobRefresh::Stale);
     }
-    if source_cursor(job.provider, &job.locator.source_path)? != job.raw_cursor {
+    if source_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
       return self.classify_body_source_change(job);
     }
     match self.repository.session_body_indexing(&job.locator)? {
@@ -2979,11 +3089,12 @@ impl ViewerService {
         // its old running bit and advancing the cursor would permanently hide
         // that completion. Reconcile known active work even on a cold source;
         // unrelated historical bodies retain their catalog-only policy.
-        if !existing
-          .as_ref()
-          .and_then(|session| Activity::from_marker(session.attention_marker.as_deref()))
-          .is_some_and(|activity| activity.running)
-        {
+        if !existing.as_ref().is_some_and(|session| {
+          session
+            .attention_marker
+            .as_deref()
+            .is_some_and(|marker| ActivitySummary::parse(Some(marker)).is_none_or(|activity| activity.running))
+        }) {
           if policy == SessionBodyIndexing::Deferred {
             return Ok(BodyJobRefresh::Deferred);
           }
@@ -2993,63 +3104,38 @@ impl ViewerService {
       SessionBodyIndexing::Ready => {}
     }
 
-    let existing_sessions = self
-      .session_index
-      .list_all_sessions_for_provider(job.provider.as_str())
-      .map_err(|error| format!("failed to read indexed body attention: {error}"))?;
-    let existing_by_session_key = existing_sessions
-      .iter()
-      .map(|session| (session.key.clone(), session))
-      .collect::<HashMap<_, _>>();
-    let existing_by_session_id = existing_sessions
-      .iter()
-      .filter(|session| session.key.provider == job.provider.as_str())
-      .fold(
-        HashMap::<String, Vec<&IndexedSession>>::new(),
-        |mut grouped, session| {
-          grouped.entry(session.key.session_id.clone()).or_default().push(session);
-          grouped
-        },
-      );
     let key = index_session_key(&job.locator)?;
     if key.source_key() != job.source.key {
       return Err("session index body job has a mismatched source path".to_string());
     }
-    let Some(existing) = existing_by_session_key.get(&key).copied() else {
+    let candidates = self
+      .session_index
+      .baseline_candidates(&key)
+      .map_err(|error| format!("failed to read indexed body attention: {error}"))?;
+    let Some(existing) = candidates.iter().find(|row| row.key == key) else {
       return Ok(BodyJobRefresh::Stale);
     };
     if !existing.present || existing.attention_baselined {
       return Ok(BodyJobRefresh::Stale);
     }
-    let activity = self.repository.load_activity(&job.locator)?;
+    let activity = self
+      .repository
+      .load_activity(&job.locator, &indexed_session_header(existing)?)?;
     let presentation = activity.presentation.clone();
     let presentation_changed = existing.title != existing.catalog_title.clone().or(presentation.title.clone())
       || existing.preview != existing.catalog_preview.clone().or(presentation.preview.clone());
     let attention_marker = Some(activity.marker());
-    if source_cursor(job.provider, &job.locator.source_path)? != job.raw_cursor {
+    if source_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
       return self.classify_body_source_change(job);
     }
 
-    // Completion writes attention plus bounded presentation captured from the
-    // same body snapshot. Use the committed catalog row for relocation
-    // identity, so this bounded job never needs to walk the whole provider
-    // header catalog again or overwrite newer relationship metadata.
-    let metadata = session_metadata_from_header(
-      &job.source.key,
-      indexed_session_header(existing)?,
-      attention_marker.clone(),
-      false,
-    )?;
-    let current_source_keys = existing_sessions
-      .iter()
-      .filter(|session| session.present && session.key.provider == job.provider.as_str())
-      .map(|session| session.key.source_key.clone())
-      .collect::<HashSet<_>>();
+    // Read the current identity and possible moves from the same SQLite
+    // statement. The source generation is checked again at commit.
     let relocated = relocated_session_reference(
-      &job.source.key,
-      &metadata,
-      &current_source_keys,
-      &existing_by_session_id,
+      &key,
+      existing.timestamp.as_deref(),
+      existing.parent_session_id.as_deref(),
+      candidates.iter(),
     );
     let has_new_attention = body_has_new_attention(existing, relocated, attention_marker.as_deref());
     let mut completion = SessionBaselineCompletionRequest::new(key, attention_marker);
@@ -3057,21 +3143,13 @@ impl ViewerService {
     completion.has_new_attention = has_new_attention;
     completion.new_attention_count =
       body_new_attention_count(existing, relocated, completion.attention_marker.as_deref());
-    completion.retired_attention_count = Activity::from_marker(existing.attention_marker.as_deref())
+    completion.retired_attention_count = ActivitySummary::parse(existing.attention_marker.as_deref())
       .map(|before| before.final_count.saturating_sub(activity.final_count))
       .unwrap_or_default();
-    completion.reset_attention = existing
-      .attention_marker
-      .as_deref()
-      .is_some_and(|marker| marker.starts_with("visible-message-count.v1."));
-    let next_source = SourceState::new(
-      job.source.key.clone(),
-      advance_pending_body_cursor(&job.source.cursor)?,
-      current_time_ms(),
-    );
+    completion.reset_attention = invalid_activity_marker(existing);
     let completion = self
       .session_index
-      .complete_session_baseline(&job.source, &next_source, completion)
+      .complete_session_baseline(&job.source, current_time_ms(), completion)
       .map_err(|error| format!("failed to update the {:?} session index: {error}", job.provider))?;
     if completion == tokn_session_index::SessionBaselineCompletion::Stale {
       return Ok(BodyJobRefresh::Stale);
@@ -3090,6 +3168,7 @@ impl ViewerService {
       provider_refresh: ProviderIndexRefresh {
         changed: completion.was_applied(),
         presentation_changed,
+        running_activity: activity.running || SessionAttention::from_index(existing).is_running,
         attention_session_keys,
         retry_catalog_soon: false,
         ..Default::default()
@@ -3118,21 +3197,12 @@ impl ViewerService {
     if key.source_key() != job.source.key {
       return Err("session index body job has a mismatched source path".to_string());
     }
-    let next_source = SourceState::new(
-      job.source.key.clone(),
-      advance_pending_body_cursor(&job.source.cursor)?,
-      current_time_ms(),
-    );
     let existing = self.session_index.session(&key).map_err(|e| e.to_string())?;
-    let marker = existing
-      .as_ref()
-      .filter(|row| !needs_unread_upgrade(row))
-      .and_then(|row| Activity::from_marker(row.attention_marker.as_deref()).map(|activity| activity.marker()));
-    let mut request = SessionBaselineCompletionRequest::new(key, marker);
-    request.reset_attention = existing.as_ref().is_some_and(needs_unread_upgrade);
+    let marker = existing.and_then(|row| row.attention_marker);
+    let request = SessionBaselineCompletionRequest::new(key, marker);
     let completion = self
       .session_index
-      .complete_session_baseline(&job.source, &next_source, request)
+      .complete_session_baseline(&job.source, current_time_ms(), request)
       .map_err(|error| format!("failed to update the {:?} session index: {error}", job.provider))?;
     if completion == tokn_session_index::SessionBaselineCompletion::Stale {
       return Ok(BodyJobRefresh::Stale);
@@ -3150,75 +3220,8 @@ impl ViewerService {
     })
   }
 
-  pub fn load_event_page(&self, request: EventPageRequest) -> Result<EventPage, String> {
-    self.check_session_scope(&request.session_key)?;
-    if request.window_mode.is_some() {
-      return self.load_retained_event_page(request);
-    }
-    let limit = bounded_limit(request.limit)?;
-    let locator = decode_session_key(&request.session_key)?;
-    // Capture before parsing the provider source. A later index refresh can
-    // only add attention beyond this revision, which a page acknowledgement
-    // will deliberately leave unread.
-    let attention_revision = self.attention_revision_for_locator(&locator);
-    let loaded = if self.relay.covers(locator.provider) && request.cursor.is_none() && request.offset.is_none() {
-      self.relay.advance(&locator)?
-    } else {
-      self.load_verified(&locator)?
-    };
-    // Preserve the original full-history row API for older clients. Modern
-    // viewers explicitly request retained turn windows above.
-    let loaded = if self
-      .relay
-      .window_info(&locator, &loaded)
-      .is_some_and(|info| info.has_earlier)
-    {
-      self.relay.load_earlier(&locator, 0)?
-    } else {
-      loaded
-    };
-    let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-    let goals = goal_projection::GoalProjection::new(&loaded.events);
-    let timeline = timeline_entries_with_models(&loaded.events, &models, &goals);
-    let identity = self.window_identity(&locator, &loaded, false)?;
-    let total_events = timeline.len();
-    let requested = requested_offset(request.cursor.as_deref(), request.offset, decode_event_cursor)?;
-    let boundary = requested.unwrap_or(match request.direction {
-      PageDirection::Forward => 0,
-      PageDirection::Backward => total_events,
-    });
-    let (start, end) = event_page_bounds(total_events, boundary, request.direction, limit)?;
-    let has_targeted_agent_activity = timeline[start..end]
-      .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
-    let delegation_targets = has_targeted_agent_activity
-      .then(|| self.delegation_targets_for_parent(&locator))
-      .unwrap_or_default();
-    let events = timeline[start..end]
-      .iter()
-      .map(|entry| {
-        identity.summary(models.summary(goals.summary(
-          entry,
-          timeline_entry_event_summary(entry, &loaded.events, &delegation_targets),
-        )))
-      })
-      .collect();
-
-    Ok(EventPage {
-      current_model: models.state,
-      events,
-      next_cursor: (end < total_events).then(|| encode_event_cursor(end)),
-      previous_cursor: (start > 0).then(|| encode_event_cursor(start)),
-      total_events,
-      history_status: loaded.history_status.into(),
-      follow_error: self.page_follow_error(&locator),
-      attention_revision,
-      outstanding_questions: outstanding_questions(&loaded.events, &identity),
-    })
-  }
-
   /// Advances the seen cursor only through an attention revision the frontend
-  /// received in, and accepted for, a successful initial event page.
+  /// received in a committed session revision.
   pub fn acknowledge_session_attention(
     &self,
     request: AcknowledgeSessionAttentionRequest,
@@ -3247,201 +3250,36 @@ impl ViewerService {
     Ok(AcknowledgeSessionAttentionResponse { changed })
   }
 
-  /// Returns the ordinary normalized rows represented by one synthetic
-  /// trajectory. The opaque trajectory key pins the request to the run's
-  /// first source position, while a trajectory-specific cursor prevents a
-  /// cursor from one item being replayed against another.
-  pub fn load_trajectory_event_page(
-    &self,
-    request: LoadTrajectoryEventPageRequest,
-  ) -> Result<TrajectoryEventPage, String> {
-    let limit = bounded_limit(request.limit)?;
-    let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_verified(&locator)?;
-    let identity = self.window_identity(&locator, &loaded, request.trajectory_key.starts_with("window.v1."))?;
-    let local_key = identity.local_key(&request.trajectory_key)?;
-    let start_source_event_index = decode_trajectory_key(&local_key)?;
-    let cursor = request
-      .cursor
-      .as_deref()
-      .map(|value| identity.local_key(value))
-      .transpose()?;
-    let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-    let trajectory = trajectory_for_start_with_models(&loaded.events, start_source_event_index, &models)
-      .ok_or_else(|| "trajectory key is outside the session".to_string())?;
-    let total_events = trajectory.entries.len();
-    let requested = requested_trajectory_offset(cursor.as_deref(), request.offset, start_source_event_index)?;
-    let boundary = requested.unwrap_or(match request.direction {
-      PageDirection::Forward => 0,
-      PageDirection::Backward => total_events,
-    });
-    let (start, end) = event_page_bounds(total_events, boundary, request.direction, limit)?;
-    let has_targeted_agent_activity = trajectory.entries[start..end]
-      .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
-    let delegation_targets = has_targeted_agent_activity
-      .then(|| self.delegation_targets_for_parent(&locator))
-      .unwrap_or_default();
-    let events = trajectory.entries[start..end]
-      .iter()
-      .map(|entry| identity.summary(timeline_entry_event_summary(entry, &loaded.events, &delegation_targets)))
-      .collect();
-
-    Ok(TrajectoryEventPage {
-      events,
-      next_cursor: (end < total_events)
-        .then(|| identity.key(&encode_trajectory_event_cursor(start_source_event_index, end))),
-      previous_cursor: (start > 0)
-        .then(|| identity.key(&encode_trajectory_event_cursor(start_source_event_index, start))),
-      total_events,
-    })
+  fn load_for_item(&self, locator: &SessionLocator, key: &str) -> Result<Arc<SessionWindow>, String> {
+    let latest = self.load_verified(locator)?;
+    if key.starts_with("window.v1.")
+      && let Some((_, position)) = key.rsplit_once('.')
+      && let Ok(index) = usize::from_str_radix(position, 16)
+      && let Some(reading) = self.relay.reading_at(locator, index)
+    {
+      // As for the tail, the caller validates the full generation and item
+      // type before using this absolute position.
+      return Ok(reading);
+    }
+    Ok(latest)
   }
 
-  pub fn load_event_detail(&self, request: LoadEventDetailRequest) -> Result<EventDetail, String> {
-    let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_verified(&locator)?;
-    let identity = self.window_identity(&locator, &loaded, request.event_key.starts_with("window.v1."))?;
-    let local_key = identity.local_key(&request.event_key)?;
-    let (detail, native_envelope) = self.load_event_detail_local(&locator, &loaded, local_key)?;
-    Ok(identity.detail(detail, native_envelope))
-  }
-
-  fn load_event_detail_local(
-    &self,
-    locator: &SessionLocator,
-    loaded: &Arc<LoadedSession>,
-    event_key: String,
-  ) -> Result<(EventDetail, bool), String> {
-    if event_key.starts_with("trajectory.v1.") {
-      let start_source_event_index = decode_trajectory_key(&event_key)?;
-      let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-      let trajectory = trajectory_for_start_with_models(&loaded.events, start_source_event_index, &models)
-        .ok_or_else(|| "trajectory key is outside the session".to_string())?;
-      let mut detail = trajectory_detail(event_key, &trajectory, &loaded.events)?;
-      if let Some(native) = self.relay_native_detail(locator, loaded, &trajectory_source_event_indices(&trajectory))? {
-        detail.native = Some(native);
-      }
-      return Ok((detail, true));
-    }
-
-    let source_event_index = decode_event_key(&event_key)?;
-    if let Some(operation) = compaction::for_source(&loaded.events, source_event_index) {
-      let mut detail = event_detail(
-        encode_event_key(source_event_index),
-        &AgentEvent::Compaction(operation.event),
-        &loaded.events,
-        source_event_index,
-      )?;
-      let mut native_envelope = false;
-      if let Some(native) = self.relay_native_detail(locator, loaded, &operation.source_event_indices)? {
-        detail.native = Some(native);
-        native_envelope = true;
-      }
-      return Ok((detail, native_envelope));
-    }
-    let entry = base_timeline_entry_for_source(&loaded.events, source_event_index)
-      .ok_or_else(|| "event key is outside the session".to_string())?;
-
-    self.timeline_entry_detail(&locator, &loaded, entry)
-  }
-
-  fn timeline_entry_detail(
-    &self,
-    locator: &SessionLocator,
-    loaded: &Arc<LoadedSession>,
-    entry: TimelineEntry,
-  ) -> Result<(EventDetail, bool), String> {
-    match entry {
-      TimelineEntry::Event { source_event_index } => {
-        let event = &loaded.events[source_event_index];
-        let mut detail = event_detail(
-          encode_event_key(source_event_index),
-          event,
-          &loaded.events,
-          source_event_index,
-        )?;
-        if self.relay.covers(locator.provider)
-          && !event.is_hidden()
-          && !matches!(event, AgentEvent::Reasoning(reasoning) if reasoning.redacted == Some(true))
-        {
-          if let Some(native) = self.relay.native(locator, source_event_index, loaded) {
-            detail.native = Some(bounded_detail_value(native, "native")?);
-          }
-        }
-        Ok((detail, false))
-      }
-      TimelineEntry::ToolOperation {
-        source_event_index,
-        operation,
-      } => {
-        let mut detail = tool_operation_detail(encode_event_key(source_event_index), &operation, &loaded.events)?;
-        if let Some(native) = self.relay_native_detail(locator, loaded, &operation.source_event_indices)? {
-          detail.native = Some(native);
-        }
-        Ok((detail, true))
-      }
-      TimelineEntry::Trajectory { trajectory } => {
-        let mut detail = trajectory_detail(
-          encode_trajectory_key(trajectory.start_source_event_index),
-          &trajectory,
-          &loaded.events,
-        )?;
-        if let Some(native) =
-          self.relay_native_detail(locator, loaded, &trajectory_source_event_indices(&trajectory))?
-        {
-          detail.native = Some(native);
-        }
-        Ok((detail, true))
-      }
-    }
-  }
-
-  fn relay_native_detail(
-    &self,
-    locator: &SessionLocator,
-    loaded: &Arc<LoadedSession>,
-    indices: &[usize],
-  ) -> Result<Option<Value>, String> {
-    if !self.relay.covers(locator.provider) {
-      return Ok(None);
-    }
-    let mut records = Vec::new();
-    let mut bytes: usize = 0;
-    let mut truncated = indices.len() > MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS;
-    for &index in indices.iter().take(MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS) {
-      let Some(native) = self.relay.native(locator, index, loaded) else {
-        continue;
-      };
-      let record = bounded_detail_value_with_limit(
-        json!({ "event_key": encode_event_key(index), "native": native }),
-        "relay_native_record",
-        MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
-      )?;
-      bytes = bytes.saturating_add(serialized_value_size(&record, "relay native record")?);
-      if bytes > trajectory_detail_record_budget() {
-        truncated = true;
-        break;
-      }
-      records.push(record);
-    }
-    if records.is_empty() {
-      return Ok(None);
-    }
-    bounded_detail_value(
-      json!({ "source_event_count": indices.len(), "source_records": records, "truncated": truncated }),
-      "relay_native_records",
-    )
-    .map(Some)
-  }
-
-  fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<LoadedSession>, String> {
+  fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     self.check_session_scope(&encode_session_key(locator)?)?;
     if self.relay.covers(locator.provider) {
       return self.relay.load(locator);
     }
+    #[cfg(test)]
+    return self.fixture_window(locator);
+    #[cfg(not(test))]
+    Err("The session reader is unavailable for this provider".into())
+  }
+
+  #[cfg(test)]
+  fn fixture_window(&self, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     {
       let cache = self
-        .loaded_session_cache
+        .fixture_cache
         .lock()
         .map_err(|_| "loaded session cache lock is poisoned".to_string())?;
       if let Some(cached) = cache
@@ -3453,7 +3291,7 @@ impl ViewerService {
     }
 
     let revision_before = source_revision(locator);
-    let loaded = Arc::new(self.repository.load_session(locator)?);
+    let loaded = Arc::new(SessionWindow::new(self.repository.load_fixture(locator)?.into(), None));
     if loaded.reference.id != locator.session_id {
       return Err("session key no longer matches its source record".to_string());
     }
@@ -3462,271 +3300,19 @@ impl ViewerService {
     // discovery adds no protection once every resolved dependency is checked.
     let stable_revision = revision_before.filter(SourceRevision::is_current);
     let mut cache = self
-      .loaded_session_cache
+      .fixture_cache
       .lock()
       .map_err(|_| "loaded session cache lock is poisoned".to_string())?;
     *cache = match stable_revision {
-      Some(revision) => Some(CachedSession {
+      Some(revision) => Some(CachedFixture {
         locator: locator.clone(),
         source_revision: revision,
         loaded: Arc::clone(&loaded),
-        retained_start: None,
       }),
       _ => None,
     };
     Ok(loaded)
   }
-}
-
-fn event_detail(
-  event_key: String,
-  event: &AgentEvent,
-  events: &[AgentEvent],
-  source_event_index: usize,
-) -> Result<EventDetail, String> {
-  let mut detail = source_event_detail(event_key, event)?;
-  if !detail.is_hidden && detail.event.get("redacted") != Some(&Value::Bool(true)) {
-    detail.tool_output = tool_output_preview(events, source_event_index);
-  }
-  Ok(detail)
-}
-
-fn source_event_detail(event_key: String, event: &AgentEvent) -> Result<EventDetail, String> {
-  let is_hidden = event.is_hidden();
-  if is_hidden {
-    return Ok(EventDetail {
-      event_key,
-      event: json!({
-        "type": normalized_event_type(event),
-        "provider": provider_for_event(event).as_str(),
-        "redacted": true,
-      }),
-      content_revision: None,
-      native: None,
-      is_hidden: true,
-      tool_output: None,
-    });
-  }
-  if matches!(event, AgentEvent::Reasoning(reasoning) if reasoning.redacted == Some(true)) {
-    return Ok(EventDetail {
-      event_key,
-      event: json!({
-        "type": "reasoning",
-        "provider": provider_for_event(event).as_str(),
-        "redacted": true,
-      }),
-      content_revision: None,
-      native: None,
-      is_hidden: false,
-      tool_output: None,
-    });
-  }
-
-  let native = native_detail(event)
-    .map(|value| bounded_detail_value(value, "provider_native"))
-    .transpose()?;
-  let mut normalized =
-    serde_json::to_value(event).map_err(|error| format!("failed to serialize normalized event: {error}"))?;
-  let images = image_resources::summary_images(event);
-  let has_images = images.as_ref().is_some_and(|images| !images.is_empty());
-  if let Some(images) = &images {
-    normalized["images"] = serde_json::to_value(images).map_err(|_| "Could not serialize image metadata")?;
-  }
-  remove_embedded_native(&mut normalized);
-  let normalized = bounded_detail_value(normalized, "normalized_event")?;
-  let content_revision = match event {
-    AgentEvent::ToolCall(_) => image_resources::event_image_revision(event),
-    AgentEvent::Message(message) if has_images => Some(image_resources::message_revision(message)),
-    AgentEvent::Message(message) if message.text.chars().nth(MAX_MESSAGE_SUMMARY_CHARS).is_some() => {
-      Some(image_resources::message_revision(message))
-    }
-    _ => None,
-  };
-  Ok(EventDetail {
-    event_key,
-    event: normalized,
-    content_revision,
-    native,
-    is_hidden: false,
-    tool_output: None,
-  })
-}
-
-fn tool_operation_detail(
-  event_key: String,
-  operation: &ToolOperation,
-  events: &[AgentEvent],
-) -> Result<EventDetail, String> {
-  let mut normalized = serde_json::to_value(operation)
-    .map_err(|error| format!("failed to serialize normalized tool operation: {error}"))?;
-  normalized["images"] = serde_json::to_value(image_resources::operation_images(operation))
-    .map_err(|_| "Could not serialize tool image metadata")?;
-  remove_embedded_native(&mut normalized);
-  let normalized = bounded_detail_value(normalized, "normalized_tool_operation")?;
-  let native = tool_operation_native_detail(operation, events)
-    .map(|value| bounded_detail_value(value, "provider_native"))
-    .transpose()?;
-  let tool_output = tool_operation_output_preview(operation);
-
-  Ok(EventDetail {
-    event_key,
-    event: normalized,
-    content_revision: image_resources::operation_image_revision(operation),
-    native,
-    is_hidden: false,
-    tool_output,
-  })
-}
-
-/// Builds one bounded inspector payload over all raw source records represented
-/// by a synthetic trajectory. Source rows retain their own ordinary event keys
-/// so this aggregate never becomes a second identity layer for those records.
-fn trajectory_detail(event_key: String, trajectory: &Trajectory, events: &[AgentEvent]) -> Result<EventDetail, String> {
-  let source_event_indices = trajectory_source_event_indices(trajectory);
-  let source_event_count = source_event_indices.len();
-  let mut normalized_records = Vec::new();
-  let mut native_records = Vec::new();
-  let mut normalized_size_bytes: usize = 0;
-  let mut native_size_bytes: usize = 0;
-  let mut normalized_truncated = false;
-  let mut native_truncated = false;
-
-  for (position, source_event_index) in source_event_indices.iter().copied().enumerate() {
-    if position >= MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS {
-      normalized_truncated = true;
-      native_truncated = true;
-      break;
-    }
-    let Some(event) = events.get(source_event_index) else {
-      normalized_truncated = true;
-      native_truncated = true;
-      continue;
-    };
-    let detail = event_detail(encode_event_key(source_event_index), event, events, source_event_index)?;
-    let normalized_record = bounded_detail_value_with_limit(
-      json!({
-        "event_key": detail.event_key,
-        "event": detail.event,
-        "is_hidden": detail.is_hidden,
-      }),
-      "trajectory_normalized_source_record",
-      MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
-    )?;
-    let normalized_record_size = serialized_value_size(&normalized_record, "trajectory normalized source record")?;
-    if normalized_size_bytes.saturating_add(normalized_record_size) <= trajectory_detail_record_budget() {
-      normalized_size_bytes = normalized_size_bytes.saturating_add(normalized_record_size);
-      normalized_records.push(normalized_record);
-    } else {
-      normalized_truncated = true;
-    }
-
-    // Direct ToolCall details intentionally aggregate through a logical tool
-    // operation and therefore omit native payloads. A trajectory inspector is
-    // explicitly a source-record view, so retain that raw tool record here.
-    let native = detail.native.or_else(|| match event {
-      AgentEvent::ToolCall(event) => event.native.clone(),
-      _ => None,
-    });
-    let Some(native) = native else {
-      continue;
-    };
-    let native_record = bounded_detail_value_with_limit(
-      json!({
-        "event_key": encode_event_key(source_event_index),
-        "native": native,
-      }),
-      "trajectory_native_source_record",
-      MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
-    )?;
-    let native_record_size = serialized_value_size(&native_record, "trajectory native source record")?;
-    if native_size_bytes.saturating_add(native_record_size) <= trajectory_detail_record_budget() {
-      native_size_bytes = native_size_bytes.saturating_add(native_record_size);
-      native_records.push(native_record);
-    } else {
-      native_truncated = true;
-    }
-  }
-
-  let card = serde_json::to_value(trajectory_card_summary(trajectory, events))
-    .map_err(|error| format!("failed to serialize trajectory summary: {error}"))?;
-  let normalized = bounded_detail_value(
-    json!({
-      "type": "trajectory",
-      "anchor_event_key": encode_event_key(trajectory.start_source_event_index),
-      "summary": card,
-      "source_event_count": source_event_count,
-      "source_records": normalized_records,
-      "truncated": normalized_truncated,
-    }),
-    "trajectory_normalized_records",
-  )?;
-  let native = (!native_records.is_empty() || native_truncated).then(|| {
-    bounded_detail_value(
-      json!({
-        "source_event_count": source_event_count,
-        "source_records": native_records,
-        "truncated": native_truncated,
-      }),
-      "trajectory_native_records",
-    )
-  });
-  let native = native.transpose()?;
-
-  Ok(EventDetail {
-    event_key,
-    event: normalized,
-    content_revision: None,
-    native,
-    is_hidden: false,
-    tool_output: None,
-  })
-}
-
-fn trajectory_detail_record_budget() -> usize {
-  // Leave room for aggregate framing and a final bounded-detail fallback.
-  MAX_DETAIL_VALUE_BYTES.saturating_sub(8 * 1024)
-}
-
-fn serialized_value_size(value: &Value, representation: &'static str) -> Result<usize, String> {
-  serde_json::to_vec(value)
-    .map(|value| value.len())
-    .map_err(|error| format!("failed to size {representation}: {error}"))
-}
-
-fn tool_operation_native_detail(operation: &ToolOperation, events: &[AgentEvent]) -> Option<Value> {
-  let records = operation
-    .source_event_indices
-    .iter()
-    .filter_map(|&source_event_index| {
-      let AgentEvent::ToolCall(event) = events.get(source_event_index)? else {
-        return None;
-      };
-      event.native.as_ref().map(|native| {
-        json!({
-          "event_key": encode_event_key(source_event_index),
-          "record_kind": serialized_label(event.record_kind),
-          "timestamp": event.timestamp,
-          "native": native,
-        })
-      })
-    })
-    .collect::<Vec<_>>();
-  (!records.is_empty()).then(|| json!({ "source_records": records }))
-}
-
-fn tool_operation_output_preview(operation: &ToolOperation) -> Option<ToolOutputPreview> {
-  let output = image_resources::display_tool_output(
-    operation.output.as_ref().filter(|value| !value.is_null())?,
-    operation.tool_name.as_deref(),
-    operation.images.iter().map(|entry| &entry.image),
-  );
-  let sections = project_output(&output, 0);
-  let source_event_index = *operation.source_event_indices.first()?;
-  (!sections.is_empty()).then(|| bound_tool_output(sections, source_event_index))
-}
-
-pub(crate) fn index_catalog_source_key(provider: ViewerProvider) -> SourceKey {
-  SourceKey::new(provider.as_str(), INDEX_CATALOG_SOURCE_KEY)
 }
 
 fn source_cursor_precondition(previous: Option<&SourceState>) -> SourceCursorPrecondition {
@@ -3735,92 +3321,11 @@ fn source_cursor_precondition(previous: Option<&SourceState>) -> SourceCursorPre
     .unwrap_or_else(SourceCursorPrecondition::missing)
 }
 
-/// Returns the provider revision embedded in an index cursor. Pre-staging
-/// index versions stored the raw value directly and are treated as complete so
-/// they upgrade lazily on the next catalog pass.
-fn indexed_source_raw_cursor(cursor: &str) -> Option<&str> {
-  if cursor == INDEX_MISSING_SOURCE_CURSOR {
-    return None;
-  }
-  staged_body_cursor_parts(cursor, INDEX_PENDING_BODY_CURSOR_PREFIX)
-    .map(|(_, raw_cursor)| raw_cursor)
-    .or_else(|| staged_body_cursor_parts(cursor, INDEX_COMPLETED_BODY_CURSOR_PREFIX).map(|(_, raw_cursor)| raw_cursor))
-    .or_else(|| cursor.strip_prefix(LEGACY_PENDING_BODY_CURSOR_PREFIX))
-    .or_else(|| cursor.strip_prefix(LEGACY_COMPLETED_BODY_CURSOR_PREFIX))
-    .or(Some(cursor))
-}
-
-fn pending_body_raw_cursor(cursor: &str) -> Option<&str> {
-  staged_body_cursor_parts(cursor, INDEX_PENDING_BODY_CURSOR_PREFIX)
-    .map(|(_, raw_cursor)| raw_cursor)
-    .or_else(|| cursor.strip_prefix(LEGACY_PENDING_BODY_CURSOR_PREFIX))
-}
-
-fn pending_body_cursor(raw_cursor: &str) -> String {
-  format!("{INDEX_PENDING_BODY_CURSOR_PREFIX}0.{raw_cursor}")
-}
-
-fn completed_body_cursor(raw_cursor: &str) -> String {
-  format!("{INDEX_COMPLETED_BODY_CURSOR_PREFIX}0.{raw_cursor}")
-}
-
-/// Bumps the opaque staged cursor each time one session body finishes. The
-/// source-level compare-and-swap then prevents a stale catalog replacement or
-/// a second viewer from restoring the older pending attention state.
-fn advance_pending_body_cursor(cursor: &str) -> Result<String, String> {
-  let (generation, raw_cursor) = staged_body_cursor_parts(cursor, INDEX_PENDING_BODY_CURSOR_PREFIX)
-    .or_else(|| {
-      cursor
-        .strip_prefix(LEGACY_PENDING_BODY_CURSOR_PREFIX)
-        .map(|raw_cursor| (0, raw_cursor))
-    })
-    .ok_or_else(|| "session body job does not have a staged cursor".to_string())?;
-  let generation = generation
-    .checked_add(1)
-    .ok_or_else(|| "session body cursor generation overflowed".to_string())?;
-  Ok(format!("{INDEX_PENDING_BODY_CURSOR_PREFIX}{generation}.{raw_cursor}"))
-}
-
-fn staged_body_cursor_parts<'a>(cursor: &'a str, prefix: &str) -> Option<(u64, &'a str)> {
-  let remainder = cursor.strip_prefix(prefix)?;
-  let (generation, raw_cursor) = remainder.split_once('.')?;
-  (!raw_cursor.is_empty())
-    .then(|| {
-      generation
-        .parse::<u64>()
-        .ok()
-        .map(|generation| (generation, raw_cursor))
-    })
-    .flatten()
-}
-
-pub(crate) fn index_source_key_for_path(provider: ViewerProvider, path: &Path) -> Result<SourceKey, String> {
-  let source_path = index_path_string(path)?;
-  Ok(SourceKey::new(provider.as_str(), format!("path.v1.{source_path}")))
-}
-
 fn is_targeted_file_path(path: &Path) -> bool {
   path
     .extension()
     .and_then(|extension| extension.to_str())
     .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
-}
-
-fn index_session_key(locator: &SessionLocator) -> Result<IndexedSessionKey, String> {
-  let source_key = index_source_key_for_path(locator.provider, &locator.source_path)?;
-  Ok(IndexedSessionKey::new(
-    source_key.provider,
-    source_key.source_key,
-    locator.session_id.clone(),
-  ))
-}
-
-fn index_path_string(path: &Path) -> Result<String, String> {
-  let value = path
-    .to_str()
-    .filter(|value| !value.is_empty())
-    .ok_or_else(|| "session path is not valid UTF-8".to_string())?;
-  Ok(value.to_owned())
 }
 
 fn session_body_priority(session: &IndexedSession) -> i64 {
@@ -3843,26 +3348,6 @@ fn session_catalog_topology(
       .insert(header.id.clone());
   }
   Ok(topology)
-}
-
-pub(crate) fn indexed_session_header(session: &IndexedSession) -> Result<SessionHeader, String> {
-  if session.source_path.is_empty() {
-    return Err("indexed session has no source path".to_string());
-  }
-  Ok(SessionHeader {
-    id: session.key.session_id.clone(),
-    parent_session_id: session.parent_session_id.clone(),
-    agent_path: session.agent_path.clone(),
-    agent_nickname: session.agent_nickname.clone(),
-    agent_role: session.agent_role.clone(),
-    title: session.title.clone(),
-    preview: session.preview.clone(),
-    path: PathBuf::from(&session.source_path),
-    cwd: session.cwd.clone(),
-    timestamp: session.timestamp.clone(),
-    updated_at: session.updated_at.clone(),
-    updated_at_ms: session.updated_at_ms,
-  })
 }
 
 fn session_metadata_from_header(
@@ -3929,7 +3414,7 @@ fn catalog_session_metadata(
       .filter(|cwd| crate::projects::valid_discovered_cwd(cwd));
   }
   match existing {
-    Some(indexed) if source_changed || needs_activity_upgrade(indexed) => {
+    Some(indexed) if source_changed || invalid_activity_marker(indexed) => {
       metadata.attention_baselined = false;
       // A pending row that was already new must remain eligible when its body
       // eventually succeeds. A previously completed row instead compares its
@@ -4015,25 +3500,18 @@ fn indexed_session_matches_metadata(indexed: &IndexedSession, metadata: &Session
 /// source must be absent from the current catalog, optional stable identity
 /// fields must agree, and the candidate must be unambiguous.
 fn relocated_session_reference<'a>(
-  source_key: &SourceKey,
-  metadata: &SessionMetadata,
-  current_source_keys: &HashSet<String>,
-  existing_by_session_id: &HashMap<String, Vec<&'a IndexedSession>>,
+  key: &IndexedSessionKey,
+  timestamp: Option<&str>,
+  parent_session_id: Option<&str>,
+  former: impl Iterator<Item = &'a IndexedSession>,
 ) -> Option<&'a IndexedSession> {
-  let mut candidates = existing_by_session_id
-    .get(&metadata.key.session_id)?
-    .iter()
-    .copied()
-    .filter(|indexed| {
-      indexed.key.provider == source_key.provider
-        && indexed.key.source_key != source_key.source_key
-        && !current_source_keys.contains(&indexed.key.source_key)
-        && same_optional_identity(indexed.timestamp.as_deref(), metadata.timestamp.as_deref())
-        && same_optional_identity(
-          indexed.parent_session_id.as_deref(),
-          metadata.parent_session_id.as_deref(),
-        )
-    });
+  let mut candidates = former.filter(|indexed| {
+    indexed.key.provider == key.provider
+      && indexed.key.session_id == key.session_id
+      && indexed.key.source_key != key.source_key
+      && same_optional_identity(indexed.timestamp.as_deref(), timestamp)
+      && same_optional_identity(indexed.parent_session_id.as_deref(), parent_session_id)
+  });
   let candidate = candidates.next()?;
   candidates.next().is_none().then_some(candidate)
 }
@@ -4045,26 +3523,8 @@ fn same_optional_identity(left: Option<&str>, right: Option<&str>) -> bool {
   }
 }
 
-fn needs_activity_upgrade(session: &IndexedSession) -> bool {
-  needs_unread_upgrade(session)
-    || session
-      .attention_marker
-      .as_deref()
-      .is_some_and(|marker| marker.starts_with("final-replies.v2."))
-    // v3 could mark a cold, oversized source complete without checking its
-    // retained running state. Repair those rows once even if its source cursor
-    // already matches; idle v3 histories need no additional body reads.
-    || session.attention_marker.as_deref().is_some_and(|marker| {
-      marker.starts_with("session-activity.v3.")
-        && Activity::from_marker(Some(marker)).is_some_and(|activity| activity.running)
-    })
-}
-
-fn needs_unread_upgrade(session: &IndexedSession) -> bool {
-  session
-    .attention_marker
-    .as_deref()
-    .is_some_and(|marker| marker.starts_with("visible-message-count.v1."))
+fn invalid_activity_marker(session: &IndexedSession) -> bool {
+  session.attention_marker.is_some() && ActivitySummary::parse(session.attention_marker.as_deref()).is_none()
 }
 
 fn known_attention_marker(indexed: &IndexedSession) -> Option<String> {
@@ -4087,13 +3547,13 @@ fn body_new_attention_count(
 }
 
 fn new_final_count(existing: &IndexedSession, marker: Option<&str>) -> u64 {
-  let Some(activity) = Activity::from_marker(marker) else {
+  let Some(activity) = ActivitySummary::parse(marker) else {
     return 0;
   };
-  match Activity::from_marker(existing.attention_marker.as_deref()) {
+  match ActivitySummary::parse(existing.attention_marker.as_deref()) {
     Some(before) => activity.final_count.saturating_sub(before.final_count),
     None if existing.notify_on_baseline && existing.attention_marker.is_none() => activity.final_count,
-    // First observation and older accounting formats establish a quiet baseline.
+    // A missing or invalid prior count establishes a quiet baseline.
     None => 0,
   }
 }
@@ -4109,7 +3569,7 @@ fn has_new_visible_attention(existing: Option<&IndexedSession>, marker: Option<&
 
 impl SessionAttention {
   fn from_index(session: &IndexedSession) -> Self {
-    let activity = Activity::from_marker(session.attention_marker.as_deref());
+    let activity = ActivitySummary::parse(session.attention_marker.as_deref());
     let count = if activity.is_some() {
       (session.attention_revision - session.seen_attention_revision) as u64
     } else {
@@ -4130,6 +3590,7 @@ thread_local! {
   static HISTORY_DEPENDENCY_DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn source_revision(locator: &SessionLocator) -> Option<SourceRevision> {
   let mut revision = source_revision_for(locator.provider, &locator.source_path)?;
   if locator.provider == ViewerProvider::Codex {
@@ -4382,17 +3843,15 @@ fn session_relation_attention(
         .unwrap_or_default()
     })
     .collect::<Vec<_>>();
-  for child_index in 0..attention.len() {
-    let child = attention[child_index];
-    let mut parent_index = relations.parent_indices[child_index];
-    while let Some(index) = parent_index {
-      // The parent owns the lifetime of its delegated work. Missing child
-      // completion records must not reopen a stopped parent or its ancestors.
-      if !attention[index].is_running {
-        break;
-      }
-      attention[index].has_running_descendant |= child.is_running;
-      parent_index = relations.parent_indices[index];
+  // A running descendant counts only through an unbroken chain of running
+  // parents. Its immediate running parent will itself be counted at the next
+  // edge, so every edge needs only one visit in any order.
+  for (child, parent) in relations.parent_indices.iter().enumerate() {
+    if let Some(parent) = *parent
+      && attention[child].is_running
+      && attention[parent].is_running
+    {
+      attention[parent].has_running_descendant = true;
     }
   }
   attention
@@ -4494,13 +3953,10 @@ fn session_summary(provider: ViewerProvider, header: SessionHeader) -> Result<Se
 }
 
 fn outstanding_questions(
-  events: &[AgentEvent],
+  events: &Events,
   identity: &windows::WindowIdentity,
 ) -> Vec<crate::model::OutstandingQuestion> {
-  let mut questions = crate::questions::Questions::default();
-  for (index, event) in events.iter().enumerate() {
-    questions.observe(event, index);
-  }
+  let questions = events.activity().questions();
   let mut outstanding: Vec<_> = questions.outstanding().collect();
   outstanding.sort_by_key(|(index, required, _)| (!required, *index));
   outstanding
@@ -4542,6 +3998,7 @@ fn session_summary_with_child_count(
     session_key: encode_session_key(&locator)?,
     session_id: header.id,
     provider,
+    discovery_pending: false,
     title,
     preview,
     project,
@@ -4558,15 +4015,8 @@ fn session_summary_with_child_count(
     agent_nickname,
     agent_role,
     child_count,
-    message_count: None,
-    // The listing adapters deliberately inspect only headers. Loading every
-    // normalized body here would make the bounded UI query unbounded.
-    event_count: None,
-    history_status: None,
     has_unread: attention.has_unread,
-    has_unread_descendant: false,
     unread_final_count: attention.unread_final_count,
-    unread_descendant_count: 0,
     is_running: attention.is_running,
     has_running_descendant: attention.has_running_descendant,
     question_attention: attention.question_attention,
@@ -4684,659 +4134,23 @@ fn consume_operating_system_command(characters: &mut std::iter::Peekable<std::st
   }
 }
 
-fn event_page_bounds(
-  total: usize,
-  boundary: usize,
-  direction: PageDirection,
-  limit: usize,
-) -> Result<(usize, usize), String> {
-  if boundary > total {
-    return Err("event cursor is outside the session".to_string());
-  }
-  Ok(match direction {
-    PageDirection::Forward => (boundary, boundary.saturating_add(limit).min(total)),
-    PageDirection::Backward => (boundary.saturating_sub(limit), boundary),
-  })
-}
-
-/// Builds the pre-projection timeline. Tool operations are assembled before
-/// trajectory folding so every later consumer sees one logical tool row and
-/// stable child event keys.
-fn base_timeline_entries(events: &[AgentEvent]) -> Vec<TimelineEntry> {
-  let mut operations_by_timeline_source = HashMap::new();
-  let mut hidden_tool_sources = HashSet::new();
-  for operation in tokn_session_core::compaction_operations(events) {
-    hidden_tool_sources.extend(operation.source_event_indices.into_iter().skip(1));
-  }
-
-  for operation in assemble_tool_operations(events) {
-    let Some(timeline_source_event_index) = operation.timeline_source_event_index() else {
-      continue;
-    };
-    let Some(&source_event_index) = operation.source_event_indices.first() else {
-      continue;
-    };
-    // Keep the invocation key stable for selection and cached detail, while
-    // placing a terminal historical operation where its result occurred.
-    hidden_tool_sources.extend(
-      operation
-        .source_event_indices
-        .iter()
-        .copied()
-        .filter(|index| *index != timeline_source_event_index),
-    );
-    operations_by_timeline_source.insert(timeline_source_event_index, (source_event_index, operation));
-  }
-
-  let mut entries = Vec::with_capacity(events.len().saturating_sub(hidden_tool_sources.len()));
-  for source_event_index in 0..events.len() {
-    if let Some((detail_source_event_index, operation)) = operations_by_timeline_source.remove(&source_event_index) {
-      entries.push(TimelineEntry::ToolOperation {
-        source_event_index: detail_source_event_index,
-        operation,
-      });
-    } else if hidden_tool_sources.contains(&source_event_index) {
-      continue;
-    } else {
-      // This should only be reachable for non-tool records. Retaining a
-      // standalone tool record if an assembler invariant is violated is safer
-      // than silently hiding provider data.
-      entries.push(TimelineEntry::Event { source_event_index });
-    }
-  }
-  entries
-}
-
-/// Folds each maximal visible work run into one synthetic high-level item.
-///
-/// User prompts and explicit final assistant replies remain in the outer
-/// conversation. Assistant commentary and legacy/unspecified assistant
-/// messages instead belong to the surrounding work trajectory so expanding a
-/// turn reveals the ordinary assistant cards that led to its final reply. All
-/// other message roles remain visible boundaries because their delivery
-/// semantics are not reliable enough to fold safely. The grouping is
-/// directional: bookkeeping written after a final reply is never made to look
-/// like a second completed turn merely because it has a usage record.
 #[cfg(test)]
-fn timeline_entries(events: &[AgentEvent]) -> Vec<TimelineEntry> {
-  let models = model_projection::ModelProjection::new(events, None);
-  timeline_entries_with_models(events, &models, &goal_projection::GoalProjection::new(events))
-}
-
-fn timeline_entries_with_models(
-  events: &[AgentEvent],
-  models: &model_projection::ModelProjection,
-  goals: &goal_projection::GoalProjection,
-) -> Vec<TimelineEntry> {
-  let base_entries = base_timeline_entries(events);
-  let mut entries = Vec::with_capacity(base_entries.len());
-  let mut pending = Vec::new();
-  // Goal executions keep their compaction and accounting inside work. Other
-  // turns retain standalone compaction and keep accounting in source order.
-  let mut after_final_reply = false;
-  let mut goal_turn: Option<&tokn_session_core::LifecycleEvent> = None;
-  let mut goal_floor = None;
-  let mut base_entries = base_entries.into_iter().peekable();
-  while let Some(entry) = base_entries.next() {
-    let record = trajectory_state::source_record(&entry, events);
-    // Providers can write turn-start before the user prompt. Keep that marker
-    // with the work below the prompt instead of making a separate empty turn.
-    if matches!(record, Some(AgentEvent::Message(m)) if m.role == Role::User)
-      && !pending.is_empty()
-      && pending.iter().all(|e| trajectory_state::is_turn_start(e, events))
-    {
-      after_final_reply = false;
-      entries.push(entry);
-      continue;
-    }
-    if trajectory_state::is_turn_start(&entry, events) {
-      let start = record.and_then(trajectory_state::codex_start);
-      if let (Some(start), Some(active)) = (start, goal_turn)
-        && start.turn_id == active.turn_id
-        && start.session_id == active.session_id
-      {
-        // A provider can repeat the same start observation after a checkpoint.
-        // It is still inspectable, but does not create another execution.
-        pending.push(entry);
-        continue;
-      }
-      let prelude = matches!((start, pending.as_slice()), (Some(turn), [row]) if trajectory_state::is_goal_prelude(row, events, turn));
-      if !prelude {
-        flush_trajectory_candidate(&mut entries, &mut pending, events, goal_floor, None);
-      }
-      let index = timeline_entry_start_source_event_index(&entry);
-      goal_turn = start.filter(|_| prelude || index.is_some_and(|i| goals.is_goal_work(i)));
-      goal_floor = goal_turn.and(index);
-    }
-    let turn_record =
-      record.filter(|event| goal_turn.is_some_and(|turn| trajectory_state::belongs_to_turn(event, turn)));
-    if matches!(&entry, TimelineEntry::Event { source_event_index } if models.is_change(*source_event_index))
-      || (!matches!(turn_record, Some(AgentEvent::Compaction(_))) && is_trajectory_boundary(&entry, events))
-    {
-      let mut reply = None;
-      if let (Some(turn), Some(AgentEvent::Message(message))) = (goal_turn, turn_record)
-        && is_final_assistant_message(message.role, message.delivery)
-        && pending.iter().any(|row| is_substantive_work_entry(row, events))
-      {
-        reply = timeline_entry_start_source_event_index(&entry);
-        while let Some(usage) = base_entries.next_if(|row| {
-          matches!(trajectory_state::source_record(row, events), Some(u @ AgentEvent::Usage(_)) if trajectory_state::belongs_to_turn(u, turn))
-        }) {
-          pending.push(usage);
-        }
-      }
-      flush_trajectory_candidate(&mut entries, &mut pending, events, goal_floor, reply);
-      // A question or a model switch divides visible work without ending
-      // the native execution. Late tool results keep their own invocation
-      // keys, but cannot move the resumed segment before its separator.
-      if matches!(record, Some(AgentEvent::SessionStarted(_)))
-        || matches!(record, Some(AgentEvent::Message(m)) if m.role == Role::User || is_final_assistant_message(m.role, m.delivery))
-      {
-        goal_turn = None;
-      }
-      goal_floor = goal_turn.and_then(|_| timeline_entry_start_source_event_index(&entry).map(|index| index + 1));
-      update_after_final_reply(&entry, events, &mut after_final_reply);
-      entries.push(entry);
-    } else if after_final_reply && !starts_trajectory_after_final_reply(&entry, events) {
-      // Do not hold bookkeeping in `pending`: if later activity starts a real
-      // turn, these rows must remain chronologically outside that trajectory.
-      entries.push(entry);
-    } else {
-      if matches!(turn_record, Some(AgentEvent::Lifecycle(l)) if matches!(l.scope, tokn_session_core::LifecycleScope::Turn) && l.phase == Phase::Finished)
-      {
-        goal_turn = None;
-      }
-      after_final_reply = false;
-      pending.push(entry);
-    }
-  }
-  flush_trajectory_candidate(&mut entries, &mut pending, events, goal_floor, None);
-  entries
-}
-
-fn update_after_final_reply(entry: &TimelineEntry, events: &[AgentEvent], after_final_reply: &mut bool) {
-  let TimelineEntry::Event { source_event_index } = entry else {
-    return;
-  };
-  let Some(AgentEvent::Message(message)) = events.get(*source_event_index) else {
-    return;
-  };
-
-  if message.role == Role::User {
-    *after_final_reply = false;
-  } else if is_final_assistant_message(message.role, message.delivery) {
-    *after_final_reply = true;
-  }
-}
-
-/// Returns whether a non-boundary row proves that the assistant has started a
-/// new turn after a final reply. Late tool, reasoning, lifecycle, error, and
-/// usage rows can be postamble from the completed turn, so only a non-final
-/// assistant message reopens the pending trajectory. Once it does, ordinary
-/// substantive-work rules apply to the remaining rows.
-fn starts_trajectory_after_final_reply(entry: &TimelineEntry, events: &[AgentEvent]) -> bool {
-  if trajectory_state::is_turn_start(entry, events) {
-    return true;
-  }
-  match entry {
-    TimelineEntry::Event { source_event_index } => matches!(
-      events.get(*source_event_index),
-      Some(AgentEvent::Message(message)) if is_non_final_assistant_message(message.role, message.delivery)
-    ),
-    TimelineEntry::ToolOperation { .. } | TimelineEntry::Trajectory { .. } => false,
-  }
-}
-
-fn flush_trajectory_candidate(
-  output: &mut Vec<TimelineEntry>,
-  pending: &mut Vec<TimelineEntry>,
-  events: &[AgentEvent],
-  goal_floor: Option<usize>,
-  reply_index: Option<usize>,
-) {
-  if pending.is_empty() {
-    return;
-  }
-  let substantive = pending.iter().any(|entry| is_substantive_work_entry(entry, events));
-  if !substantive
-    && !pending
-      .iter()
-      .any(|entry| trajectory_state::is_turn_start(entry, events))
-  {
-    output.append(pending);
-    return;
-  }
-
-  let goal = goal_floor.map(|source_floor| GoalSegment {
-    source_floor,
-    reply_index,
-  });
-  let anchor = pending
-    .iter()
-    .filter_map(|entry| {
-      let index = timeline_entry_start_source_event_index(entry)?;
-      let Some(floor) = goal_floor.filter(|&floor| index < floor) else {
-        return Some(index);
-      };
-      // An operation invoked in a previous segment occupies its result's later
-      // timeline position. Keep its original key on the child only.
-      match entry {
-        TimelineEntry::ToolOperation { operation, .. } => {
-          operation.timeline_source_event_index().filter(|i| *i >= floor)
-        }
-        _ => None,
-      }
-    })
-    .min();
-  let Some(start_source_event_index) = anchor else {
-    // Every base timeline row should originate from at least one source
-    // record. If that invariant is violated, retaining flat rows is safer
-    // than inventing a synthetic key with no detail target.
-    output.append(pending);
-    return;
-  };
-  let mut trajectory = Trajectory {
-    start_source_event_index,
-    goal,
-    entries: std::mem::take(pending),
-  };
-  // A recorded start can show live progress before the first operation.
-  // Once closed, a segment containing only bookkeeping has no work to disclose.
-  if substantive || trajectory_state::status(&trajectory, events) == "working" {
-    output.push(TimelineEntry::Trajectory { trajectory });
-  } else {
-    output.append(&mut trajectory.entries);
-  }
-}
-
-fn is_trajectory_boundary(entry: &TimelineEntry, events: &[AgentEvent]) -> bool {
-  let TimelineEntry::Event { source_event_index } = entry else {
-    return false;
-  };
-  let Some(event) = events.get(*source_event_index) else {
-    return true;
-  };
-  if event.is_hidden() {
-    return true;
-  }
-
-  match event {
-    AgentEvent::Message(message) => !is_non_final_assistant_message(message.role, message.delivery),
-    AgentEvent::QuestionRequest(_) => true,
-    AgentEvent::QuestionReply(_) => true,
-    AgentEvent::SessionStarted(_) | AgentEvent::Compaction(_) => true,
-    _ => false,
-  }
-}
-
-fn is_substantive_work_entry(entry: &TimelineEntry, events: &[AgentEvent]) -> bool {
-  match entry {
-    TimelineEntry::ToolOperation { .. } => true,
-    TimelineEntry::Event { source_event_index } => match events.get(*source_event_index) {
-      // A non-final assistant message is itself part of the agent's work
-      // trace. Treat it as substantive so standalone commentary/delta runs
-      // are consistently represented by the parent `Worked for …` item.
-      Some(AgentEvent::Message(message)) => is_non_final_assistant_message(message.role, message.delivery),
-      Some(event @ AgentEvent::Lifecycle(_)) => !event_filter::is_bookkeeping(event),
-      Some(AgentEvent::Reasoning(_) | AgentEvent::AgentActivity(_) | AgentEvent::Error(_)) => true,
-      _ => false,
-    },
-    TimelineEntry::Trajectory { .. } => false,
-  }
-}
-
-fn is_non_final_assistant_message(role: Role, delivery: MessageDelivery) -> bool {
-  role == Role::Assistant && delivery != MessageDelivery::Final
-}
-
-fn is_final_assistant_message(role: Role, delivery: MessageDelivery) -> bool {
-  role == Role::Assistant && delivery == MessageDelivery::Final
-}
-
-fn timeline_entry_start_source_event_index(entry: &TimelineEntry) -> Option<usize> {
-  match entry {
-    TimelineEntry::Event { source_event_index } => Some(*source_event_index),
-    TimelineEntry::ToolOperation { source_event_index, .. } => Some(*source_event_index),
-    TimelineEntry::Trajectory { trajectory } => Some(trajectory.start_source_event_index),
-  }
-}
-
-fn base_timeline_entry_for_source(events: &[AgentEvent], source_event_index: usize) -> Option<TimelineEntry> {
-  base_timeline_entries(events).into_iter().find(|entry| match entry {
-    TimelineEntry::Event {
-      source_event_index: entry_index,
-    } => *entry_index == source_event_index,
-    TimelineEntry::ToolOperation {
-      source_event_index: entry_index,
-      operation,
-    } => *entry_index == source_event_index || operation.source_event_indices.contains(&source_event_index),
-    TimelineEntry::Trajectory { .. } => false,
-  })
+fn project(events: &[AgentEvent]) -> Events {
+  events.iter().cloned().collect()
 }
 
 #[cfg(test)]
-fn trajectory_for_start(events: &[AgentEvent], start_source_event_index: usize) -> Option<Trajectory> {
-  let models = model_projection::ModelProjection::new(events, None);
-  trajectory_for_start_with_models(events, start_source_event_index, &models)
-}
-
-fn trajectory_for_start_with_models(
-  events: &[AgentEvent],
-  start_source_event_index: usize,
-  models: &model_projection::ModelProjection,
-) -> Option<Trajectory> {
-  timeline_entries_with_models(events, models, &goal_projection::GoalProjection::new(events))
-    .into_iter()
-    .find_map(|entry| match entry {
-      TimelineEntry::Trajectory { trajectory } if trajectory.start_source_event_index == start_source_event_index => {
-        Some(trajectory)
-      }
-      TimelineEntry::Event { .. } | TimelineEntry::ToolOperation { .. } | TimelineEntry::Trajectory { .. } => None,
-    })
-}
-
-fn timeline_entry_has_targeted_agent_activity(entry: &TimelineEntry, events: &[AgentEvent]) -> bool {
-  match entry {
-    TimelineEntry::Event { source_event_index } => matches!(
-      events.get(*source_event_index),
-      Some(AgentEvent::AgentActivity(activity)) if present_string(activity.target_session_id.as_deref()).is_some()
-        || activity.communication.is_some() && (present_string(activity.actor_session_id.as_deref()).is_some()
-          || present_string(activity.actor_agent_path.as_deref()).is_some())
-    ),
-    TimelineEntry::ToolOperation { .. } => false,
-    TimelineEntry::Trajectory { trajectory } => trajectory
-      .entries
-      .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, events)),
-  }
-}
-
-fn timeline_entry_event_summary(
-  entry: &TimelineEntry,
-  events: &[AgentEvent],
-  delegation_targets: &ActivityTargets,
-) -> EventSummary {
-  match entry {
-    TimelineEntry::Event { source_event_index } => event_summary_with_delegation_targets(
-      events,
-      *source_event_index,
-      &events[*source_event_index],
-      delegation_targets,
-    ),
-    TimelineEntry::ToolOperation {
-      source_event_index,
-      operation,
-    } => tool_operation_event_summary(*source_event_index, operation),
-    TimelineEntry::Trajectory { trajectory } => trajectory_event_summary(trajectory, events),
-  }
-}
-
-fn trajectory_event_summary(trajectory: &Trajectory, events: &[AgentEvent]) -> EventSummary {
-  let card = trajectory_card_summary(trajectory, events);
-  let provider = trajectory
-    .entries
-    .last()
-    .map(|entry| timeline_entry_provider(entry, events))
-    .unwrap_or(ViewerProvider::Codex);
-  let summary = trajectory_summary(&card);
-
-  EventSummary {
-    goal: None,
-    model_change: None,
-    response_metadata: None,
-    images: None,
-    child_keys: Some(
-      trajectory
-        .entries
-        .iter()
-        .map(|entry| {
-          encode_event_key(timeline_entry_start_source_event_index(entry).expect("work entry has a source position"))
-        })
-        .collect(),
-    ),
-    slot_key: None,
-    event_key: encode_trajectory_key(trajectory.start_source_event_index),
-    event_type: "trajectory".to_string(),
-    provider,
-    timestamp: card.ended_at.clone(),
-    delivery: None,
-    phase: None,
-    role: None,
-    title: "Trajectory".to_string(),
-    summary,
-    summary_truncated: false,
-    content_revision: None,
-    is_hidden: false,
-    is_bookkeeping: false,
-    is_error: (card.error_count > 0).then_some(true),
-    tool: None,
-    usage: None,
-    reasoning: None,
-    trajectory: Some(card),
-    agent_activity: None,
-    question_selections: None,
-    compaction: None,
-  }
-}
-
-fn trajectory_summary(card: &TrajectoryCardSummary) -> String {
-  let mut parts = vec![format!("{} events", card.event_count)];
-  if card.tool_count > 0 {
-    parts.push(format!("{} tools", card.tool_count));
-  }
-  if card.reasoning_count > 0 {
-    parts.push(format!("{} reasoning", card.reasoning_count));
-  }
-  if card.agent_activity_count > 0 {
-    parts.push(format!("{} agent activities", card.agent_activity_count));
-  }
-  if card.error_count > 0 {
-    parts.push(format!("{} errors", card.error_count));
-  }
-  if card.unknown_count > 0 {
-    parts.push(format!("{} unknown", card.unknown_count));
-  }
-  truncate(parts.join(", "), MAX_TECHNICAL_SUMMARY_CHARS)
-}
-
-fn timeline_entry_provider(entry: &TimelineEntry, events: &[AgentEvent]) -> ViewerProvider {
-  match entry {
-    TimelineEntry::Event { source_event_index } => events
-      .get(*source_event_index)
-      .map(provider_for_event)
-      .unwrap_or(ViewerProvider::Codex),
-    TimelineEntry::ToolOperation { operation, .. } => viewer_provider(operation.provider),
-    TimelineEntry::Trajectory { trajectory } => trajectory
-      .entries
-      .last()
-      .map(|entry| timeline_entry_provider(entry, events))
-      .unwrap_or(ViewerProvider::Codex),
-  }
-}
-
-fn trajectory_card_summary(trajectory: &Trajectory, events: &[AgentEvent]) -> TrajectoryCardSummary {
-  let mut reasoning_count = 0;
-  let mut tool_count = 0;
-  let mut agent_activity_count = 0;
-  let mut lifecycle_count = 0;
-  let mut usage_count = 0;
-  let mut error_count = 0;
-  let mut unknown_count = 0;
-
-  for entry in &trajectory.entries {
-    match entry {
-      TimelineEntry::ToolOperation { operation, .. } => {
-        tool_count += 1;
-        if operation.is_error == Some(true) || matches!(operation.status, ToolOperationStatus::Failed) {
-          error_count += 1;
-        }
-      }
-      TimelineEntry::Event { source_event_index } => {
-        let Some(event) = events.get(*source_event_index) else {
-          continue;
-        };
-        match event {
-          AgentEvent::Reasoning(_) => reasoning_count += 1,
-          AgentEvent::AgentActivity(_) => agent_activity_count += 1,
-          AgentEvent::Lifecycle(_) => lifecycle_count += 1,
-          AgentEvent::Usage(_) => usage_count += 1,
-          AgentEvent::Error(_) => error_count += 1,
-          AgentEvent::Unknown(_) => unknown_count += 1,
-          AgentEvent::SessionStarted(_)
-          | AgentEvent::ProviderChanged(_)
-          | AgentEvent::SessionSettingsApplied(_)
-          | AgentEvent::Message(_)
-          | AgentEvent::QuestionRequest(_)
-          | AgentEvent::QuestionReply(_)
-          | AgentEvent::GoalUpdated(_)
-          | AgentEvent::ToolCall(_)
-          | AgentEvent::Metadata(_)
-          | AgentEvent::Compaction(_) => {}
-        }
-        if error_for_event(event) == Some(true) && !matches!(event, AgentEvent::Error(_)) {
-          error_count += 1;
-        }
-      }
-      TimelineEntry::Trajectory { .. } => {}
-    }
-  }
-
-  // Finished tools occupy the result's timeline position. Use their original
-  // invocation and result positions to time the group, even when calls overlap.
-  let indices = trajectory_source_event_indices(trajectory);
-  let timestamp_with_ms = |timestamp| Some((timestamp, parse_updated_at_ms(Some(timestamp))?));
-  let mut timestamps = indices
-    .iter()
-    .filter(|&&index| {
-      trajectory
-        .goal
-        .is_none_or(|goal| index >= goal.source_floor && goal.reply_index.is_none_or(|reply| index < reply))
-    })
-    .filter_map(|&index| timestamp_for_event(&events[index]))
-    .filter_map(timestamp_with_ms);
-  let first_timestamp = timestamps.next();
-  let mut last_timestamp = timestamps.next_back().or(first_timestamp);
-  let status = trajectory_state::status(trajectory, events);
-  if let Some(GoalSegment {
-    source_floor,
-    reply_index: Some(reply),
-  }) = trajectory.goal
-  {
-    // Goal work ends at the last observed pre-reply activity. Later token
-    // reports remain inspectable and do not add time to the execution.
-    let goal_work_end = indices
-      .iter()
-      .rev()
-      .copied()
-      .filter(|&i| i >= source_floor && i < reply)
-      .filter_map(|i| trajectory_state::work_timestamp(&events[i]))
-      .find_map(timestamp_with_ms);
-    let reply_time = timestamp_for_event(&events[reply]).and_then(timestamp_with_ms);
-    last_timestamp = goal_work_end.or(reply_time).or(last_timestamp);
-  } else if status == "complete"
-    && let Some(timestamp) = trajectory_state::completion_timestamp(trajectory, events)
-    && let Some(time) = parse_updated_at_ms(Some(timestamp))
-    && last_timestamp.as_ref().is_some_and(|(_, last)| time >= *last)
-  {
-    last_timestamp = Some((timestamp, time));
-  }
-  let started_at =
-    first_timestamp.and_then(|(timestamp, _)| normalize_one_line_text(timestamp, MAX_TRAJECTORY_TIMESTAMP_CHARS));
-  let ended_at =
-    last_timestamp.and_then(|(timestamp, _)| normalize_one_line_text(timestamp, MAX_TRAJECTORY_TIMESTAMP_CHARS));
-  let duration_ms = first_timestamp
-    .zip(last_timestamp)
-    .and_then(|((_, start), (_, end))| (end >= start).then(|| end.abs_diff(start).to_string()));
-
-  TrajectoryCardSummary {
-    status: status.into(),
-    event_count: trajectory.entries.len(),
-    source_event_count: indices.len(),
-    reasoning_count,
-    tool_count,
-    tool_previews: trajectory_tool_previews(trajectory),
-    agent_activity_count,
-    lifecycle_count,
-    usage_count,
-    error_count,
-    unknown_count,
-    started_at,
-    ended_at,
-    duration_ms,
-  }
-}
-
-fn trajectory_tool_previews(trajectory: &Trajectory) -> Vec<TrajectoryToolPreview> {
-  let mut previews: Vec<_> = trajectory
-    .entries
-    .iter()
-    .rev()
-    .filter_map(|entry| {
-      let TimelineEntry::ToolOperation { operation, .. } = entry else {
-        return None;
-      };
-      let label = tool_operation_summary(operation, present_string(operation.tool_name.as_deref()));
-      Some(TrajectoryToolPreview {
-        kind: tool_kind_label(operation.tool_kind).into(),
-        label: normalize_one_line_text(&label, MAX_TRAJECTORY_TOOL_LABEL_CHARS)
-          .unwrap_or_else(|| "Tool operation".to_owned()),
-        status: tool_operation_status_label(operation).into(),
-      })
-    })
-    .take(MAX_TRAJECTORY_TOOL_PREVIEWS)
-    .collect();
-  previews.reverse();
-  previews
-}
-
-fn trajectory_source_event_indices(trajectory: &Trajectory) -> Vec<usize> {
-  let mut source_event_indices = trajectory
-    .entries
-    .iter()
-    .flat_map(timeline_entry_source_event_indices)
-    .collect::<Vec<_>>();
-  source_event_indices.sort_unstable();
-  source_event_indices.dedup();
-  source_event_indices
-}
-
-fn timeline_entry_source_event_indices(entry: &TimelineEntry) -> Vec<usize> {
-  match entry {
-    TimelineEntry::Event { source_event_index } => vec![*source_event_index],
-    TimelineEntry::ToolOperation { operation, .. } => operation.source_event_indices.clone(),
-    TimelineEntry::Trajectory { trajectory } => trajectory_source_event_indices(trajectory),
-  }
-}
-
-fn requested_trajectory_offset(
-  cursor: Option<&str>,
-  offset: Option<usize>,
-  start_source_event_index: usize,
-) -> Result<Option<usize>, String> {
-  match (cursor, offset) {
-    (Some(_), Some(_)) => Err("cursor and offset cannot be used together".to_string()),
-    (Some(cursor), None) => {
-      let (cursor_anchor, offset) = decode_trajectory_event_cursor(cursor)?;
-      if cursor_anchor != start_source_event_index {
-        return Err("trajectory cursor does not match the requested trajectory".to_string());
-      }
-      Ok(Some(offset))
-    }
-    (None, offset) => Ok(offset),
-  }
-}
-
-#[cfg(test)]
-fn event_summary(events: &[AgentEvent], index: usize, event: &AgentEvent) -> EventSummary {
+fn event_summary(events: &[AgentEvent], index: usize, event: &AgentEvent) -> TimelineItem {
+  let events = &project(events);
   event_summary_with_delegation_targets(events, index, event, &ActivityTargets::default())
 }
 
 fn event_summary_with_delegation_targets(
-  events: &[AgentEvent],
+  events: &Events,
   index: usize,
   event: &AgentEvent,
   delegation_targets: &ActivityTargets,
-) -> EventSummary {
+) -> TimelineItem {
   let projected = if matches!(event, AgentEvent::Compaction(_)) {
     compaction::for_source(events, index).map(|operation| AgentEvent::Compaction(operation.event))
   } else {
@@ -5351,26 +4165,24 @@ fn event_summary_with_delegation_targets(
   };
   let reasoning = (!hidden).then(|| reasoning_card_summary(event)).flatten();
   let summary = if hidden {
-    render_event_summary(event)
+    Cow::Owned(render_event_summary(event))
   } else {
     match event {
-      AgentEvent::Message(message) => message.text.clone(),
-      AgentEvent::QuestionRequest(request) => request
-        .questions
-        .first()
-        .map(|question| question.question.clone())
-        .unwrap_or_default(),
-      AgentEvent::QuestionReply(reply) => question_display::reply_text(events, index, reply),
-      AgentEvent::Reasoning(_) => reasoning
-        .as_ref()
-        .and_then(|card| {
-          card
-            .is_redacted
-            .then_some("Reasoning redacted by provider".to_string())
-            .or_else(|| card.preview.clone())
-        })
-        .unwrap_or_else(|| "Reasoning".to_string()),
-      _ => render_event_summary(event),
+      AgentEvent::Message(message) => Cow::Borrowed(message.text.as_str()),
+      AgentEvent::QuestionRequest(request) => Cow::Borrowed(
+        request
+          .questions
+          .first()
+          .map(|question| question.question.as_str())
+          .unwrap_or_default(),
+      ),
+      AgentEvent::QuestionReply(reply) => Cow::Owned(question_display::reply_text(events, index, reply)),
+      AgentEvent::Reasoning(_) => Cow::Borrowed(match reasoning.as_ref() {
+        Some(card) if card.is_redacted => "Reasoning redacted by provider",
+        Some(card) => card.preview.as_deref().unwrap_or("Reasoning"),
+        None => "Reasoning",
+      }),
+      _ => Cow::Owned(render_event_summary(event)),
     }
   };
   let summary_max_chars = if !hidden && matches!(event, AgentEvent::Message(_) | AgentEvent::QuestionReply(_)) {
@@ -5404,7 +4216,7 @@ fn event_summary_with_delegation_targets(
       _ => None,
     })
     .flatten();
-  EventSummary {
+  TimelineItem {
     goal: matches!(event, AgentEvent::Message(message) if !hidden && message.is_user_goal())
       .then_some(crate::model::GoalPresentation::Prompt),
     model_change: None,
@@ -5422,6 +4234,8 @@ fn event_summary_with_delegation_targets(
       _ => None,
     },
     images,
+    single_tool_key: None,
+    prompt_continuation: events.is_prompt_continuation(index),
     child_keys: None,
     slot_key: None,
     event_key: encode_event_key(index),
@@ -5441,15 +4255,15 @@ fn event_summary_with_delegation_targets(
     is_hidden: hidden,
     is_bookkeeping: !hidden && event_filter::is_bookkeeping(event),
     is_error: error_for_event(event),
-    tool,
-    usage,
+    tool: tool.map(Box::new),
+    usage: usage.map(Box::new),
     reasoning,
     trajectory: None,
-    agent_activity,
+    agent_activity: agent_activity.map(Box::new),
     question_selections: (!hidden)
       .then(|| question_display::selections(events, index, event))
       .flatten(),
-    compaction: compaction::card(event),
+    compaction: compaction::card(event).map(Box::new),
   }
 }
 
@@ -5457,7 +4271,23 @@ fn message_content_revision(text: &str) -> String {
   format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOperation) -> EventSummary {
+fn tool_operation_timestamp(operation: &ToolOperation) -> Option<&str> {
+  if operation.is_finished() {
+    operation.updated_at.as_deref().or(operation.started_at.as_deref())
+  } else {
+    operation.started_at.as_deref().or(operation.updated_at.as_deref())
+  }
+}
+
+fn tool_operation_error(operation: &ToolOperation) -> Option<bool> {
+  // A failed assembled operation is the only case where a missing provider
+  // error flag becomes true.
+  operation
+    .is_error
+    .or(matches!(operation.status, ToolOperationStatus::Failed).then_some(true))
+}
+
+fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOperation) -> TimelineItem {
   let tool = tool_operation_card_summary(operation);
   let title = truncate(
     operation
@@ -5469,24 +4299,22 @@ fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOpera
     120,
   );
   let (summary, summary_truncated) = truncate_with_flag(
-    tool_operation_summary(operation, tool.tool_name.as_deref()).into_owned(),
+    tool_operation_summary(operation, tool.tool_name.as_deref()),
     MAX_TECHNICAL_SUMMARY_CHARS,
   );
-  EventSummary {
+  TimelineItem {
     goal: None,
     model_change: None,
     response_metadata: None,
     images: Some(image_resources::operation_images(operation)),
+    single_tool_key: None,
+    prompt_continuation: false,
     child_keys: None,
     slot_key: None,
     event_key: encode_event_key(source_event_index),
     event_type: "tool_call".to_string(),
     provider: viewer_provider(operation.provider),
-    timestamp: if operation.is_finished() {
-      operation.updated_at.clone().or_else(|| operation.started_at.clone())
-    } else {
-      operation.started_at.clone().or_else(|| operation.updated_at.clone())
-    },
+    timestamp: tool_operation_timestamp(operation).map(str::to_owned),
     // A logical operation has an explicit derived status. Exposing the source
     // record phase here would recreate the old `finished` ambiguity.
     delivery: None,
@@ -5498,12 +4326,8 @@ fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOpera
     content_revision: image_resources::operation_image_revision(operation),
     is_hidden: false,
     is_bookkeeping: false,
-    // Preserve an unspecified provider error state. A failed assembled
-    // operation is the only case where we need to synthesize `true`.
-    is_error: operation
-      .is_error
-      .or(matches!(operation.status, ToolOperationStatus::Failed).then_some(true)),
-    tool: Some(tool),
+    is_error: tool_operation_error(operation),
+    tool: Some(Box::new(tool)),
     usage: None,
     reasoning: None,
     trajectory: None,
@@ -5582,18 +4406,17 @@ fn reasoning_card_summary(event: &AgentEvent) -> Option<ReasoningCardSummary> {
     return None;
   };
 
-  let summary_preview = reasoning
-    .summary
-    .as_deref()
-    .and_then(|value| normalize_one_line_text(value, MAX_REASONING_CARD_PREVIEW_CHARS));
-  let text_preview = reasoning
-    .text
-    .as_deref()
-    .and_then(|value| normalize_one_line_text(value, MAX_REASONING_CARD_PREVIEW_CHARS));
   let is_redacted = reasoning.redacted == Some(true);
   let has_summary = reasoning.summary.is_some();
   let has_text = reasoning.text.is_some();
-  let preview = (!is_redacted).then(|| summary_preview.or(text_preview)).flatten();
+  let preview = if is_redacted {
+    None
+  } else {
+    [reasoning.summary.as_deref(), reasoning.text.as_deref()]
+      .into_iter()
+      .flatten()
+      .find_map(|value| normalize_one_line_text(value, MAX_REASONING_CARD_PREVIEW_CHARS))
+  };
 
   Some(ReasoningCardSummary {
     preview,
@@ -5952,8 +4775,8 @@ fn present_string(value: Option<&str>) -> Option<&str> {
   value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn tool_output_preview(events: &[AgentEvent], index: usize) -> Option<ToolOutputPreview> {
-  let origin = events.get(index).and_then(tool_event)?;
+fn tool_output_preview(event: &AgentEvent, index: usize) -> Option<ToolOutputPreview> {
+  let origin = tool_event(event)?;
   projected_event_output(origin).map(|sections| bound_tool_output(sections, index))
 }
 
@@ -6325,9 +5148,7 @@ fn bounded_detail_value_with_limit(
   limit_bytes: usize,
 ) -> Result<Value, String> {
   crate::images::sanitize_display_value(&mut value);
-  let original_size_bytes = serde_json::to_vec(&value)
-    .map_err(|error| format!("failed to size {representation} detail: {error}"))?
-    .len();
+  let original_size_bytes = serialized_value_size(&value, representation)?;
   if original_size_bytes <= limit_bytes {
     return Ok(value);
   }
@@ -6343,17 +5164,42 @@ fn truncate(value: String, max_chars: usize) -> String {
   truncate_with_flag(value, max_chars).0
 }
 
-fn truncate_with_flag(value: String, max_chars: usize) -> (String, bool) {
-  if value.chars().count() <= max_chars {
-    return (value, false);
+fn truncate_with_flag<'a>(value: impl Into<Cow<'a, str>>, max_chars: usize) -> (String, bool) {
+  let value = value.into();
+  if value.len() <= max_chars {
+    return (value.into_owned(), false);
   }
-  let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
-  truncated.push('…');
-  (truncated, true)
+  if max_chars == 0 {
+    return (String::new(), true);
+  }
+  // A summary can be a small prefix of a multi-megabyte message. Never
+  // allocate or walk the complete string to decide where to cut it.
+  let mut chars = value.char_indices();
+  if let Some((end, _)) = chars.nth(max_chars - 1)
+    && chars.next().is_some()
+  {
+    let mut truncated = value[..end].to_owned();
+    truncated.push('…');
+    return (truncated, true);
+  }
+  (value.into_owned(), false)
 }
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn summaries_cut_borrowed_text_at_unicode_boundaries() {
+    for (input, limit, result, clipped) in [
+      ("", 0, "", false),
+      ("x", 0, "", true),
+      ("⭐🥇", 2, "⭐🥇", false),
+      ("⭐🥇x", 2, "⭐…", true),
+      ("hi", 1, "…", true),
+    ] {
+      assert_eq!(super::truncate_with_flag(input, limit), (result.to_owned(), clipped));
+    }
+  }
+
   mod accounting;
   mod activity_backfill;
   mod background_performance;
@@ -6384,11 +5230,11 @@ mod tests {
   };
 
   use super::*;
-  use crate::model::{SessionQuery, decode_event_cursor, decode_session_key};
+  use crate::model::{SessionQuery, decode_session_key};
 
   struct FakeRepository {
     listings: HashMap<ViewerProvider, Result<Vec<SessionHeader>, String>>,
-    loaded: Mutex<Option<LoadedSession>>,
+    loaded: Mutex<Option<Fixture>>,
   }
 
   impl ViewerRepository for FakeRepository {
@@ -6396,7 +5242,7 @@ mod tests {
       self.listings.get(&provider).cloned().unwrap_or_else(|| Ok(Vec::new()))
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self
         .loaded
         .lock()
@@ -6407,7 +5253,7 @@ mod tests {
   }
 
   struct SequenceRepository {
-    loaded: Mutex<VecDeque<LoadedSession>>,
+    loaded: Mutex<VecDeque<Fixture>>,
   }
 
   impl ViewerRepository for SequenceRepository {
@@ -6415,7 +5261,7 @@ mod tests {
       Ok(Vec::new())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self
         .loaded
         .lock()
@@ -6439,8 +5285,8 @@ mod tests {
   }
 
   impl IndexedLoadSpec {
-    fn load(&self) -> LoadedSession {
-      LoadedSession {
+    fn load(&self) -> Fixture {
+      Fixture {
         reference: SessionRef {
           model_baseline: None,
           id: self.header.id.clone(),
@@ -6461,6 +5307,7 @@ mod tests {
           .enumerate()
           .map(|(index, message)| {
             AgentEvent::Message(MessageEvent {
+              text_update: tokn_session_core::TextUpdate::Snapshot,
               response_metadata: None,
               images: Vec::new(),
               provenance: message.hidden.then(|| MessageProvenance {
@@ -6488,6 +5335,8 @@ mod tests {
   }
 
   struct IndexingRepository {
+    watched_roots: Mutex<Vec<PathBuf>>,
+    deferred: Mutex<HashSet<String>>,
     listings: Mutex<HashMap<ViewerProvider, Vec<SessionHeader>>>,
     targeted_headers: Mutex<HashMap<(ViewerProvider, PathBuf), Result<SessionHeader, String>>>,
     loads: Mutex<HashMap<SessionLocator, Result<IndexedLoadSpec, String>>>,
@@ -6501,6 +5350,18 @@ mod tests {
   }
 
   impl ViewerRepository for IndexingRepository {
+    fn file_session_roots(&self, _provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
+      Ok(self.watched_roots.lock().unwrap().clone())
+    }
+
+    fn session_body_indexing(&self, locator: &SessionLocator) -> Result<SessionBodyIndexing, String> {
+      Ok(if self.deferred.lock().unwrap().contains(&locator.session_id) {
+        SessionBodyIndexing::Deferred
+      } else {
+        SessionBodyIndexing::Ready
+      })
+    }
+
     fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
       self.header_calls.fetch_add(1, Ordering::SeqCst);
       *self
@@ -6540,7 +5401,7 @@ mod tests {
         .ok_or_else(|| "fixture targeted header is not configured".to_string())?
     }
 
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
       self.load_calls.fetch_add(1, Ordering::SeqCst);
       self
         .load_order
@@ -6598,7 +5459,7 @@ mod tests {
       Ok(self.header.clone())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       Err("warm catalog fixture does not load bodies".to_string())
     }
   }
@@ -6634,7 +5495,7 @@ mod tests {
         .ok_or_else(|| "catalog sequence requires at least one Codex listing".to_string())
     }
 
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
       let header = self
         .codex_catalogs
         .iter()
@@ -6680,7 +5541,7 @@ mod tests {
       Ok(vec![self.header.clone()])
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       Err("catalog-only test must not load a session body".to_owned())
     }
   }
@@ -6701,7 +5562,7 @@ mod tests {
       }
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self
         .load_started
         .send(())
@@ -6714,6 +5575,27 @@ mod tests {
         .map_err(|_| "body test coordinator stopped before resuming the load".to_owned())?;
       Ok(self.loaded.load())
     }
+  }
+
+  /// Install a verified row without scanning the developer's provider roots.
+  fn indexed_reader(locator: &SessionLocator) -> ViewerService {
+    let service = ViewerService::new(Arc::new(NativeRepository::default()));
+    let key = index_session_key(locator).unwrap();
+    let source = key.source_key();
+    for (key, rows) in [
+      (
+        source,
+        vec![SessionMetadata::new(key, locator.source_path.to_str().unwrap())],
+      ),
+      (index_catalog_source_key(locator.provider), Vec::new()),
+    ] {
+      service
+        .session_index
+        .replace_source(SourceReplacement::baseline(SourceState::new(key, "one", 0), rows))
+        .unwrap();
+    }
+    service.relay.configure(Default::default()).unwrap();
+    service
   }
 
   fn indexing_repository(specs: Vec<IndexedLoadSpec>) -> Arc<IndexingRepository> {
@@ -6731,6 +5613,8 @@ mod tests {
       .map(|spec| (locator_for_header(provider, &spec.header), Ok(spec)))
       .collect();
     Arc::new(IndexingRepository {
+      watched_roots: Mutex::default(),
+      deferred: Mutex::default(),
       listings: Mutex::new(HashMap::from([(provider, headers)])),
       targeted_headers: Mutex::new(targeted_headers),
       loads: Mutex::new(loads),
@@ -6792,45 +5676,45 @@ mod tests {
 
   #[test]
   fn attention_requires_new_visible_messages_even_after_a_source_reappears() {
-    let tombstoned = indexed_attention_session(Some("final-replies.v2.2.0"), false);
+    let tombstoned = indexed_attention_session(Some("session-activity.v4.2.0.0.0"), false);
 
     assert!(!has_new_visible_attention(
       Some(&tombstoned),
-      Some("final-replies.v2.2.0")
+      Some("session-activity.v4.2.0.0.0")
     ));
     assert!(has_new_visible_attention(
       Some(&tombstoned),
-      Some("final-replies.v2.3.0")
+      Some("session-activity.v4.3.0.0.0")
     ));
     assert!(!has_new_visible_attention(Some(&tombstoned), None));
   }
 
   #[test]
   fn final_reply_accounting_ignores_state_changes_and_quietly_upgrades_old_markers() {
-    let indexed = indexed_attention_session(Some("final-replies.v2.2.0"), true);
+    let indexed = indexed_attention_session(Some("session-activity.v4.2.0.0.0"), true);
     assert_eq!(
-      body_new_attention_count(&indexed, None, Some("final-replies.v2.5.0")),
+      body_new_attention_count(&indexed, None, Some("session-activity.v4.5.0.0.0")),
       3
     );
     assert_eq!(
-      body_new_attention_count(&indexed, None, Some("final-replies.v2.2.1")),
+      body_new_attention_count(&indexed, None, Some("session-activity.v4.2.1.0.0")),
       0
     );
     assert_eq!(
-      body_new_attention_count(&indexed, None, Some("final-replies.v2.1.0")),
+      body_new_attention_count(&indexed, None, Some("session-activity.v4.1.0.0.0")),
       0
     );
     let legacy = indexed_attention_session(Some("visible-message-count.v1.50"), true);
-    assert!(needs_activity_upgrade(&legacy));
+    assert!(invalid_activity_marker(&legacy));
     assert_eq!(
-      body_new_attention_count(&legacy, None, Some("final-replies.v2.25.0")),
+      body_new_attention_count(&legacy, None, Some("session-activity.v4.25.0.0.0")),
       0
     );
     let mut newly_discovered = indexed_attention_session(None, true);
     newly_discovered.attention_baselined = false;
     newly_discovered.notify_on_baseline = true;
     assert_eq!(
-      body_new_attention_count(&newly_discovered, None, Some("final-replies.v2.3.0")),
+      body_new_attention_count(&newly_discovered, None, Some("session-activity.v4.3.0.0.0")),
       3
     );
   }
@@ -6949,13 +5833,11 @@ mod tests {
     assert_eq!(child.project.as_deref(), Some("independent-project"));
   }
 
-  #[test]
-  fn session_index_catalogs_every_header_then_backfills_newest_bodies_in_batches() {
-    let directory = tempfile::tempdir().expect("temporary directory should exist");
+  fn ordered_indexing_repository(directory: &Path, count: usize) -> Arc<IndexingRepository> {
     let mut specs = Vec::new();
-    for index in 0..=INDEX_BODY_SCAN_BATCH_SIZE {
+    for index in 0..count {
       let id = format!("session-{index}");
-      let path = directory.path().join(format!("{id}.jsonl"));
+      let path = directory.join(format!("{id}.jsonl"));
       std::fs::write(&path, format!("fixture {index}")).expect("fixture source should be written");
       let mut header = indexed_header(path, &id, None);
       header.updated_at = Some(format!("2026-09-01T00:00:{index:02}Z"));
@@ -6965,7 +5847,148 @@ mod tests {
         messages: vec![indexed_message(Role::User, MessageDelivery::Unspecified)],
       });
     }
-    let repository = indexing_repository(specs);
+    indexing_repository(specs)
+  }
+
+  #[test]
+  fn selected_and_changed_sessions_outside_the_first_page_precede_recent_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = INDEX_BODY_SCAN_BATCH_SIZE * 3;
+    let repository = ordered_indexing_repository(directory.path(), count);
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    let locate = |i| SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Codex,
+      session_id: format!("session-{i}"),
+      source_path: directory.path().join(format!("session-{i}.jsonl")),
+    };
+    let changed = locate(1);
+    std::fs::write(&changed.source_path, "new live revision").unwrap();
+    let wake = BTreeMap::from([(changed.provider, BTreeSet::from([changed.source_path.clone()]))]);
+    assert!(service.refresh_changed_file_catalogs(wake.clone()).unwrap().changed);
+    let selected = locate(0);
+    let key = encode_session_key(&selected).unwrap();
+    service.validated_session(&key, true).unwrap();
+    service.validated_session(&key, true).unwrap();
+    service
+      .validate_session_key(&encode_session_key(&locate(2)).unwrap())
+      .unwrap();
+    assert!(
+      service
+        .validated_session(&encode_session_key(&locate(100)).unwrap(), true)
+        .is_err()
+    );
+
+    // A header notification cuts the slice short at the first safe boundary.
+    service.index_priorities.set_headers_pending(true);
+    let first = service.refresh_pending_session_index_automated().unwrap();
+    assert_eq!(first.updated_session_keys, [key]);
+    assert!(!first.needs_retry());
+    let progress = service.session_index_progress();
+    assert!(progress.body.providers[0].in_progress);
+    assert_eq!(progress.body.pending_jobs, count - 1);
+    assert_eq!(progress.body.active_provider, None);
+
+    service.index_priorities.set_headers_pending(false);
+    service.refresh_changed_file_catalogs(wake).unwrap();
+    assert!(service.session_index_progress().body.providers[0].in_progress);
+    // A late hint for an already committed revision is harmless.
+    service.index_priorities.selected(selected.clone());
+    service.refresh_pending_session_index().unwrap();
+    let order = repository.load_order.lock().unwrap();
+    assert_eq!(order[..3], [selected, changed, locate(count - 1)]);
+    assert_eq!(order.len(), INDEX_BODY_SCAN_BATCH_SIZE + 1);
+  }
+
+  #[test]
+  fn continuous_priority_writes_leave_regular_turns_for_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = ordered_indexing_repository(directory.path(), 32);
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    let headers = &repository.listings.lock().unwrap()[&ViewerProvider::Codex];
+    let locators: Vec<_> = headers
+      .iter()
+      .map(|h| locator_for_header(ViewerProvider::Codex, h))
+      .collect();
+    service.index_priorities.changed(locators[..12].iter().cloned());
+    service.refresh_pending_session_index().unwrap();
+    let order = repository.load_order.lock().unwrap();
+    assert_eq!(order[0], locators[0]);
+    assert_eq!(order[3], locators[31]);
+    assert_eq!(order[7], locators[30]);
+  }
+
+  #[test]
+  fn quiet_sources_wait_without_claiming_a_failed_or_cancelled_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = ordered_indexing_repository(directory.path(), 1);
+    repository.deferred.lock().unwrap().insert("session-0".into());
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    let quiet = service.refresh_pending_session_index_automated().unwrap();
+    assert!(quiet.waiting_for_files);
+    assert!(!quiet.needs_retry());
+    assert_eq!(repository.load_calls.load(Ordering::SeqCst), 0);
+    let progress = service.session_index_progress();
+    assert_eq!(progress.activity, IndexActivity::WaitingForFiles);
+    assert!(!progress.is_refreshing);
+    assert_eq!(progress.retry_at_ms, None);
+    assert_eq!(progress.body.failed_jobs, 0);
+    repository.deferred.lock().unwrap().clear();
+    assert!(
+      service
+        .refresh_pending_session_index_automated()
+        .unwrap()
+        .waiting_for_files
+    );
+    let path = directory.path().join("session-0.jsonl");
+    std::fs::write(&path, "ready file revision").unwrap();
+    let wake = BTreeMap::from([(ViewerProvider::Codex, BTreeSet::from([path]))]);
+    assert!(!service.refresh_changed_file_catalogs(wake).unwrap().waiting_for_files);
+    service.refresh_pending_session_index_automated().unwrap();
+    let progress = service.session_index_progress();
+    assert_eq!(progress.activity, IndexActivity::Idle);
+    assert!(!progress.body.providers[0].in_progress);
+    assert_eq!(progress.body.pending_jobs, 0);
+  }
+
+  #[test]
+  fn a_page_of_racing_writes_does_not_delay_or_reprocess_older_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = INDEX_BODY_SCAN_BATCH_SIZE * 3;
+    let repository = ordered_indexing_repository(directory.path(), count);
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    for i in INDEX_BODY_SCAN_BATCH_SIZE..count {
+      std::fs::write(
+        directory.path().join(format!("session-{i}.jsonl")),
+        "live file has advanced",
+      )
+      .unwrap();
+    }
+    for _ in 0..2 {
+      let stale = service.refresh_pending_session_index().unwrap();
+      assert!(!stale.waiting_for_files);
+      assert_eq!(
+        stale.retry_changed_file_paths[&ViewerProvider::Codex].len(),
+        INDEX_BODY_SCAN_BATCH_SIZE
+      );
+      assert!(stale.updated_session_keys.is_empty());
+    }
+    let older = service.refresh_pending_session_index().unwrap();
+    assert_eq!(older.updated_session_keys.len(), INDEX_BODY_SCAN_BATCH_SIZE);
+    assert!(older.retry_changed_file_paths.is_empty());
+    assert!(older.waiting_for_files);
+    assert_eq!(service.session_index_progress().body.stale_in_run, 0);
+    assert_eq!(repository.load_calls.load(Ordering::SeqCst), INDEX_BODY_SCAN_BATCH_SIZE);
+  }
+
+  #[test]
+  fn session_index_catalogs_every_header_then_backfills_newest_bodies_in_batches() {
+    let directory = tempfile::tempdir().expect("temporary directory should exist");
+    let repository = ordered_indexing_repository(directory.path(), INDEX_BODY_SCAN_BATCH_SIZE + 1);
     let index = Arc::new(SessionIndex::open_in_memory().expect("test index should open"));
     let service = ViewerService::new_with_index(repository.clone(), Arc::clone(&index));
 
@@ -7248,6 +6271,84 @@ mod tests {
     assert_eq!(session.catalog_preview.as_deref(), Some("Desktop catalog preview"));
     assert_eq!(session.title.as_deref(), Some("Desktop catalog title"));
     assert_eq!(session.preview.as_deref(), Some("Desktop catalog preview"));
+  }
+
+  #[test]
+  fn new_watched_files_stage_once_without_rediscovering_history() {
+    for provider in [ViewerProvider::Codex, ViewerProvider::Pi] {
+      let directory = tempfile::tempdir().unwrap();
+      let path = directory.path().join("created.jsonl");
+      let header = indexed_header(path.clone(), "fresh", None);
+      let repository = indexing_repository_for(
+        provider,
+        vec![IndexedLoadSpec {
+          header: header.clone(),
+          messages: vec![indexed_message(Role::Assistant, MessageDelivery::Final)],
+        }],
+      );
+      repository.listings.lock().unwrap().clear();
+      repository
+        .watched_roots
+        .lock()
+        .unwrap()
+        .push(directory.path().to_owned());
+      let index = Arc::new(SessionIndex::open_in_memory().unwrap());
+      let service = ViewerService::new_with_index(repository.clone(), index.clone());
+      service.refresh_session_catalog().unwrap();
+      let baseline = repository.header_calls.load(Ordering::SeqCst);
+      let wake = |path: &Path| BTreeMap::from([(provider, BTreeSet::from([path.to_owned()]))]);
+      let key = index_session_key(&locator_for_header(provider, &header)).unwrap();
+      std::fs::write(&path, "created").unwrap();
+      *repository.mutate_source_on_next_targeted_header.lock().unwrap() = Some(path.clone());
+      let race = service.refresh_changed_file_catalogs(wake(&path)).unwrap();
+      assert!(!race.retry_catalog_soon);
+      assert!(race.retry_changed_file_paths[&provider].contains(&path));
+      assert!(index.session(&key).unwrap().is_none());
+      let observed = service.refresh_changed_file_catalogs(wake(&path)).unwrap();
+      assert!(observed.changed && observed.has_pending_body_jobs);
+      assert!(observed.background_reconciliation_required);
+      assert!(!observed.retry_catalog_soon);
+      assert!(index.session(&key).unwrap().unwrap().notify_on_baseline);
+      assert!(!service.refresh_changed_file_catalogs(wake(&path)).unwrap().changed);
+      let refresh = service.refresh_pending_session_index_automated().unwrap();
+      assert_eq!(refresh.attention_session_keys.len(), 1);
+      assert!(index.session(&key).unwrap().unwrap().attention_baselined);
+      assert_eq!(repository.load_calls.load(Ordering::SeqCst), 1);
+      assert_eq!(repository.header_calls.load(Ordering::SeqCst), baseline);
+
+      let duplicate = directory.path().join("duplicate.jsonl");
+      std::fs::write(&duplicate, "possible move").unwrap();
+      repository.targeted_headers.lock().unwrap().insert(
+        (provider, duplicate.clone()),
+        Ok(SessionHeader {
+          path: duplicate.clone(),
+          ..header
+        }),
+      );
+      let conflict = service.refresh_changed_file_catalogs(wake(&duplicate)).unwrap();
+      assert!(conflict.retry_catalog_soon);
+      assert_eq!(
+        index
+          .list_present_sessions_for_provider(provider.as_str())
+          .unwrap()
+          .len(),
+        1
+      );
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn live_discovery_never_follows_a_link_outside_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("session.jsonl");
+    std::fs::write(&file, "outside").unwrap();
+    let link = root.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let roots = [root.path().to_owned()];
+    assert!(!discovery::new_file_in_roots(&link, &roots));
+    assert!(!discovery::new_file_in_roots(&file, &roots));
   }
 
   #[test]
@@ -7800,11 +6901,10 @@ mod tests {
       .source_state(&source_key)
       .expect("source query should work")
       .expect("shared source should be indexed");
-    assert!(
-      source.cursor.starts_with(&format!(
-        "{INDEX_PENDING_BODY_CURSOR_PREFIX}{INDEX_BODY_SCAN_BATCH_SIZE}."
-      )),
-      "each completed shared-source session should advance the staged generation"
+    assert_eq!(source.generation, 1 + INDEX_BODY_SCAN_BATCH_SIZE as i64);
+    assert_eq!(
+      source.cursor,
+      source_cursor(ViewerProvider::OpenCode, &database_path).unwrap()
     );
     let indexed = index
       .list_present_sessions()
@@ -8353,14 +7453,7 @@ mod tests {
     assert!(unread.sessions[0].has_unread);
 
     let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: unread.sessions[0].session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: None,
-      })
+      .test_timeline(unread.sessions[0].session_key.clone())
       .expect("event page should load");
     let attention_revision = page.attention_revision.expect("unread page should capture attention");
     let acknowledgement = service
@@ -8462,8 +7555,10 @@ mod tests {
     service.refresh_session_catalog().expect("catalog should refresh");
     let cataloged = service.session_index_progress();
     assert_ne!(cataloged.revision, cold.revision);
-    assert_eq!(cataloged.activity, IndexActivity::WaitingToRetry);
-    assert!(!cataloged.is_refreshing);
+    assert_eq!(cataloged.activity, IndexActivity::Body);
+    assert!(cataloged.is_refreshing);
+    assert_eq!(cataloged.retry_at_ms, None);
+    assert!(!cataloged.body.providers[0].in_progress);
     assert!(cataloged.catalog.pending_providers.is_empty());
     assert_eq!(cataloged.catalog.processed_providers, ViewerProvider::ALL.len());
     assert_eq!(cataloged.body.pending_jobs, INDEX_BODY_SCAN_BATCH_SIZE + 1);
@@ -8478,7 +7573,11 @@ mod tests {
       .refresh_pending_session_index()
       .expect("first body batch should refresh");
     let first_body_batch = service.session_index_progress();
-    assert_eq!(first_body_batch.activity, IndexActivity::WaitingToRetry);
+    assert_eq!(first_body_batch.activity, IndexActivity::Body);
+    assert!(first_body_batch.is_refreshing);
+    assert_eq!(first_body_batch.retry_at_ms, None);
+    assert_eq!(first_body_batch.body.active_provider, None);
+    assert!(first_body_batch.body.providers[0].in_progress);
     assert_eq!(first_body_batch.body.pending_jobs, 1);
     assert_eq!(first_body_batch.body.completed_in_run, INDEX_BODY_SCAN_BATCH_SIZE);
     assert_eq!(first_body_batch.body.stale_in_run, 0);
@@ -8544,7 +7643,7 @@ mod tests {
     assert_eq!(
       completed_reopen.session_index_progress().body.providers,
       complete.body.providers,
-      "completed sources must stay in the totals after their cursor leaves the staged queue"
+      "completed sources must stay in the totals after their last pending job"
     );
     let cataloged_reopen = ViewerService::new_with_index(repository.clone(), Arc::clone(&index));
     assert_eq!(
@@ -8580,7 +7679,6 @@ mod tests {
         let child = specs[1].header.clone();
         let locator = locator_for_header(provider, &child);
         let key = encode_session_key(&locator).unwrap();
-        let parent_key = encode_session_key(&locator_for_header(provider, &specs[0].header)).unwrap();
         let repository = indexing_repository_for(provider, specs);
         let index = Arc::new(SessionIndex::open_in_memory().unwrap());
         let service = ViewerService::new_with_index(repository.clone(), index.clone());
@@ -8642,19 +7740,20 @@ mod tests {
         assert!(!completed.background_reconciliation_required);
         assert!(completed.retry_changed_file_paths.is_empty());
         assert_eq!(completed.updated_session_keys, [key.clone()]);
+        assert_eq!(completed.detail_scope, Some(DetailScope::Direct));
         publish_index_refresh(&service, &events, completed).await;
         let after = service.background_work_stats();
         assert_eq!(after.reconciliation_key_queries, before.reconciliation_key_queries);
         assert_eq!(after.reconciliation_keys, before.reconciliation_keys);
-        assert_eq!(after.fingerprint_checks - before.fingerprint_checks, 2);
+        // Neither revision was running, so only the child can change.
+        assert_eq!(after.fingerprint_checks - before.fingerprint_checks, 1);
         let mut background_keys = BTreeSet::new();
         while let Ok(event) = receiver.try_recv() {
           if event.event == "background-session-updated" {
             background_keys.insert(event.payload["session_key"].as_str().unwrap().to_owned());
           }
         }
-        assert!(background_keys.contains(&key));
-        assert!(background_keys.is_subset(&BTreeSet::from([key, parent_key])));
+        assert_eq!(background_keys, BTreeSet::from([key]));
         let stored = index.session(&index_session_key(&locator).unwrap()).unwrap().unwrap();
         assert!(stored.attention_baselined);
         assert!(stored.has_unread());
@@ -8732,31 +7831,16 @@ mod tests {
   }
 
   #[test]
-  fn body_progress_uses_current_baselines_for_current_and_legacy_cursor_formats() {
-    for (cursor, expected) in [
-      (format!("{INDEX_PENDING_BODY_CURSOR_PREFIX}99.raw"), (2, 1, 3)),
-      (format!("{LEGACY_PENDING_BODY_CURSOR_PREFIX}raw"), (2, 1, 3)),
-      (completed_body_cursor("raw"), (2, 0, 2)),
-      (format!("{LEGACY_COMPLETED_BODY_CURSOR_PREFIX}raw"), (2, 0, 2)),
-    ] {
-      // Cursor generations can exceed the current inventory after removals
-      // or activity upgrades. A completed cursor with an unbaselined row is
-      // repaired by cataloging before that row can join the pending queue.
-      let counts = [StagedSessionBaselineSourceCount {
-        provider: ViewerProvider::Codex.as_str().to_string(),
-        source_cursor: cursor.clone(),
-        present_sessions: 3,
-        pending_sessions: 1,
-      }];
-      let (pending_jobs, providers) = indexed_body_queue_progress(&counts);
-      let codex = &providers[0];
-      assert_eq!(
-        (codex.completed_jobs, codex.pending_jobs, codex.total_jobs),
-        expected,
-        "current baseline rows must define the fraction for {cursor}"
-      );
-      assert_eq!(pending_jobs, expected.1);
-    }
+  fn body_progress_is_independent_of_the_source_cursor() {
+    let counts = [SessionProgress {
+      provider: ViewerProvider::Codex.as_str().to_owned(),
+      present_sessions: 3,
+      pending_sessions: 1,
+    }];
+    let (pending, providers) = indexed_body_queue_progress(&counts);
+    let codex = &providers[0];
+    assert_eq!((codex.completed_jobs, codex.pending_jobs, codex.total_jobs), (2, 1, 3));
+    assert_eq!(pending, 1);
   }
 
   #[test]
@@ -8779,7 +7863,7 @@ mod tests {
       .expect("original shared rows should complete");
     service
       .refresh_session_catalog()
-      .expect("completed cursor should leave the staged queue");
+      .expect("a new scan should preserve completed rows");
 
     // Membership/presentation can be refined without changing the source's
     // opaque revision. The new source generation starts at zero, while the
@@ -8809,11 +7893,7 @@ mod tests {
     );
     let source_key = index_source_key_for_path(ViewerProvider::OpenCode, &path).unwrap();
     let source = index.source_state(&source_key).unwrap().unwrap();
-    assert!(
-      source
-        .cursor
-        .starts_with(&format!("{INDEX_PENDING_BODY_CURSOR_PREFIX}0."))
-    );
+    assert_eq!(source.cursor, source_cursor(ViewerProvider::OpenCode, &path).unwrap());
     let removed_key = IndexedSessionKey::new(source_key.provider, source_key.source_key, "removed");
     assert!(!index.session(&removed_key).unwrap().unwrap().present);
 
@@ -8896,14 +7976,13 @@ mod tests {
     )
     .expect("Pi session should be indexable");
     pi_session.attention_baselined = false;
-    let mut completed_session = session_metadata_from_header(
+    let completed_session = session_metadata_from_header(
       &completed_source,
       indexed_header(completed_path, "completed-pending", None),
       None,
       false,
     )
     .expect("completed session should be indexable");
-    completed_session.attention_baselined = false;
     let mut retired_session = session_metadata_from_header(
       &retired_source,
       indexed_header(retired_path, "retired-pending", None),
@@ -8915,22 +7994,10 @@ mod tests {
 
     index
       .replace_sources(&[
-        SourceReplacement::new(
-          SourceState::new(codex_source, pending_body_cursor("codex"), 0),
-          vec![codex_session],
-        ),
-        SourceReplacement::new(
-          SourceState::new(pi_source, format!("{LEGACY_PENDING_BODY_CURSOR_PREFIX}pi"), 0),
-          vec![pi_session],
-        ),
-        SourceReplacement::new(
-          SourceState::new(completed_source, completed_body_cursor("zcode"), 0),
-          vec![completed_session],
-        ),
-        SourceReplacement::new(
-          SourceState::new(retired_source, pending_body_cursor("retired"), 0),
-          vec![retired_session],
-        ),
+        SourceReplacement::new(SourceState::new(codex_source, "codex", 0), vec![codex_session]),
+        SourceReplacement::new(SourceState::new(pi_source, "pi", 0), vec![pi_session]),
+        SourceReplacement::new(SourceState::new(completed_source, "zcode", 0), vec![completed_session]),
+        SourceReplacement::new(SourceState::new(retired_source, "retired", 0), vec![retired_session]),
       ])
       .expect("fixture sources should be indexed");
 
@@ -8951,10 +8018,12 @@ mod tests {
           } else {
             0
           };
+          let completed = usize::from(provider == ViewerProvider::ZCode);
           ProviderBody {
             provider,
-            total_jobs: pending,
-            completed_jobs: 0,
+            in_progress: false,
+            total_jobs: pending + completed,
+            completed_jobs: completed,
             pending_jobs: pending,
             failed_jobs: 0,
           }
@@ -9034,7 +8103,7 @@ mod tests {
     service.failed_body_jobs.lock().unwrap().insert(
       (SourceKey::new("codex", "failed"), "failed".into()),
       FailedBodyJob {
-        raw_cursor: "cursor".into(),
+        cursor: "cursor".into(),
         source_generation: 1,
         message: "failed".into(),
       },
@@ -9319,7 +8388,7 @@ mod tests {
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].source.generation > failed_generation);
     assert!(
-      !jobs[0].deprioritized,
+      jobs[0].state == BodyJobState::Ready,
       "a failure from an earlier same-cursor generation must not delay the refreshed body job"
     );
   }
@@ -9385,7 +8454,6 @@ mod tests {
       })
       .expect("indexed listing should work");
     assert!(!no_attention.sessions[0].has_unread);
-    assert!(!no_attention.sessions[0].has_unread_descendant);
     assert!(!no_attention.sessions[0].has_running_descendant);
     assert!(!no_attention.sessions[0].is_running);
 
@@ -9425,8 +8493,6 @@ mod tests {
       .expect("indexed listing should work");
     assert_eq!(roots.sessions.len(), 1);
     assert!(!roots.sessions[0].has_unread);
-    assert!(!roots.sessions[0].has_unread_descendant);
-    assert_eq!(roots.sessions[0].unread_descendant_count, 0);
     assert_eq!(roots.sessions[0].unread_final_count, 0);
     assert!(!roots.sessions[0].has_running_descendant);
 
@@ -9464,7 +8530,17 @@ mod tests {
         limit: None,
       })
       .expect("indexed listing should work");
-    assert!(!acknowledged.sessions[0].has_unread_descendant);
+    assert_eq!(acknowledged.sessions[0].unread_final_count, 0);
+    let children = service
+      .list_session_children(ListSessionChildrenRequest {
+        parent_session_key: acknowledged.sessions[0].session_key.clone(),
+        cursor: None,
+        offset: None,
+        limit: None,
+      })
+      .unwrap();
+    assert!(!children.sessions[0].has_unread);
+    assert_eq!(children.sessions[0].unread_final_count, 0);
   }
 
   struct CountingRepository {
@@ -9476,7 +8552,7 @@ mod tests {
       Ok(Vec::new())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self.loads.fetch_add(1, Ordering::SeqCst);
       Ok(visible_session(1))
     }
@@ -9558,8 +8634,6 @@ mod tests {
 
     assert_eq!(first.sessions.len(), 1);
     assert_eq!(first.sessions[0].session_id, "root-new");
-    assert_eq!(first.sessions[0].message_count, None);
-    assert!(serde_json::to_value(&first.sessions[0]).unwrap()["message_count"].is_null());
     assert!(first.sessions.iter().all(|session| session.parent_session_id.is_none()));
     assert_eq!(first.source_errors.len(), 1);
     assert_eq!(first.source_errors[0].provider, ViewerProvider::Dsh);
@@ -9777,7 +8851,6 @@ mod tests {
     assert_eq!(first.sessions[0].parent_session_id, None);
     assert!(!first.sessions[0].is_subagent);
     assert_eq!(first.sessions[0].child_count, 0);
-    assert!(!first.sessions[0].has_unread_descendant);
     assert!(first.pending_providers.is_empty());
     assert!(first.source_errors.is_empty());
     let next = shared
@@ -10090,16 +9163,7 @@ mod tests {
     assert_eq!(repository.header_calls.load(Ordering::SeqCst), 0);
     assert_eq!(repository.load_calls.load(Ordering::SeqCst), 0);
 
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: parent_session_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(parent_session_key).unwrap();
     assert_eq!(page.total_events, 1);
     assert_eq!(repository.header_calls.load(Ordering::SeqCst), 0);
     assert_eq!(repository.load_calls.load(Ordering::SeqCst), 1);
@@ -10147,13 +9211,18 @@ mod tests {
     assert_eq!(first.sessions[0].title.as_deref(), Some("Derived first title"));
     assert_eq!(first.sessions[0].preview.as_deref(), Some("Derived first preview"));
 
-    // The first catalog after the final body completion upgrades the staged
-    // source cursor from pending to completed. Once that one-time transition
-    // settles, a blank header still matches its raw catalog values; the
-    // effective fallback must not force a replacement every ten seconds.
-    assert!(service.refresh_provider_catalog(ViewerProvider::Codex).unwrap().changed);
-    let no_op_catalog = service.refresh_provider_catalog(ViewerProvider::Codex).unwrap();
-    assert!(!no_op_catalog.changed);
+    // Body completion advances the generation without rewriting the source
+    // cursor. Even the first unchanged scan should preserve the committed row.
+    let source_key = index_source_key_for_path(ViewerProvider::Codex, &path).unwrap();
+    let before = service.session_index.source_state(&source_key).unwrap().unwrap();
+    assert_eq!(before.cursor, source_cursor(ViewerProvider::Codex, &path).unwrap());
+    for _ in 0..2 {
+      assert!(!service.refresh_provider_catalog(ViewerProvider::Codex).unwrap().changed);
+      assert_eq!(
+        service.session_index.source_state(&source_key).unwrap().as_ref(),
+        Some(&before)
+      );
+    }
 
     std::fs::write(&path, "second body with a changed revision\n").unwrap();
     let mut refreshed_loaded_header = header.clone();
@@ -10208,33 +9277,16 @@ mod tests {
   }
 
   #[test]
-  fn event_pages_are_bounded_and_keep_absolute_event_keys() {
+  fn timeline_keeps_absolute_event_keys_in_chronological_order() {
     let service = service_with_session(visible_session(5));
-    let session_key = key_for("fixture");
-
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: None,
-        offset: Some(1),
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-
-    assert_eq!(page.events.len(), 2);
-    assert_eq!(decode_event_key(&page.events[0].event_key).unwrap(), 1);
-    assert_eq!(decode_event_key(&page.events[1].event_key).unwrap(), 2);
-    assert_eq!(page.events[0].role.as_deref(), Some("assistant"));
-    assert_eq!(page.events[0].summary, "message 1");
-    assert!(!page.events[0].summary_truncated);
-    assert_eq!(decode_event_cursor(page.next_cursor.as_deref().unwrap()).unwrap(), 3);
-    assert_eq!(
-      decode_event_cursor(page.previous_cursor.as_deref().unwrap()).unwrap(),
-      1
-    );
-    assert_eq!(page.total_events, 5);
+    let timeline = service.test_timeline(key_for("fixture")).unwrap();
+    assert_eq!(timeline.total_events, 5);
+    for (index, item) in timeline.events.iter().enumerate() {
+      assert_eq!(decode_event_key(&item.event_key).unwrap(), index);
+      assert_eq!(item.role.as_deref(), Some("assistant"));
+      assert_eq!(item.summary, format!("message {index}"));
+      assert!(!item.summary_truncated);
+    }
   }
 
   #[test]
@@ -10293,14 +9345,7 @@ mod tests {
     ];
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10360,21 +9405,11 @@ mod tests {
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(events));
 
-    let first = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
+    let first = service.test_timeline(session_key.clone()).unwrap();
 
     assert_eq!(first.total_events, 8);
     assert_eq!(
-      first
-        .events
+      first.events[..2]
         .iter()
         .map(|event| (event.event_type.as_str(), event.summary.as_str()))
         .collect::<Vec<_>>(),
@@ -10388,55 +9423,21 @@ mod tests {
     assert_eq!(first_trajectory.duration_ms.as_deref(), Some("30000"));
 
     let trajectory_key = first.events[1].event_key.clone();
-    let trajectory_first_page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: trajectory_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(trajectory_first_page.total_events, 3);
+    let members = service.test_work_members(session_key, trajectory_key).unwrap();
     assert_eq!(
-      trajectory_first_page
-        .events
+      members
         .iter()
         .map(|event| (event.event_type.as_str(), event.summary.as_str()))
         .collect::<Vec<_>>(),
       [
         ("message", "I will inspect this"),
         ("metadata", "[fixture_metadata] turn context"),
+        ("message", "legacy progress")
       ]
     );
-    let trajectory_second_page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key,
-        cursor: trajectory_first_page.next_cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(trajectory_second_page.events.len(), 1);
-    assert_eq!(trajectory_second_page.events[0].summary, "legacy progress");
-    assert_eq!(trajectory_second_page.events[0].role.as_deref(), Some("assistant"));
-
-    let second = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: first.next_cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(6),
-      })
-      .unwrap();
+    assert_eq!(members[2].role.as_deref(), Some("assistant"));
     assert_eq!(
-      second
-        .events
+      first.events[2..]
         .iter()
         .map(|event| (event.event_type.as_str(), event.summary.as_str()))
         .collect::<Vec<_>>(),
@@ -10449,11 +9450,11 @@ mod tests {
         ("message", "Second final answer"),
       ]
     );
-    assert_eq!(second.events[0].role.as_deref(), Some("assistant"));
-    assert_eq!(second.events[1].role.as_deref(), Some("system"));
-    assert_eq!(second.events[2].role.as_deref(), Some("tool"));
-    assert_eq!(second.events[3].role.as_deref(), Some("unknown"));
-    assert_eq!(second.events[4].trajectory.as_ref().unwrap().event_count, 1);
+    assert_eq!(first.events[2].role.as_deref(), Some("assistant"));
+    assert_eq!(first.events[3].role.as_deref(), Some("system"));
+    assert_eq!(first.events[4].role.as_deref(), Some("tool"));
+    assert_eq!(first.events[5].role.as_deref(), Some("unknown"));
+    assert_eq!(first.events[6].trajectory.as_ref().unwrap().event_count, 1);
   }
 
   #[test]
@@ -10470,21 +9471,11 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(events));
-    let first = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(4),
-      })
-      .unwrap();
+    let first = service.test_timeline(session_key.clone()).unwrap();
 
     assert_eq!(first.total_events, 7);
     assert_eq!(
-      first
-        .events
+      first.events[..4]
         .iter()
         .map(|event| event.event_type.as_str())
         .collect::<Vec<_>>(),
@@ -10494,25 +9485,14 @@ mod tests {
     assert_eq!(first.events[3].event_key, encode_event_key(3));
     assert!(first.events[3].trajectory.is_none());
 
-    let second = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: first.next_cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(4),
-      })
-      .unwrap();
     assert_eq!(
-      second
-        .events
+      first.events[4..]
         .iter()
         .map(|event| event.event_type.as_str())
         .collect::<Vec<_>>(),
       ["session_settings_applied", "metadata", "message"]
     );
-    assert!(second.events.iter().all(|event| event.trajectory.is_none()));
+    assert!(first.events[4..].iter().all(|event| event.trajectory.is_none()));
   }
 
   #[test]
@@ -10526,14 +9506,7 @@ mod tests {
       metadata_event("post-final context"),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10570,14 +9543,7 @@ mod tests {
       usage_event(UsageKind::SessionSnapshot, Provider::Codex),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10598,14 +9564,7 @@ mod tests {
       usage_event(UsageKind::ModelCall, Provider::Codex),
       message_event("Answer"),
     ]))
-    .load_event_page(EventPageRequest {
-      window_mode: None,
-      session_key: key_for("fixture"),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_timeline(key_for("fixture"))
     .unwrap();
     assert_eq!(
       pre_final
@@ -10621,14 +9580,7 @@ mod tests {
       message_event("Answer"),
       usage_event(UsageKind::ModelCall, Provider::Codex),
     ]))
-    .load_event_page(EventPageRequest {
-      window_mode: None,
-      session_key: key_for("fixture"),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_timeline(key_for("fixture"))
     .unwrap();
     assert_eq!(
       post_final
@@ -10659,14 +9611,7 @@ mod tests {
       message_event("Second answer"),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10690,14 +9635,7 @@ mod tests {
       message_event_with_role("I am working", Role::Assistant, MessageDelivery::Commentary),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10712,7 +9650,7 @@ mod tests {
   }
 
   #[test]
-  fn top_level_trajectory_paging_uses_projected_cards_without_losing_messages() {
+  fn work_groups_preserve_surrounding_messages() {
     let events = vec![
       message_event_with_role("before", Role::User, MessageDelivery::Unspecified),
       with_timestamp(
@@ -10742,67 +9680,26 @@ mod tests {
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(events));
 
-    let first = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(first.total_events, 5);
+    let timeline = service.test_timeline(session_key).unwrap();
+    assert_eq!(timeline.total_events, 5);
     assert_eq!(
-      first
+      timeline
         .events
         .iter()
-        .map(|event| event.event_type.as_str())
+        .map(|item| item.event_type.as_str())
         .collect::<Vec<_>>(),
-      ["message", "trajectory"]
+      ["message", "trajectory", "message", "trajectory", "message"]
     );
-    assert_eq!(first.events[1].event_key, encode_trajectory_key(1));
-
-    let second = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: first.next_cursor.clone(),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(
-      second
-        .events
-        .iter()
-        .map(|event| event.event_type.as_str())
-        .collect::<Vec<_>>(),
-      ["message", "trajectory"]
-    );
-    assert_eq!(second.events[0].summary, "between");
-    assert_eq!(second.events[1].event_key, encode_trajectory_key(4));
-
-    let third = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: second.next_cursor.clone(),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(third.events.len(), 1);
-    assert_eq!(third.events[0].event_type, "message");
-    assert_eq!(third.events[0].summary, "after");
-    assert!(third.next_cursor.is_none());
+    assert_eq!(timeline.events[1].event_key, encode_trajectory_key(1));
+    assert_eq!(timeline.events[2].summary, "between");
+    assert_eq!(timeline.events[3].event_key, encode_trajectory_key(4));
+    assert_eq!(timeline.events[4].summary, "after");
   }
 
   #[test]
   fn hidden_records_are_boundaries_and_metadata_only_runs_stay_flat() {
     let hidden_reasoning = AgentEvent::Reasoning(ReasoningEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       provenance: Some(MessageProvenance {
         source: json!({"kind": "fixture"}),
         display: Some(false),
@@ -10823,6 +9720,7 @@ mod tests {
       timestamp: None,
     });
     let hidden_message = AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: Some(MessageProvenance {
@@ -10852,14 +9750,7 @@ mod tests {
     ];
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10895,14 +9786,7 @@ mod tests {
     ];
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     let missing = page.events[0].trajectory.as_ref().unwrap();
@@ -10948,21 +9832,12 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(vec![invocation, result]));
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
     let trajectory_key = page.events[0].event_key.clone();
     assert_eq!(trajectory_key, encode_trajectory_key(0));
 
     let outer = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: trajectory_key.clone(),
       })
@@ -10979,23 +9854,14 @@ mod tests {
       2
     );
 
-    let children = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
-    assert_eq!(children.events.len(), 1);
-    assert_eq!(children.events[0].event_type, "tool_call");
-    let child_key = children.events[0].event_key.clone();
+    let children = service.test_work_members(session_key.clone(), trajectory_key).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].event_type, "tool_call");
+    let child_key = children[0].event_key.clone();
     assert_eq!(child_key, encode_event_key(0));
 
     let inner = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: child_key,
       })
@@ -11004,7 +9870,7 @@ mod tests {
     assert_ne!(inner.event["type"], "trajectory");
 
     let terminal_source = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key,
         event_key: encode_event_key(1),
       })
@@ -11013,7 +9879,7 @@ mod tests {
   }
 
   #[test]
-  fn trajectory_pages_are_bounded_and_validate_their_stable_key_and_cursor() {
+  fn work_members_have_unique_stable_ids_and_require_a_known_group() {
     let events = vec![
       reasoning_event(Some("first"), None, None, None, None),
       usage_event(UsageKind::ModelCall, Provider::Codex),
@@ -11024,57 +9890,15 @@ mod tests {
     let service = service_with_session(loaded_session(events));
     let trajectory_key = encode_trajectory_key(0);
 
-    let first = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: trajectory_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap();
-    assert_eq!(first.total_events, 3);
-    assert_eq!(first.events[0].event_key, encode_event_key(0));
-    let cursor = first.next_cursor.clone().unwrap();
-
-    let second = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: trajectory_key.clone(),
-        cursor: Some(cursor),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap();
-    assert_eq!(second.events[0].event_key, encode_event_key(1));
-
-    let wrong_key = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: encode_trajectory_key(1),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap_err();
-    assert_eq!(wrong_key, "trajectory key is outside the session");
-
-    let wrong_cursor = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key,
-        trajectory_key,
-        cursor: Some(encode_trajectory_event_cursor(99, 1)),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap_err();
-    assert_eq!(
-      wrong_cursor,
-      "trajectory cursor does not match the requested trajectory"
+    let children = service.test_work_members(session_key.clone(), trajectory_key).unwrap();
+    assert_eq!(children.len(), 3);
+    for (i, child) in children.iter().enumerate() {
+      assert_eq!(child.event_key, encode_event_key(i));
+    }
+    assert!(
+      service
+        .test_work_members(session_key, encode_trajectory_key(1))
+        .is_err()
     );
   }
 
@@ -11108,35 +9932,17 @@ mod tests {
     }));
     let session_key = key_for("fixture");
 
-    let outer = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let outer = service.test_timeline(session_key.clone()).unwrap();
     let trajectory_key = outer.events[0].event_key.clone();
     assert_eq!(trajectory_key, encode_trajectory_key(0));
 
-    let inner = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key,
-        trajectory_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
-    assert_eq!(inner.total_events, 2);
-    assert!(inner.events.iter().any(|event| event.event_type == "tool_call"));
+    let inner = service.test_work_members(session_key, trajectory_key).unwrap();
+    assert_eq!(inner.len(), 2);
+    assert!(inner.iter().any(|event| event.event_type == "tool_call"));
   }
 
   #[test]
-  fn event_page_resolves_agent_activity_to_its_canonical_direct_child() {
+  fn timeline_resolves_agent_activity_to_its_canonical_direct_child() {
     let parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:00:00Z");
     let mut child = session_header("child", Some("parent"), "/projects/Alpha", "2026-08-31T00:02:00Z");
     child.title = Some("Current child".to_string());
@@ -11159,17 +9965,10 @@ mod tests {
     );
 
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: key_for_header("parent"),
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should be projected");
@@ -11189,7 +9988,7 @@ mod tests {
   }
 
   #[test]
-  fn event_page_keeps_non_child_agent_activity_target_unlinked() {
+  fn timeline_keeps_non_child_agent_activity_target_unlinked() {
     let parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:00:00Z");
     let unrelated = session_header(
       "target",
@@ -11206,17 +10005,10 @@ mod tests {
     }));
 
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: key_for_header("parent"),
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should remain visible");
@@ -11226,7 +10018,7 @@ mod tests {
   }
 
   #[test]
-  fn event_page_keeps_agent_activity_unlinked_for_a_noncanonical_parent_source() {
+  fn timeline_keeps_agent_activity_unlinked_for_a_noncanonical_parent_source() {
     let mut stale_parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:00:00Z");
     stale_parent.path = PathBuf::from("/fixtures/parent-stale.jsonl");
     let current_parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:01:00Z");
@@ -11247,17 +10039,10 @@ mod tests {
     })
     .unwrap();
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: stale_parent_key,
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(stale_parent_key, encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should remain visible");
@@ -11265,7 +10050,7 @@ mod tests {
   }
 
   #[test]
-  fn event_page_keeps_agent_activity_unlinked_when_header_lookup_fails() {
+  fn timeline_keeps_agent_activity_unlinked_when_header_lookup_fails() {
     let service = ViewerService::new(Arc::new(FakeRepository {
       listings: HashMap::from([(ViewerProvider::Codex, Err("session catalog unavailable".to_string()))]),
       loaded: Mutex::new(Some(loaded_session_for(
@@ -11275,17 +10060,10 @@ mod tests {
     }));
 
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: key_for_header("parent"),
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should remain visible");
@@ -11339,26 +10117,16 @@ mod tests {
   }
 
   #[test]
-  fn backward_event_pages_return_chronological_slices() {
+  fn subscription_rejects_an_obsolete_row_cursor() {
+    use tokn_session_service::delivery::{OpenSessionRequest, UpdateLevel};
     let service = service_with_session(visible_session(5));
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: Some(2),
-      })
-      .unwrap();
-
-    assert_eq!(decode_event_key(&page.events[0].event_key).unwrap(), 3);
-    assert_eq!(decode_event_key(&page.events[1].event_key).unwrap(), 4);
-    assert!(page.next_cursor.is_none());
-    assert_eq!(
-      decode_event_cursor(page.previous_cursor.as_deref().unwrap()).unwrap(),
-      3
+    let request = OpenSessionRequest::window(
+      "reader".into(),
+      key_for("fixture"),
+      UpdateLevel::Steps,
+      Some("events.v1.2".into()),
     );
+    assert!(service.open_session(request).is_err());
   }
 
   #[test]
@@ -11385,14 +10153,7 @@ mod tests {
       timestamp: None,
     });
     let page = service_with_session(loaded_session(vec![tool]))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(page.events[0].event_type, "trajectory");
@@ -11496,7 +10257,7 @@ mod tests {
       ),
     ];
 
-    let summaries: Vec<EventSummary> = events
+    let summaries: Vec<TimelineItem> = events
       .iter()
       .enumerate()
       .map(|(index, event)| event_summary(&events, index, event))
@@ -11547,6 +10308,7 @@ mod tests {
         None,
       ),
       AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provenance: None,
@@ -11581,18 +10343,11 @@ mod tests {
       .iter()
       .find(|entry| matches!(entry, TimelineEntry::ToolOperation { .. }))
       .expect("assembled tool operation should stay inside the trajectory");
-    let operation = timeline_entry_event_summary(operation_entry, &events, &ActivityTargets::default());
+    let operation = timeline_entry_event_summary(operation_entry, &project(&events), &ActivityTargets::default());
     let operation_tool = operation.tool.as_ref().unwrap();
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
     assert_eq!(page.total_events, 1);
     assert_eq!(page.events.len(), 1);
@@ -11648,7 +10403,7 @@ mod tests {
       ),
     ];
     let detail = service_with_session(loaded_session(events))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -11732,31 +10487,15 @@ mod tests {
     })
     .unwrap();
     let service = service_with_session(loaded_session(vec![invocation, result]));
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
 
     assert_eq!(page.total_events, 1);
     assert_eq!(page.events[0].event_type, "trajectory");
     let trajectory_page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: page.events[0].event_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(session_key.clone(), page.events[0].event_key.clone())
       .unwrap();
-    assert_eq!(trajectory_page.total_events, 1);
-    let operation = &trajectory_page.events[0];
+    assert_eq!(trajectory_page.len(), 1);
+    let operation = &trajectory_page[0];
     let card = operation.tool.as_ref().unwrap();
     assert_eq!(card.kind, "terminal");
     assert_eq!(card.status, "completed");
@@ -11766,7 +10505,7 @@ mod tests {
     assert_eq!(card.wait_ms, Some(30_000));
 
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key,
         event_key: operation.event_key.clone(),
       })
@@ -11863,7 +10602,7 @@ mod tests {
         Some(Value::String("ambiguous result".to_string())),
       ),
     ];
-    let entries = base_timeline_entries(&events);
+    let entries = base_timeline_entries(&project(&events));
     assert_eq!(entries.len(), 3);
     assert!(matches!(entries[0], TimelineEntry::ToolOperation { .. }));
     assert!(matches!(entries[1], TimelineEntry::ToolOperation { .. }));
@@ -11939,7 +10678,7 @@ mod tests {
       Phase::Finished,
       Some(Value::String(text.clone())),
     );
-    let output = tool_output_preview(std::slice::from_ref(&event), 0).unwrap();
+    let output = tool_output_preview(&event, 0).unwrap();
 
     assert!(output.truncated);
     assert_eq!(output.original_size_bytes, text.len());
@@ -11953,14 +10692,7 @@ mod tests {
   fn message_summaries_preserve_markdown_within_the_timeline_cap() {
     let markdown = "# Result\n\n```rust\nfn main() {}\n```\n";
     let page = service_with_session(loaded_session(vec![message_event(markdown)]))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(page.events[0].summary, markdown);
@@ -11971,6 +10703,7 @@ mod tests {
   fn reasoning_summaries_keep_only_the_safe_card_preview() {
     let markdown = "## Approach\n\n- inspect the source\n- verify the result\n";
     let event = AgentEvent::Reasoning(ReasoningEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       provenance: None,
       provider: Provider::Codex,
       session_id: Some("fixture".to_string()),
@@ -12036,7 +10769,7 @@ mod tests {
     session_snapshot_usage.total_tokens = Some(0);
 
     let events = vec![model_call, operation_total, session_snapshot];
-    let summaries: Vec<EventSummary> = events
+    let summaries: Vec<TimelineItem> = events
       .iter()
       .enumerate()
       .map(|(index, event)| event_summary(&events, index, event))
@@ -12095,7 +10828,7 @@ mod tests {
         Some(true),
       ),
     ];
-    let summaries: Vec<EventSummary> = events
+    let summaries: Vec<TimelineItem> = events
       .iter()
       .enumerate()
       .map(|(index, event)| event_summary(&events, index, event))
@@ -12172,14 +10905,7 @@ mod tests {
   fn truncated_message_summaries_keep_full_bounded_inspector_content() {
     let full_text = "m".repeat(MAX_MESSAGE_SUMMARY_CHARS + 1);
     let page = service_with_session(loaded_session(vec![message_event(&full_text)]))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert!(page.events[0].summary_truncated);
@@ -12191,7 +10917,7 @@ mod tests {
     );
 
     let detail = service_with_session(loaded_session(vec![message_event(&full_text)]))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12205,7 +10931,7 @@ mod tests {
     let text = "x".repeat(MAX_MESSAGE_SUMMARY_CHARS + 20);
     let prompt = message_event_with_role(&text, Role::User, MessageDelivery::Unspecified);
     let summary = event_summary(std::slice::from_ref(&prompt), 0, &prompt);
-    let detail = source_event_detail(summary.event_key.clone(), &prompt).unwrap();
+    let detail = source_event_detail(summary.event_key.clone(), &prompt, DetailMode::Inspect).unwrap();
 
     assert!(summary.summary_truncated);
     assert_eq!(detail.event["text"], text);
@@ -12266,18 +10992,9 @@ mod tests {
       loads: Arc::clone(&loads),
     }));
 
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
     service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: page.events[0].event_key.clone(),
       })
@@ -12292,16 +11009,7 @@ mod tests {
       ),
     )
     .unwrap();
-    service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    service.test_timeline(session_key).unwrap();
     assert_eq!(loads.load(Ordering::SeqCst), 2);
   }
 
@@ -12328,16 +11036,20 @@ mod tests {
     service
       .relay
       .configure(crate::relay::RelaySettings {
-        mode: crate::relay::RelayMode::Local,
+        mode: crate::relay::RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
-    let snapshots =
-      crate::service_server::Service::from_index(crate::RelayConfig::new(Vec::new()), service.session_index.clone())
-        .unwrap();
-    let catalog = crate::service_client::load_catalog_from(&crate::service_client::Connection::Embedded(snapshots))
-      .await
-      .unwrap();
+    let snapshots = tokn_session_service::server::Service::from_index(
+      tokn_session_source::FeedConfig::new(Vec::new()),
+      service.session_index.clone(),
+    )
+    .unwrap();
+    let catalog = tokn_session_service::subscription::load_catalog_from(
+      &tokn_session_service::subscription::Connection::Embedded(snapshots),
+    )
+    .await
+    .unwrap();
     assert!(catalog.warnings.is_empty());
     assert_eq!(catalog.entries.len(), 1);
     assert_eq!(catalog.entries[0].header.id, "indexed");
@@ -12413,12 +11125,69 @@ mod tests {
       "shared"
     );
     let before = first_repository.header_calls.load(Ordering::SeqCst);
+    first.service.failed_body_jobs.lock().unwrap().insert(
+      (SourceKey::new("codex", "failed"), "failed".into()),
+      FailedBodyJob {
+        cursor: "old".into(),
+        source_generation: 1,
+        message: "failed".into(),
+      },
+    );
     second.service.request_session_index_retry().unwrap();
     until(|| first_repository.header_calls.load(Ordering::SeqCst) > before).await;
+    assert!(first.service.failed_body_jobs.lock().unwrap().is_empty());
     assert_eq!(second_repository.header_calls.load(Ordering::SeqCst), 0);
     drop(first);
     until(|| second_repository.header_calls.load(Ordering::SeqCst) > 0).await;
     drop(second);
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn external_handshake_resumes_only_the_remaining_local_providers() {
+    use tokn_session_source::{FeedConfig, ProviderRoot};
+    let root = tempfile::tempdir().unwrap();
+    let config = FeedConfig::new(vec![ProviderRoot::new(ViewerProvider::Pi, root.path().into())]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+    let repository = indexing_repository(Vec::new());
+    let service = ViewerService::new(repository.clone());
+    service
+      .relay
+      .configure(crate::relay::RelaySettings {
+        endpoint,
+        mode: crate::relay::RelayMode::External,
+        ..Default::default()
+      })
+      .unwrap();
+    assert!(!service.relay.needs_local_index());
+    let runtime = crate::runtime::ViewerRuntime::start(service.clone());
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+      loop {
+        if repository
+          .header_calls_by_provider
+          .lock()
+          .unwrap()
+          .contains_key(&ViewerProvider::Codex)
+        {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .expect("a partial handshake must wake local discovery");
+    assert!(service.relay.external_catalog_covers(ViewerProvider::Pi));
+    assert!(
+      !repository
+        .header_calls_by_provider
+        .lock()
+        .unwrap()
+        .contains_key(&ViewerProvider::Pi)
+    );
+    drop(runtime);
+    service.relay.shutdown().await;
+    server.abort();
   }
 
   #[tokio::test]
@@ -12458,7 +11227,7 @@ mod tests {
       .relay
       .configure(crate::relay::RelaySettings {
         endpoint: "tcp://127.0.0.1:1".into(),
-        mode: crate::relay::RelayMode::Local,
+        mode: crate::relay::RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
@@ -12494,23 +11263,14 @@ mod tests {
   fn hidden_event_pages_and_details_never_expose_content_or_native_data() {
     let service = service_with_session(hidden_message_session());
     let session_key = key_for("fixture");
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
     let page_json = serde_json::to_string(&page).unwrap();
     assert!(page.events[0].is_hidden);
     assert!(!page_json.contains("message-secret"));
     assert!(!page_json.contains("native-secret"));
 
     let detail = service_with_session(hidden_message_session())
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key,
         event_key: page.events[0].event_key.clone(),
       })
@@ -12534,7 +11294,7 @@ mod tests {
     });
     let service = service_with_session(loaded_session(vec![hidden]));
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12548,6 +11308,7 @@ mod tests {
   #[test]
   fn redacted_reasoning_details_never_expose_readable_or_native_payloads() {
     let event = AgentEvent::Reasoning(ReasoningEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       provenance: Some(MessageProvenance {
         source: json!({"kind": "fixture"}),
         display: None,
@@ -12568,7 +11329,7 @@ mod tests {
       timestamp: None,
     });
     let detail = service_with_session(loaded_session(vec![event]))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12601,7 +11362,7 @@ mod tests {
     });
     let service = service_with_session(loaded_session(vec![event]));
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12615,6 +11376,7 @@ mod tests {
   fn oversized_detail_representations_are_replaced_with_bounded_json_placeholders() {
     let oversized = "x".repeat(MAX_DETAIL_VALUE_BYTES + 1);
     let event = AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: Some(MessageProvenance {
@@ -12635,7 +11397,7 @@ mod tests {
       timestamp: None,
     });
     let detail = service_with_session(loaded_session(vec![event]))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12656,18 +11418,19 @@ mod tests {
     assert!(serde_json::to_vec(&detail).unwrap().len() < 4 * 1024);
   }
 
-  pub(super) fn service_with_session(session: LoadedSession) -> ViewerService {
+  pub(super) fn service_with_session(session: Fixture) -> ViewerService {
     ViewerService::new(Arc::new(FakeRepository {
       listings: HashMap::new(),
       loaded: Mutex::new(Some(session)),
     }))
   }
 
-  fn visible_session(count: usize) -> LoadedSession {
+  fn visible_session(count: usize) -> Fixture {
     loaded_session(
       (0..count)
         .map(|index| {
           AgentEvent::Message(MessageEvent {
+            text_update: tokn_session_core::TextUpdate::Snapshot,
             response_metadata: None,
             images: Vec::new(),
             provenance: None,
@@ -12692,6 +11455,7 @@ mod tests {
 
   pub(super) fn message_event_with_role(text: &str, role: Role, delivery: MessageDelivery) -> AgentEvent {
     AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: None,
@@ -12804,6 +11568,7 @@ mod tests {
     redacted: Option<bool>,
   ) -> AgentEvent {
     AgentEvent::Reasoning(ReasoningEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       provenance: None,
       provider: Provider::Pi,
       session_id: Some("fixture".to_string()),
@@ -12872,8 +11637,9 @@ mod tests {
     event
   }
 
-  fn hidden_message_session() -> LoadedSession {
+  fn hidden_message_session() -> Fixture {
     loaded_session(vec![AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: Some(MessageProvenance {
@@ -12895,12 +11661,12 @@ mod tests {
     })])
   }
 
-  pub(super) fn loaded_session(events: Vec<AgentEvent>) -> LoadedSession {
+  pub(super) fn loaded_session(events: Vec<AgentEvent>) -> Fixture {
     loaded_session_for("fixture", events)
   }
 
-  fn loaded_session_for(id: &str, events: Vec<AgentEvent>) -> LoadedSession {
-    LoadedSession {
+  fn loaded_session_for(id: &str, events: Vec<AgentEvent>) -> Fixture {
+    Fixture {
       reference: session_ref(id, None, "/projects/fixture", "2026-06-01T00:00:00Z"),
       events,
       history_status: SessionHistoryStatus::Complete,

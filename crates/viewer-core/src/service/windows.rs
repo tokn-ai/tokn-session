@@ -1,14 +1,124 @@
 //! Retained history windows and their stable, generation-scoped identities.
 //! Source positions stay absolute when earlier turns are added to a window.
 use super::*;
-use crate::model::{HistoryWindowMode, SessionViewRequest, hex_decode, hex_encode};
+use crate::model::SessionViewRequest;
+use std::cell::OnceCell;
+use tokn_session_index::IndexRevision;
+pub(super) use tokn_session_service::cursor::WindowIdentity;
+#[cfg(test)]
+use tokn_session_service::cursor::decode_history_cursor;
+use tokn_session_service::reading::WindowInfo;
+
+#[cfg(test)]
+mod display_tests;
+mod folded;
+use folded::FoldedWork;
+use tokn_session_service::delivery::{DisplayImage, LinkRevision, ReadingWindow, WorkMember};
+
+/// A visible summary already belongs to the page. Only entries folded into
+/// work groups require another summary in the semantic order.
+pub(crate) enum SemanticRow {
+  Visible(usize),
+  Inline(Box<TimelineItem>),
+  Folded(FoldedWork),
+}
+
+#[cfg(test)]
+impl SemanticRow {
+  pub fn value(&self, page: &TimelineWindow) -> Value {
+    match self {
+      Self::Visible(i) => json!(page.events[*i]),
+      Self::Inline(card) => json!(card),
+      Self::Folded(step) => json!(step.summary()),
+    }
+  }
+}
+
+/// A write to the session itself often changes the index without changing
+/// any links. Resolve the tree at most once, only on an index change or
+/// when the new rows actually need targets.
+struct Links<'a> {
+  service: &'a ViewerService,
+  locator: &'a SessionLocator,
+  index: OnceCell<Option<IndexRevision>>,
+  resolved: OnceCell<(Arc<ActivityTargets>, Option<LinkRevision>)>,
+}
+
+impl<'a> Links<'a> {
+  fn new(service: &'a ViewerService, locator: &'a SessionLocator) -> Self {
+    Self {
+      service,
+      locator,
+      index: OnceCell::new(),
+      resolved: OnceCell::new(),
+    }
+  }
+
+  fn index(&self) -> Option<IndexRevision> {
+    *self.index.get_or_init(|| {
+      if self.service.relay.external_catalog_covers(self.locator.provider) {
+        None
+      } else {
+        self.service.session_index.revision().ok()
+      }
+    })
+  }
+
+  fn resolve(&self) -> &(Arc<ActivityTargets>, Option<LinkRevision>) {
+    self.resolved.get_or_init(|| {
+      // Sample before the lookup so a racing write forces revalidation.
+      let index = self.index();
+      let Ok(targets) = self.service.read_delegation_targets(self.locator) else {
+        return (Arc::default(), None);
+      };
+      let revision = index.map(|index| LinkRevision {
+        index,
+        signature: targets.signature(),
+      });
+      (Arc::new(targets), revision)
+    })
+  }
+
+  fn verify(&self, previous: LinkRevision) -> Option<LinkRevision> {
+    if self.index()? == previous.index {
+      return Some(previous);
+    }
+    self
+      .resolve()
+      .1
+      .filter(|current| current.signature == previous.signature)
+  }
+}
 
 #[derive(Default)]
 pub(crate) struct UpdatePayloads {
+  pub reading: Option<ReadingWindow>,
+  pub image: Option<DisplayImage>,
+  pub revision: Option<tokn_session_engine::Revision>,
+  pub suffix: Option<usize>,
+  pub invalidated_keys: Option<Vec<String>>,
   pub source_revision: Option<String>,
   pub is_running: bool,
   pub details: Vec<EventDetail>,
   pub events: Vec<EventDetail>,
+}
+
+/// The committed tail supplies live status even while a reader is paging.
+struct LiveWindow<'a> {
+  locator: SessionLocator,
+  tail: Arc<SessionWindow>,
+  info: &'a crate::relay::WindowInfo,
+  attention_revision: Option<String>,
+}
+
+struct RetainedWindow {
+  locator: SessionLocator,
+  loaded: Arc<SessionWindow>,
+  identity: WindowIdentity,
+  source_revision: Option<String>,
+  start: usize,
+  has_earlier: bool,
+  attention_revision: Option<String>,
 }
 
 impl ViewerService {
@@ -41,188 +151,390 @@ impl ViewerService {
       .update_view(&request.view_id, request.revision, selected, candidates)
   }
 
+  pub(crate) fn display_is_current(&self, key: &str, image: &DisplayImage, attention: Option<&str>) -> bool {
+    let Ok(locator) = decode_session_key(key) else {
+      return false;
+    };
+    self.relay.is_current_display(&locator, &image.source)
+      && self.attention_revision_for_locator(&locator).as_deref() == attention
+      && image
+        .targets
+        .is_none_or(|revision| Links::new(self, &locator).verify(revision).is_some())
+  }
+
   pub(super) fn window_identity(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<LoadedSession>,
-    scoped: bool,
+    loaded: &Arc<SessionWindow>,
   ) -> Result<WindowIdentity, String> {
     match self.relay.window_info(locator, loaded) {
-      Some(info) => Ok(WindowIdentity {
-        event_offset: info.event_offset,
-        generation: scoped.then_some(info.generation),
-      }),
+      Some(info) => Ok(WindowIdentity::new(info.event_offset, Some(&info.generation))),
       None if self.relay.covers(locator.provider) => Err("Session unloaded; reload its history".into()),
       None => Ok(WindowIdentity::default()),
     }
   }
 
-  pub(super) fn load_retained_event_page(&self, request: EventPageRequest) -> Result<EventPage, String> {
-    self.load_retained_pages(request, false, false).map(|(page, _, _)| page)
-  }
-
-  pub(crate) fn load_update_pages(
+  /// Read an immutable window for a baseline or a change to an existing subscription.
+  pub(crate) fn project_timeline(
     &self,
-    request: EventPageRequest,
+    session_key: &str,
+    cursor: Option<&str>,
     include_all: bool,
-  ) -> Result<(EventPage, Vec<EventSummary>, UpdatePayloads), String> {
-    self.load_retained_pages(request, true, include_all)
-  }
-
-  fn load_retained_pages(
-    &self,
-    request: EventPageRequest,
-    include_semantic: bool,
-    include_all: bool,
-  ) -> Result<(EventPage, Vec<EventSummary>, UpdatePayloads), String> {
-    if request.offset.is_some() || !matches!(request.direction, PageDirection::Backward) {
-      return Err("History windows require backward pagination without an offset".into());
-    }
-    let locator = decode_session_key(&request.session_key)?;
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let locator = decode_session_key(session_key)?;
+    // Pin attention before reading. A concurrent refresh remains unread.
     let attention_revision = self.attention_revision_for_locator(&locator);
-    let mut loaded = if self.relay.covers(locator.provider) {
-      if request.window_mode == Some(HistoryWindowMode::Earlier) {
-        self.relay.load(&locator)?
-      } else {
-        self.relay.advance(&locator)?
-      }
+    let loaded = if self.relay.covers(locator.provider) {
+      self.relay.advance(&locator)?
     } else {
       self.load_verified(&locator)?
     };
-    let mut info = self.relay.window_info(&locator, &loaded);
-    if request.window_mode == Some(HistoryWindowMode::Earlier) {
-      let cursor = request.cursor.as_deref().ok_or("Earlier history requires a cursor")?;
-      let before = decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
-      if let Some(current) = &info {
-        if before < current.event_offset {
-          return Err("History window changed; refresh before loading earlier turns".into());
-        }
-        if before == current.event_offset && current.has_earlier {
-          loaded = self.relay.load_earlier(&locator, before)?;
-          info = self.relay.window_info(&locator, &loaded);
-          // A source replacement during backfill invalidates the old absolute
-          // cursor. Never reinterpret it as a recent-only history window.
-          decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
-        }
-      }
-    } else if request.cursor.is_some() {
-      return Err("A retained history refresh does not accept a cursor".into());
+    let info = self.relay.window_info(&locator, &loaded);
+    let cursor = WindowInfo::resume(info.as_ref(), cursor)?;
+    if let (Some(cursor), Some(info)) = (cursor, &info) {
+      return self.read_viewport(
+        LiveWindow {
+          locator,
+          tail: loaded,
+          info,
+          attention_revision,
+        },
+        cursor,
+        include_all,
+        previous,
+      );
     }
-    // The fallback serves repository-only embeddings and tests. Native app
-    // Automatic and Local modes both use the shared windowed reader above.
-    let (start, has_earlier) = if let Some(info) = &info {
-      (0, info.has_earlier)
-    } else {
-      let mut cache = self
-        .loaded_session_cache
-        .lock()
-        .map_err(|_| "Session cache lock poisoned")?;
-      let cached = cache.as_mut().filter(|cache| Arc::ptr_eq(&cache.loaded, &loaded));
-      let previous = cached.as_ref().and_then(|cache| cache.retained_start);
-      let start = if request.window_mode == Some(HistoryWindowMode::Earlier) {
-        let before = decode_history_cursor(request.cursor.as_deref().unwrap(), None)?;
-        previous.unwrap_or(before).min(turn_start(&loaded.events, before))
-      } else {
-        previous.unwrap_or_else(|| turn_start(&loaded.events, loaded.events.len()))
-      };
-      let mut questions = crate::questions::Questions::default();
-      for (index, event) in loaded.events.iter().enumerate() {
-        questions.observe(event, index);
+    let (start, has_earlier) = match info.as_ref() {
+      Some(info) => (0, info.has_earlier),
+      #[cfg(test)]
+      None => {
+        let start = match cursor {
+          Some(cursor) => turn_start(&loaded.events, decode_history_cursor(cursor, None)?),
+          None => turn_start(&loaded.events, loaded.events.len()),
+        };
+        let start = loaded
+          .events
+          .activity()
+          .questions()
+          .first_index()
+          .map_or(start, |q| q.min(start));
+        (start, start > 0)
       }
-      let start = questions.first_index().map_or(start, |question| start.min(question));
-      if let Some(cache) = cached {
-        cache.retained_start = Some(start);
-      }
-      (start, start > 0)
+      #[cfg(not(test))]
+      None => return Err("Session unloaded. Reopen its history".into()),
     };
-    let identity = self.window_identity(&locator, &loaded, true)?;
+    let identity = self.window_identity(&locator, &loaded)?;
+    self.project_window(
+      RetainedWindow {
+        locator,
+        loaded,
+        identity,
+        source_revision: info.map(|info| format!("{}:{}", info.generation, info.revision)),
+        start,
+        has_earlier,
+        attention_revision,
+      },
+      include_all,
+      previous.filter(|cursor| cursor.reading.is_none()),
+    )
+  }
+
+  fn read_viewport(
+    &self,
+    live: LiveWindow<'_>,
+    cursor: &str,
+    include_all: bool,
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let LiveWindow {
+      locator,
+      tail,
+      info,
+      attention_revision,
+    } = live;
+    let (reading, pinned) = info.read(
+      locator.provider,
+      cursor,
+      previous.and_then(|p| p.reading.as_ref()),
+      |seek| {
+        let view = self.relay.viewport(&locator, &tail, info, seek)?;
+        self.relay.remember_window(
+          &locator,
+          &view.display,
+          crate::relay::WindowInfo {
+            event_offset: view.start,
+            has_earlier: view.has_earlier,
+            ..info.clone()
+          },
+        )?;
+        Ok(view)
+      },
+    )?;
+    let view = &reading.view;
+    let identity = WindowIdentity::new(view.start, Some(&info.generation));
+    let active = WindowIdentity::new(info.event_offset, Some(&info.generation));
+    let (mut page, semantic, mut payloads) = self.project_window(
+      RetainedWindow {
+        locator,
+        loaded: view.display.clone(),
+        identity: identity.clone(),
+        source_revision: Some(format!("{}:{}", info.generation, info.revision)),
+        start: 0,
+        has_earlier: view.has_earlier,
+        attention_revision,
+      },
+      include_all,
+      previous.filter(|_| pinned),
+    )?;
+    // A previous turn may have had open questions, work or a different
+    // model. Session-wide indicators always follow the committed tail.
+    page.previous_cursor = reading.previous_cursor();
+    page.next_cursor = reading.next_cursor(&info.generation);
+    page.outstanding_questions = outstanding_questions(&tail.events, &active);
+    page.current_model =
+      model_projection::ModelProjection::new(&tail.events, tail.reference.model_baseline.as_ref()).state;
+    payloads.is_running = tail.events.activity().running;
+    if let Some(image) = &mut payloads.image {
+      image.source = Arc::downgrade(&tail);
+    }
+    if pinned {
+      payloads.invalidated_keys = Some(Vec::new());
+    }
+    payloads.reading = Some(reading);
+    Ok((page, semantic, payloads))
+  }
+
+  #[cfg(test)]
+  pub(crate) fn project_test_window(
+    &self,
+    events: Events,
+    revision: usize,
+    include_all: bool,
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let mut loaded = SessionWindow::new(super::tests::loaded_session(vec![]).into(), None);
+    loaded.state.events = events;
+    self.project_window(
+      RetainedWindow {
+        locator: decode_session_key(&super::tests::key_for("fixture"))?,
+        loaded: Arc::new(loaded),
+        identity: WindowIdentity::new(0x3000, Some("test")),
+        source_revision: Some(format!("test:{revision}")),
+        start: 0,
+        has_earlier: true,
+        attention_revision: None,
+      },
+      include_all,
+      previous,
+    )
+  }
+
+  fn project_window(
+    &self,
+    window: RetainedWindow,
+    include_all: bool,
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let _stage = tokn_session_source::timing::stage("project_window");
+    let RetainedWindow {
+      locator,
+      loaded,
+      identity,
+      source_revision,
+      start,
+      has_earlier,
+      attention_revision,
+    } = window;
     let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-    let goals = goal_projection::GoalProjection::new(&loaded.events);
-    let timeline = timeline_entries_with_models(&loaded.events, &models, &goals);
-    let entries: Vec<_> = timeline
+    let previous = previous.filter(|_| source_revision.is_some());
+    let previous_image = previous.and_then(|cursor| cursor.image.as_ref());
+    let previous_targets = previous_image.and_then(|image| image.targets);
+    let links = Links::new(self, &locator);
+    let verified = previous_targets.and_then(|revision| links.verify(revision));
+    let links_current = previous_image.is_some() && (previous_targets.is_none() || verified.is_some());
+    let suffix = previous.and_then(|cursor| {
+      if cursor.reading.is_some() && links_current && cursor.revision == loaded.events.revision() {
+        return Some(loaded.events.len());
+      }
+      let start = if let Some((revision, first)) = &cursor.group_change {
+        // An interest change is relative to a specific acknowledged image.
+        // Fall back to a full projection if an append or backfill raced it.
+        if !links_current || Some(revision) != source_revision.as_ref() || cursor.revision != loaded.events.revision() {
+          return None;
+        }
+        let position = first.checked_sub(identity.event_offset)?;
+        if position >= loaded.events.len() {
+          return None;
+        }
+        loaded.events.replay_before(position)?
+      } else {
+        loaded.events.replay_start(&cursor.revision, links_current)?
+      };
+      let absolute = identity.event_offset.checked_add(start)?;
+      (absolute > cursor.pinned_after?).then_some(start)
+    });
+    let projection_start = suffix.unwrap_or_default();
+    let goals = goal_projection::GoalProjection::from_position(&loaded.events, projection_start);
+    let base = base_timeline_from(&loaded.events, projection_start);
+    let timeline = fold_timeline(&loaded.events, &models, &goals, &base);
+    let entries: Vec<_> = timeline.iter().filter(|entry| entry.anchor() >= start).collect();
+    let has_targets = entries
       .iter()
-      .filter(|entry| timeline_entry_start_source_event_index(entry).is_some_and(|index| index >= start))
-      .collect();
-    let targets = entries
-      .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events))
-      .then(|| self.delegation_targets_for_parent(&locator))
-      .unwrap_or_default();
+      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
+    let empty = Arc::default();
+    let (targets, target_revision) = if has_targets {
+      let (targets, revision) = links.resolve();
+      (targets, *revision)
+    } else {
+      (&empty, verified.filter(|_| suffix.is_some()))
+    };
     let summarize = |entry: &TimelineEntry| {
-      let summary = timeline_entry_event_summary(entry, &loaded.events, &targets);
-      identity.summary(models.summary(goals.summary(entry, summary)))
+      let summary = timeline_entry_event_summary(entry, &loaded.events, targets);
+      let mut summary = identity.summary(models.summary(goals.summary(entry, summary)));
+      // A fresh Codex host can start at a later byte after an append.
+      // A reading bookmark must survive that change of event coordinates.
+      if locator.provider == ViewerProvider::Codex
+        && let Some(slot) = codex_slot(&loaded.events, entry.anchor())
+      {
+        summary.slot_key = Some(slot);
+      }
+      summary
     };
     let events = entries.iter().map(|entry| summarize(entry)).collect::<Vec<_>>();
     // Intermediate assistant messages and individual tool operations remain
     // semantic objects even when the current UI folds them into a trajectory.
-    let base = if include_semantic {
-      base_timeline_entries(&loaded.events)
-    } else {
-      Vec::new()
-    };
-    let semantic = if include_semantic {
+    let semantic = {
+      let work = Arc::new(folded::WorkWindow {
+        loaded: loaded.clone(),
+        targets: targets.clone(),
+        identity: identity.clone(),
+      });
+      let visible: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !matches!(entry, TimelineEntry::Trajectory { .. }))
+        .map(|(row, entry)| (entry.anchor(), row))
+        .collect();
       base
         .iter()
-        .filter(|entry| timeline_entry_start_source_event_index(entry).is_some_and(|index| index >= start))
-        .map(summarize)
+        .filter(|entry| entry.anchor() >= start)
+        .map(|entry| match visible.get(&entry.anchor()) {
+          Some(&row) => SemanticRow::Visible(row),
+          None => {
+            if !include_all
+              && !models.is_change(entry.anchor())
+              && let Some(step) = work.defer(entry)
+            {
+              SemanticRow::Folded(step)
+            } else {
+              SemanticRow::Inline(Box::new(summarize(entry)))
+            }
+          }
+        })
         .collect()
-    } else {
-      Vec::new()
     };
     // Session state follows normalized source chronology, independently of
     // retained history, visible work groups, and subscription detail levels.
-    let mut activity = Activity::default();
-    for event in &loaded.events {
-      activity.observe(event);
-    }
+    let activity = loaded.events.activity();
+    let invalidated_keys = previous
+      .and_then(|cursor| loaded.events.changes_from(&cursor.revision))
+      .map(|changes| {
+        let mut keys: Vec<_> = changes.affected.iter().map(|&i| identity.event_key(i)).collect();
+        // Inspector envelopes include their observations, even when the visible
+        // card has exactly the same summary or only a native field changed.
+        if !changes.affected.is_empty() {
+          for entry in &entries {
+            if let TimelineEntry::Trajectory { trajectory } = entry
+              && changes
+                .affected
+                .iter()
+                .any(|i| trajectory.sources.binary_search(i).is_ok())
+            {
+              keys.push(identity.key(&encode_trajectory_key(trajectory.start_source_event_index)));
+            }
+          }
+        }
+        keys
+      });
     let mut payloads = UpdatePayloads {
-      source_revision: info
-        .as_ref()
-        .map(|info| format!("{}:{}", info.generation, info.revision)),
+      // External target inventories and full details have no comparable
+      // local revision. Keep their regular refresh path.
+      image: ((!has_targets || target_revision.is_some()) && !include_all && source_revision.is_some()).then(|| {
+        DisplayImage {
+          source: Arc::downgrade(&loaded),
+          targets: target_revision,
+        }
+      }),
+      revision: Some(loaded.events.revision()),
+      suffix: suffix.map(|start| identity.event_offset + start),
+      invalidated_keys,
+      source_revision,
       is_running: activity.running,
       ..Default::default()
     };
     if include_all {
+      let mut inspection = loaded.inspect_all();
       // Source rows stay individual even when tools/compaction/work are folded.
       // Keep the same generation and absolute positions as display identities.
-      for (index, event) in loaded.events.iter().enumerate().skip(start) {
-        let mut detail = source_event_detail(encode_event_key(index), event)?;
-        if !detail.is_hidden && detail.event.get("redacted") != Some(&Value::Bool(true)) {
-          if let Some(native) = self.relay.native(&locator, index, &loaded) {
-            detail.native = Some(bounded_detail_value(native, "native")?);
-          }
+      let first = start.max(projection_start);
+      for index in first..loaded.events.len() {
+        let event = &loaded.events[index];
+        let event = inspection.detail_event(index, event)?;
+        let mut detail = source_event_detail(encode_event_key(index), event, DetailMode::Inspect)?;
+        if event.allows_native_detail()
+          && let Some(native) = self.relay.native(&locator, index, &mut inspection)?
+        {
+          detail.native = Some(bounded_detail_value(native, "native")?);
         }
         payloads.events.push(identity.detail(detail, false));
       }
-      for entry in base
-        .into_iter()
-        .filter(|entry| timeline_entry_start_source_event_index(entry).is_some_and(|index| index >= start))
-      {
+      for entry in base.into_iter().filter(|entry| entry.anchor() >= start) {
+        // All has already bounded, redacted and translated the original.
+        // Only assembled items and previews need another detail projection.
+        if let TimelineEntry::Event {
+          source_event_index: index,
+        } = &entry
+          && *index >= first
+          && !matches!(
+            loaded.events[*index],
+            AgentEvent::ToolCall(_) | AgentEvent::Compaction(_)
+          )
+          && loaded.events.text_sources(*index).is_none()
+        {
+          payloads.details.push(payloads.events[*index - first].clone());
+          continue;
+        }
         let (detail, envelope) = if let TimelineEntry::Event { source_event_index } = &entry
           && matches!(loaded.events[*source_event_index], AgentEvent::Compaction(_))
         {
-          self.load_event_detail_local(&locator, &loaded, encode_event_key(*source_event_index))?
+          self.load_event_detail_local(
+            &locator,
+            &mut inspection,
+            encode_event_key(*source_event_index),
+            DetailMode::Inspect,
+          )?
         } else {
-          self.timeline_entry_detail(&locator, &loaded, entry)?
+          self.timeline_entry_detail(&locator, &mut inspection, entry, DetailMode::Inspect)?
         };
         payloads.details.push(identity.detail(detail, envelope));
       }
       for entry in entries {
         if let TimelineEntry::Trajectory { .. } = entry {
-          let (detail, envelope) = self.timeline_entry_detail(&locator, &loaded, entry.clone())?;
+          let (detail, envelope) =
+            self.timeline_entry_detail(&locator, &mut inspection, entry.clone(), DetailMode::Inspect)?;
           payloads.details.push(identity.detail(detail, envelope));
         }
       }
     }
     Ok((
-      EventPage {
+      TimelineWindow {
         current_model: models.state,
         total_events: events.len(),
         events,
         next_cursor: None,
-        previous_cursor: has_earlier
-          .then(|| encode_history_cursor(identity.generation.as_deref(), identity.event_offset + start)),
-        history_status: loaded.history_status.into(),
+        previous_cursor: has_earlier.then(|| identity.history_cursor(start)),
+        history_status: loaded.history_status,
         follow_error: self.page_follow_error(&locator),
         attention_revision,
         outstanding_questions: outstanding_questions(&loaded.events, &identity),
@@ -233,80 +545,69 @@ impl ViewerService {
   }
 }
 
-fn turn_start(events: &[AgentEvent], before: usize) -> usize {
-  events[..before.min(events.len())]
-    .iter()
-    .enumerate()
+#[cfg(test)]
+impl ViewerService {
+  pub(super) fn test_timeline(&self, session_key: String) -> Result<TimelineWindow, String> {
+    self
+      .project_timeline(&session_key, None, false, None)
+      .map(|(timeline, _, _)| timeline)
+  }
+
+  pub(super) fn test_work_members(&self, session_key: String, group: String) -> Result<Vec<TimelineItem>, String> {
+    let (timeline, semantic, _) = self.project_timeline(&session_key, None, false, None)?;
+    let keys = timeline
+      .events
+      .iter()
+      .find(|row| row.event_key == group)
+      .and_then(|row| row.child_keys.as_deref())
+      .ok_or("Unknown work group")?;
+    let mut members: HashMap<_, _> = semantic
+      .into_iter()
+      .filter_map(|row| {
+        let summary = match row {
+          SemanticRow::Visible(_) => return None,
+          SemanticRow::Inline(summary) => *summary,
+          SemanticRow::Folded(step) => step.summary(),
+        };
+        Some((summary.event_key.clone(), summary))
+      })
+      .collect();
+    keys
+      .iter()
+      .map(|key| members.remove(key).ok_or_else(|| "Missing group member".into()))
+      .collect()
+  }
+}
+
+fn codex_slot(events: &Events, index: usize) -> Option<String> {
+  let record = events.record_for_event(index)?;
+  let (segment, offset) = record.record_id.strip_prefix("segment:")?.split_once(':')?;
+  let segment = segment.parse::<usize>().ok()?;
+  let offset = offset.parse::<u64>().ok()?;
+  let item = index.checked_sub(record.range.start)?;
+  Some(format!("codex.v1.{segment:x}.{offset:x}.{item:x}"))
+}
+
+#[cfg(test)]
+fn turn_start(events: &Events, before: usize) -> usize {
+  events
+    .prompt_positions()
     .rev()
-    .filter(
-      |(_, event)| matches!(event, AgentEvent::Message(message) if message.role == Role::User && !event.is_hidden()),
-    )
+    .filter(|&index| index < before)
     .nth(2)
-    .map(|(index, _)| index)
     .unwrap_or(0)
 }
 
-fn encode_history_cursor(generation: Option<&str>, start: usize) -> String {
-  format!(
-    "history.v1.{}.{start:x}",
-    hex_encode(generation.unwrap_or("").as_bytes())
-  )
+pub(super) trait ProjectItem {
+  fn summary(&self, summary: TimelineItem) -> TimelineItem;
+  fn detail(&self, detail: EventDetail, native_envelope: bool) -> EventDetail;
+  fn source_position(&self, value: &mut Value);
+  fn envelope_keys(&self, value: &mut Value);
 }
 
-fn decode_history_cursor(cursor: &str, generation: Option<&str>) -> Result<usize, String> {
-  let (encoded, start) = cursor
-    .strip_prefix("history.v1.")
-    .and_then(|value| value.split_once('.'))
-    .ok_or("Invalid history cursor")?;
-  if hex_decode(encoded)? != generation.unwrap_or("").as_bytes() {
-    return Err("History changed; refresh before loading earlier turns".into());
-  }
-  usize::from_str_radix(start, 16).map_err(|_| "Invalid history position".into())
-}
-
-#[derive(Default)]
-pub(super) struct WindowIdentity {
-  event_offset: usize,
-  generation: Option<String>,
-}
-
-impl WindowIdentity {
-  fn scoped(&self, key: String) -> String {
-    match &self.generation {
-      Some(generation) => format!("window.v1.{}.{}", hex_encode(generation.as_bytes()), key),
-      None => key,
-    }
-  }
-
-  fn unscoped<'a>(&self, key: &'a str) -> Result<&'a str, String> {
-    if let Some(rest) = key.strip_prefix("window.v1.") {
-      let (generation, key) = rest.split_once('.').ok_or("Invalid window identity")?;
-      if Some(hex_decode(generation)?.as_slice()) != self.generation.as_ref().map(|value| value.as_bytes()) {
-        return Err("History changed; reload the session before opening this item".into());
-      }
-      Ok(key)
-    } else if self.generation.is_some() {
-      Err("Missing history generation".into())
-    } else {
-      Ok(key)
-    }
-  }
-
-  /// Only locally generated identities enter this function.
-  pub(super) fn key(&self, key: &str) -> String {
-    self.scoped(translate_key(key, |index| index.checked_add(self.event_offset)).expect("valid source position"))
-  }
-
-  pub(super) fn local_key(&self, key: &str) -> Result<String, String> {
-    translate_key(self.unscoped(key)?, |index| index.checked_sub(self.event_offset))
-  }
-
-  pub(super) fn summary(&self, mut summary: EventSummary) -> EventSummary {
-    if self.generation.is_some() {
-      summary.slot_key = Some(
-        translate_key(&summary.event_key, |index| index.checked_add(self.event_offset)).expect("valid source position"),
-      );
-    }
+impl ProjectItem for WindowIdentity {
+  fn summary(&self, mut summary: TimelineItem) -> TimelineItem {
+    summary.slot_key = self.slot_key(&summary.event_key);
     if let Some(keys) = &mut summary.child_keys {
       for key in keys {
         *key = self.key(key);
@@ -323,7 +624,7 @@ impl WindowIdentity {
     summary
   }
 
-  pub(super) fn detail(&self, mut detail: EventDetail, native_envelope: bool) -> EventDetail {
+  fn detail(&self, mut detail: EventDetail, native_envelope: bool) -> EventDetail {
     detail.event_key = self.key(&detail.event_key);
     if let Some(output) = &mut detail.tool_output {
       output.source_event_key = self.key(&output.source_event_key);
@@ -395,26 +696,12 @@ impl WindowIdentity {
   }
 }
 
-fn translate_key(key: &str, position: impl Fn(usize) -> Option<usize>) -> Result<String, String> {
-  let translate = |value| position(value).ok_or_else(|| "Item is outside the retained history".to_string());
-  if key.starts_with("event.v1.") {
-    Ok(encode_event_key(translate(decode_event_key(key)?)?))
-  } else if key.starts_with("trajectory.v1.") {
-    Ok(encode_trajectory_key(translate(decode_trajectory_key(key)?)?))
-  } else if key.starts_with("trajectory-events.v1.") {
-    let (anchor, offset) = decode_trajectory_event_cursor(key)?;
-    Ok(encode_trajectory_event_cursor(translate(anchor)?, offset))
-  } else {
-    Err("Invalid history item identity".into())
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::relay::{RelayMode, RelaySettings};
   use std::{io::Write, time::Duration};
-  use tokn_session_relay::{ProviderRoot, RelayConfig};
+  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   #[test]
   fn image_resource_source_keys_keep_generation_and_absolute_offsets() {
@@ -425,23 +712,23 @@ mod tests {
     }]))
     .unwrap();
     let operations = assemble_tool_operations(&events);
-    let identity = WindowIdentity {
-      event_offset: 12,
-      generation: Some("image-window".into()),
-    };
+    let identity = WindowIdentity::new(12, Some("image-window"));
     let summary = identity.summary(tool_operation_event_summary(0, &operations[0]));
     let source_key = summary.images.unwrap()[0].source_event_key.clone().unwrap();
     assert_eq!(source_key, identity.key(&encode_event_key(0)));
     assert_eq!(identity.local_key(&source_key).unwrap(), encode_event_key(0));
     let detail = identity.detail(
-      tool_operation_detail(encode_event_key(0), &operations[0], &events).unwrap(),
+      tool_operation_detail(
+        encode_event_key(0),
+        &operations[0],
+        &project(&events),
+        DetailMode::Inspect,
+      )
+      .unwrap(),
       true,
     );
     assert_eq!(detail.event["images"][0]["source_event_key"], source_key);
-    let other = WindowIdentity {
-      event_offset: 12,
-      generation: Some("different".into()),
-    };
+    let other = WindowIdentity::new(12, Some("different"));
     assert!(other.local_key(&source_key).is_err());
     let mut shifted = operations[0].clone();
     shifted.images[0].source_event_index += 20;
@@ -465,17 +752,7 @@ mod tests {
       }
       let service = service_with_session(loaded_session(events));
       let (page, _, payloads) = service
-        .load_update_pages(
-          EventPageRequest {
-            session_key: key_for("fixture"),
-            window_mode: Some(HistoryWindowMode::Retained),
-            cursor: None,
-            offset: None,
-            direction: PageDirection::Backward,
-            limit: None,
-          },
-          false,
-        )
+        .project_timeline(&key_for("fixture"), None, false, None)
         .unwrap();
       assert_eq!(payloads.is_running, !completed);
       assert!(
@@ -487,8 +764,10 @@ mod tests {
     }
   }
 
-  fn proof(update: &crate::updates::SessionUpdate) -> Option<crate::updates::SessionResume> {
-    Some(crate::updates::SessionResume {
+  fn proof(
+    update: &tokn_session_service::delivery::SessionUpdate,
+  ) -> Option<tokn_session_service::delivery::SessionResume> {
+    Some(tokn_session_service::delivery::SessionResume {
       subscription_id: update.subscription_id.clone(),
       generation: update.generation.clone(),
       revision: update.revision.clone(),
@@ -496,24 +775,13 @@ mod tests {
     })
   }
 
-  async fn window(service: &ViewerService, key: &str, cursor: Option<String>) -> EventPage {
+  async fn window(service: &ViewerService, key: &str, cursor: Option<String>) -> TimelineWindow {
     let service = service.clone();
     let session_key = key.to_owned();
     tokio::task::spawn_blocking(move || {
-      // Exercise the JSON boundary used by desktop and HTTP clients, including
-      // direction: omitting it defaults to the legacy forward row API.
-      let request = serde_json::from_value(json!({
-        "session_key": session_key,
-        "window_mode": if cursor.is_some() {
-          "earlier"
-        } else {
-          "retained"
-        },
-        "cursor": cursor,
-        "direction": "backward",
-      }))
-      .unwrap();
-      service.load_event_page(request)
+      service
+        .project_timeline(&session_key, cursor.as_deref(), false, None)
+        .map(|(timeline, _, _)| timeline)
     })
     .await
     .unwrap()
@@ -522,16 +790,16 @@ mod tests {
 
   #[tokio::test]
   async fn all_delivery_keeps_source_fragments_and_eager_details_without_resending_unchanged_records() {
-    use crate::updates::{OpenSessionRequest, UpdateLevel};
+    use tokn_session_service::delivery::{OpenSessionRequest, UpdateLevel};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("all.jsonl");
     std::fs::write(&path, include_str!("../../tests/fixtures/pi/basic_session.jsonl")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -599,7 +867,8 @@ mod tests {
       .find(|item| item["summary"]["type"] == "activity_group")
       .unwrap();
     let group_key = descriptor["item_id"].as_str().unwrap().to_owned();
-    let mut scope: crate::updates::UpdateScope = serde_json::from_value(backward.state["scope"].clone()).unwrap();
+    let mut scope: tokn_session_service::delivery::UpdateScope =
+      serde_json::from_value(backward.state["scope"].clone()).unwrap();
     scope.group_keys.push(group_key);
     let details_request = OpenSessionRequest {
       subscription_id: "live-only-test".into(),
@@ -624,8 +893,8 @@ mod tests {
         .all(|key| membership.contains(key.as_str().unwrap()))
     );
     let mut request = request;
-    request.scope = Some(crate::updates::UpdateScope {
-      history: crate::updates::HistoryScope::Retained,
+    request.scope = Some(tokn_session_service::delivery::UpdateScope {
+      history: tokn_session_service::delivery::HistoryScope::Retained,
       ..Default::default()
     });
     let first = load(request.clone()).await;
@@ -669,17 +938,15 @@ mod tests {
       .unwrap()
       .to_owned();
     let tool_service = service.clone();
-    let tool_request = LoadEventDetailRequest {
+    let tool_request = SessionItemRequest {
       session_key: request.session_key.clone(),
       event_key: tool_key,
     };
     let inspect_request = tool_request.clone();
-    let tool = tokio::task::spawn_blocking(move || {
-      tool_service.load_session_details(crate::delivery::SessionDetailsRequest::Tool { request: tool_request })
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let tool = tokio::task::spawn_blocking(move || tool_service.load_session_details(tool_request))
+      .await
+      .unwrap()
+      .unwrap();
     assert!(tool.native.is_none());
     let inspect_service = service.clone();
     let inspect = tokio::task::spawn_blocking(move || inspect_service.inspect_session_event(inspect_request))
@@ -766,7 +1033,7 @@ mod tests {
     service
       .relay
       .configure(RelaySettings {
-        mode: RelayMode::Local,
+        mode: RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
@@ -774,7 +1041,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn shared_pages_redact_follow_diagnostics_in_retained_and_legacy_modes() {
+  async fn shared_windows_redact_follow_diagnostics() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("shared-session.jsonl");
     let header = json!({"type":"session", "id":"shared", "timestamp":"2026-01-01", "cwd":"/tmp"});
@@ -782,9 +1049,9 @@ mod tests {
     std::fs::write(&path, format!("{header}\n{message}\n")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.poll_interval = Duration::from_millis(20);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -812,8 +1079,8 @@ mod tests {
     let shared = service.scoped_to_sessions(&[key.clone()]).unwrap();
     let initial = window(&shared, &key, None).await;
     assert!(initial.follow_error.is_none());
-    let open = |service: ViewerService, id: &str, resume: Option<crate::updates::SessionResume>| {
-      let request = crate::updates::OpenSessionRequest {
+    let open = |service: ViewerService, id: &str, resume: Option<tokn_session_service::delivery::SessionResume>| {
+      let request = tokn_session_service::delivery::OpenSessionRequest {
         subscription_id: id.into(),
         session_key: key.clone(),
         level: Default::default(),
@@ -831,7 +1098,7 @@ mod tests {
         .is_err()
     );
     service
-      .release_session(crate::updates::SessionReleaseRequest {
+      .release_session(tokn_session_service::delivery::SessionReleaseRequest {
         subscription_id: "guest-view".into(),
         session_key: key.clone(),
       })
@@ -852,7 +1119,7 @@ mod tests {
     );
     let owner = open(service.clone(), "owner-view", None).await.unwrap().unwrap();
     service
-      .release_session(crate::updates::SessionReleaseRequest {
+      .release_session(tokn_session_service::delivery::SessionReleaseRequest {
         subscription_id: "owner-view".into(),
         session_key: key.clone(),
       })
@@ -918,28 +1185,13 @@ mod tests {
       );
       assert!(!serde_json::to_string(guest).unwrap().contains(path.to_str().unwrap()));
     }
-    let shared_legacy = shared.clone();
-    let legacy = tokio::task::spawn_blocking(move || {
-      shared_legacy.load_event_page(EventPageRequest {
-        session_key: key,
-        window_mode: None,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: None,
-      })
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(legacy.follow_error, retained.follow_error);
-    assert_eq!(legacy.events.len(), initial.events.len());
+    assert_eq!(retained.events.len(), initial.events.len());
     server.abort();
   }
 
   #[tokio::test]
   async fn retained_history_survives_prepend_append_and_reopen_with_correct_details() {
-    use crate::updates::{OpenSessionRequest, SessionReleaseRequest, SessionResume, SessionUpdate};
+    use tokn_session_service::delivery::{OpenSessionRequest, SessionReleaseRequest, SessionResume, SessionUpdate};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("window.jsonl");
     let header = json!({"type":"session", "id":"window", "timestamp":"2026-01-01", "cwd":"/tmp"}).to_string() + "\n";
@@ -952,10 +1204,10 @@ mod tests {
     std::fs::write(&path, format!("{header}{}", (0..8).map(message).collect::<String>())).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -998,13 +1250,13 @@ mod tests {
       ["prompt 5", "prompt 6", "prompt 7"]
     );
     let stable = initial.events.last().unwrap().event_key.clone();
-    let scoped_request = crate::updates::OpenSessionRequest {
+    let scoped_request = tokn_session_service::delivery::OpenSessionRequest {
       subscription_id: "scoped-history-test".into(),
       session_key: key.clone(),
-      level: crate::updates::UpdateLevel::Steps,
+      level: tokn_session_service::delivery::UpdateLevel::Steps,
       resume: None,
-      scope: Some(crate::updates::UpdateScope {
-        history: crate::updates::HistoryScope::RecentTurns,
+      scope: Some(tokn_session_service::delivery::UpdateScope {
+        history: tokn_session_service::delivery::HistoryScope::RecentTurns,
         ..Default::default()
       }),
       history_cursor: None,
@@ -1021,9 +1273,13 @@ mod tests {
     let first = open(scoped_request.clone(), None).await;
     assert!(first.snapshot);
     assert_eq!(first.items.len(), 3, "opening projects three recent turns");
+    assert!(
+      service.all_displays_current(&key),
+      "a duplicate wake can reuse this display"
+    );
     let earlier_request = OpenSessionRequest {
-      scope: Some(crate::updates::UpdateScope {
-        history: crate::updates::HistoryScope::Retained,
+      scope: Some(tokn_session_service::delivery::UpdateScope {
+        history: tokn_session_service::delivery::HistoryScope::Retained,
         ..Default::default()
       }),
       ..scoped_request
@@ -1038,6 +1294,10 @@ mod tests {
     .await;
     assert!(!history.snapshot);
     assert_eq!(history.items.len(), 3, "only the three additional turns cross the wire");
+    assert!(
+      service.all_displays_current(&key),
+      "the expanded image is already published"
+    );
     let edit = history.order_edits.as_ref().unwrap().item_order.as_ref().unwrap();
     assert_eq!((edit.start, edit.delete_count, edit.insert.len()), (0, 0, 3));
     service
@@ -1048,6 +1308,7 @@ mod tests {
       .unwrap();
     let resumed_request = OpenSessionRequest {
       subscription_id: "new-view".into(),
+      scope: Some(serde_json::from_value(history.state["scope"].clone()).unwrap()),
       ..earlier_request
     };
     let mut wrong_hash = proof(&history).unwrap();
@@ -1086,7 +1347,7 @@ mod tests {
     assert_eq!(earlier.events.len(), 6);
     assert_eq!(earlier.events.last().unwrap().event_key, stable);
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key.clone(),
         event_key: stable.clone(),
       })
@@ -1105,8 +1366,8 @@ mod tests {
     let reopened = window(&service, &key, None).await;
     assert_eq!(
       reopened.events.len(),
-      6,
-      "switching away does not evict retained history"
+      3,
+      "a fresh subscription follows the latest window"
     );
     std::fs::OpenOptions::new()
       .append(true)
@@ -1117,9 +1378,8 @@ mod tests {
     tokio::time::timeout(Duration::from_secs(4), async {
       loop {
         let page = window(&service, &key, None).await;
-        if page.events.len() == 7 {
-          assert_eq!(page.events[0].summary, "prompt 2");
-          assert_eq!(page.events[5].event_key, stable);
+        if page.events.last().is_some_and(|item| item.summary == "prompt 8") {
+          assert_eq!(page.events[page.events.len() - 2].event_key, stable);
           break;
         }
         changes.recv().await.unwrap();
@@ -1130,43 +1390,32 @@ mod tests {
     let changed = open(resumed_request.clone(), proof(&warm)).await;
     assert_eq!(changed.base_revision.as_deref(), Some(warm.revision.as_str()));
     assert!(!changed.snapshot);
-    assert_eq!(changed.items.len(), 1, "reopening sends only the appended prompt");
-    assert_eq!(changed.items[0]["summary"]["summary"], "prompt 8");
-    assert_eq!(changed.state["total_events"], 7);
+    assert!(changed.items.is_empty(), "the new prompt is beyond the pinned window");
+    assert_eq!(changed.state["total_events"], 6);
+    assert!(changed.state["next_cursor"].is_string());
     let full_after_append = open(full_request, None).await;
-    assert_eq!(full_after_append.items.len(), 7);
+    assert_eq!(full_after_append.items.len(), 6);
     assert!(wire_bytes(&changed) < wire_bytes(&full_after_append));
-    eprintln!(
-      "Pi fixture, uncompressed response bytes: unchanged {} vs snapshot {}, one append {} vs snapshot {}",
-      wire_bytes(&warm),
-      wire_bytes(&full),
-      wire_bytes(&changed),
-      wire_bytes(&full_after_append),
-    );
+    let newer = open(
+      OpenSessionRequest {
+        history_cursor: Some(changed.state["next_cursor"].as_str().unwrap().to_owned()),
+        ..resumed_request.clone()
+      },
+      proof(&changed),
+    )
+    .await;
+    assert!(!newer.snapshot);
+    assert_eq!(newer.items.len(), 1, "only the new prompt crosses the wire");
+    assert_eq!(newer.items[0]["summary"]["summary"], "prompt 8");
+    assert_eq!(newer.removed_items.len(), 3);
+    assert_eq!(newer.state["total_events"], 4);
+    assert!(newer.state["next_cursor"].is_null());
     service
       .release_session(SessionReleaseRequest {
         subscription_id: changed.subscription_id.clone(),
         session_key: key.clone(),
       })
       .unwrap();
-    let legacy_service = service.clone();
-    let legacy_key = key.clone();
-    let legacy = tokio::task::spawn_blocking(move || {
-      legacy_service.load_event_page(EventPageRequest {
-        session_key: legacy_key,
-        window_mode: None,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: Some(2),
-      })
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(legacy.total_events, 10, "legacy row paging still sees the full history");
-    assert_eq!(legacy.events.len(), 2);
-    assert!(legacy.previous_cursor.is_some());
     std::fs::write(&path, format!("{header}{}", message(99))).unwrap();
     tokio::time::timeout(Duration::from_secs(4), async {
       loop {
@@ -1179,6 +1428,10 @@ mod tests {
     })
     .await
     .unwrap();
+    assert!(
+      !service.all_displays_current(&key),
+      "a replacement must reach every subscriber"
+    );
     // A reader can change generation before the runtime observes an explicit
     // reset hint. Its ordinary follow update still requires a new baseline.
     let publisher = service.clone();
@@ -1191,6 +1444,7 @@ mod tests {
       .find(|update| update.subscription_id == full_after_append.subscription_id)
       .unwrap();
     assert!(refreshed.snapshot);
+    assert!(service.all_displays_current(&key));
     assert_ne!(refreshed.generation, full_after_append.generation);
     let replacement = open(resumed_request, proof(&changed)).await;
     assert!(replacement.snapshot);
@@ -1204,7 +1458,7 @@ mod tests {
     assert_eq!(prompts, ["prompt 99"]);
     assert!(
       service
-        .load_event_detail(LoadEventDetailRequest {
+        .inspect_session_event(SessionItemRequest {
           session_key: key,
           event_key: stable
         })
@@ -1214,7 +1468,7 @@ mod tests {
     service
       .relay
       .configure(RelaySettings {
-        mode: RelayMode::Local,
+        mode: RelayMode::Automatic,
         ..RelaySettings::default()
       })
       .unwrap();
@@ -1223,19 +1477,9 @@ mod tests {
 
   #[test]
   fn prepending_history_preserves_event_and_trajectory_identity() {
-    let first = WindowIdentity {
-      event_offset: 100,
-      generation: Some("same".into()),
-    };
-    let earlier = WindowIdentity {
-      event_offset: 40,
-      generation: Some("same".into()),
-    };
-    for (one, two) in [
-      ("event.v1.5", "event.v1.41"),
-      ("trajectory.v1.5", "trajectory.v1.41"),
-      ("trajectory-events.v1.5.a", "trajectory-events.v1.41.a"),
-    ] {
+    let first = WindowIdentity::new(100, Some("same"));
+    let earlier = WindowIdentity::new(40, Some("same"));
+    for (one, two) in [("event.v1.5", "event.v1.41"), ("trajectory.v1.5", "trajectory.v1.41")] {
       let key = first.key(one);
       assert_eq!(key, earlier.key(two));
       assert_eq!(earlier.local_key(&key).unwrap(), two);
@@ -1244,28 +1488,19 @@ mod tests {
 
   #[test]
   fn stale_generation_cannot_open_reused_source_position_or_page_history() {
-    let old = WindowIdentity {
-      event_offset: 0,
-      generation: Some("old".into()),
-    };
-    let fresh = WindowIdentity {
-      event_offset: 0,
-      generation: Some("fresh".into()),
-    };
+    let old = WindowIdentity::new(0, Some("old"));
+    let fresh = WindowIdentity::new(0, Some("fresh"));
     assert!(fresh.local_key(&old.key("event.v1.2")).is_err());
-    assert!(decode_history_cursor(&encode_history_cursor(Some("old"), 12), Some("fresh")).is_err());
+    assert!(decode_history_cursor(&old.history_cursor(12), Some("fresh")).is_err());
     assert_eq!(
-      decode_history_cursor(&encode_history_cursor(Some("fresh"), 12), Some("fresh")).unwrap(),
+      decode_history_cursor(&fresh.history_cursor(12), Some("fresh")).unwrap(),
       12
     );
   }
 
   #[test]
   fn inspector_translates_all_operation_positions_but_never_provider_native_keys() {
-    let identity = WindowIdentity {
-      event_offset: 100,
-      generation: Some("same".into()),
-    };
+    let identity = WindowIdentity::new(100, Some("same"));
     let native = json!({"source_event_count":1, "source_records":[{"event_key":"provider-key"}]});
     let detail = EventDetail {
       event_key: "event.v1.2".into(),

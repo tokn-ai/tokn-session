@@ -10,7 +10,6 @@ pub use client::{
   DaemonClient, DaemonError, HostedClient, discover, discover_in, ensure, ensure_with_executable, stop,
 };
 pub use events::{DaemonEvent, DaemonEvents};
-pub use tokn_session_relay::stdio::run_if_requested as run_relay_child_if_requested;
 pub use tokn_viewer_api::SDK_PROTOCOL_VERSION;
 
 use axum::{Router, extract::Path, http::StatusCode, routing::get};

@@ -54,7 +54,7 @@ impl ViewerService {
   pub(super) fn indexed_owned_child(&self, locator: &SessionLocator) -> bool {
     // An indexed child can explain a rejected direct-control check. It cannot
     // establish eligibility for any live operation.
-    crate::index_queries::snapshot_entry(&self.session_index, locator)
+    tokn_session_service::index::snapshot_entry(&self.session_index, locator)
       .ok()
       .flatten()
       .filter(|entry| entry.header.path == locator.source_path && entry.header.id == locator.session_id)

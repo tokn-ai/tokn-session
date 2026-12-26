@@ -9,7 +9,7 @@ use tokn_session_storage::SessionPaths;
 use tokn_viewer_api::{ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
 use tokn_viewer_core::{
   ViewerService,
-  relay::{RelayMode, RelaySettings},
+  relay::RelaySettings,
   runtime::{ViewerRuntime, session_index_path},
 };
 
@@ -36,13 +36,10 @@ struct Args {
   index_path: Option<PathBuf>,
   #[arg(long)]
   native: bool,
-  /// Read provider history directly without a managed Relay child.
-  #[arg(long)]
-  local: bool,
 }
 #[derive(Subcommand)]
 enum Command {
-  /// Legacy desktop snapshot/follow transport, now owned by viewer-core.
+  /// Serve session windows and follow updates on an explicit local endpoint.
   Snapshot {
     #[arg(long, default_value = "tcp://127.0.0.1:5557")]
     bind: String,
@@ -57,7 +54,6 @@ enum Command {
   SshServe,
 }
 fn main() {
-  tokn_session_relay::stdio::run_if_requested();
   let args = Args::parse();
   if let Err(error) = tokio::runtime::Runtime::new().unwrap().block_on(run(args)) {
     eprintln!("{error}");
@@ -67,9 +63,9 @@ fn main() {
 async fn run(mut args: Args) -> Result<(), String> {
   match args.command.take() {
     Some(Command::Snapshot { bind, native }) => {
-      let mut config = tokn_session_relay::stdio::default_config(native)?;
+      let mut config = tokn_session_source::default_config(native)?;
       config.poll_interval = std::time::Duration::from_millis(500);
-      return tokn_viewer_core::service_server::serve(&bind, config).await;
+      return tokn_session_service::server::serve(&bind, config).await;
     }
     Some(Command::SshBootstrap) => return ssh_bootstrap::run().await,
     Some(Command::SshInfo) => {
@@ -108,7 +104,7 @@ async fn run(mut args: Args) -> Result<(), String> {
   } else {
     None
   };
-  let (service, runtime) = start_supervisor(path, args.local, args.native)?;
+  let (service, runtime) = start_supervisor(path, args.native)?;
   let shutdown = CancellationToken::new();
   let api = ViewerApi::new(service.clone(), runtime.events.clone(), shutdown.clone());
   let app = api.router(ViewerAccess::Hosted {
@@ -145,19 +141,18 @@ async fn run_ssh_host() -> Result<(), String> {
     // A Desktop or ordinary API owner may have won the race after bootstrap.
     return Ok(());
   };
-  let (service, runtime) = start_supervisor(paths.index_path(), false, false)?;
+  let (service, runtime) = start_supervisor(paths.index_path(), false)?;
   let shutdown = CancellationToken::new();
   let api = ViewerApi::new(service.clone(), runtime.events.clone(), shutdown.clone());
   serve(service, runtime, &api, None, Some(private), shutdown).await
 }
 
-fn start_supervisor(path: PathBuf, local: bool, native: bool) -> Result<(ViewerService, ViewerRuntime), String> {
+fn start_supervisor(path: PathBuf, native: bool) -> Result<(ViewerService, ViewerRuntime), String> {
   if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
   }
   let service = ViewerService::native(path)?;
   service.relay.configure(RelaySettings {
-    mode: if local { RelayMode::Local } else { RelayMode::Automatic },
     include_native: native,
     ..Default::default()
   })?;

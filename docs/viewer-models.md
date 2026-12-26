@@ -1,10 +1,9 @@
 # Session models
 
 The viewer keeps model context separate from timeline richness, expanded work,
-and raw source records. `EventPage.current_model` and `SessionUpdate.state.current_model`
-carry a compact `SessionModelState`: model provider, ID, optional display name,
+and raw source records. `SessionUpdate.state.current_model`
+carries a compact `SessionModelState`: model provider, ID, optional display name,
 source (`live`, `recorded`, `catalog`, or `unknown`), and opaque revision.
-An older host omitting this additive field does not clear cached context.
 Recorded context is explicitly labelled and does not assert a currently running
 runtime. Live status falls back to that context when unavailable.
 
@@ -16,8 +15,9 @@ source event key with `model_changed` and a previous/current identity. It remain
 outside trajectories and inner activity groups, including at Final delivery.
 Native inspection still returns the original source record. Codex retained
 history carries model context immediately before the loaded range without
-manufacturing source rows or shifting keys. Its cached checkpoint probe reads at
-most 1 MiB before falling back to unknown preceding context.
+manufacturing source rows or shifting keys. The checkpoint probe stops at a
+row larger than 1 MiB or after scanning 4 MiB in total. If neither a selection
+nor a request fits, the preceding model remains unknown.
 
 ## Live commands
 

@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "./Conversation";
+import * as eventCards from "./EventCard";
 import { event, props, SESSION } from "./conversationTestFixtures";
 
 vi.mock("./SessionComposer", () => ({ SessionComposer: () => null }));
@@ -13,6 +14,31 @@ function toggleFilter() {
   if (details.getAttribute("aria-expanded") !== "true") fireEvent.click(details);
   fireEvent.click(screen.getByRole("checkbox", { name: "Show technical events" }));
 }
+
+it("reuses unchanged cards when selecting a row or loading unrelated work", () => {
+  const cards = vi.spyOn(eventCards, "EventCard");
+  try {
+    const messages = ["one", "two", "three"].map((key) =>
+      event(key, { type: "message", role: "assistant", summary: key, is_bookkeeping: false }));
+    const work = event("work", { type: "trajectory", is_bookkeeping: false, trajectory: {
+      event_count: 10, tool_count: 3, reasoning_count: 0, agent_activity_count: 0,
+      error_count: 0, unknown_count: 0, started_at: null, ended_at: null, duration_ms: "1000",
+    } });
+    const view = props({ events: [...messages, work], selected_event_key: "one" });
+    const rendered = render(<Conversation {...view} />);
+    cards.mockClear();
+    rendered.rerender(<Conversation {...view} selected_event_key="two"
+      work_groups={new Map()} />);
+    expect(cards.mock.calls.map(([props]) => props.event.event_key)).toEqual(["one", "two"]);
+    cards.mockClear();
+    const updated = [...messages.slice(0, 2), { ...messages[2], summary: "updated" }, work];
+    rendered.rerender(<Conversation {...view} selected_event_key="two" events={updated} />);
+    expect(cards.mock.calls.map(([props]) => props.event.event_key)).toEqual(["three"]);
+    expect(screen.getByText("updated")).toBeInTheDocument();
+  } finally {
+    cards.mockRestore();
+  }
+});
 
 it("jumps to a loaded prompt without opening its inspector or exposing hidden messages", () => {
   const view = props({ events: [
@@ -315,6 +341,17 @@ describe("Conversation quick filter", () => {
     expect(view.on_follow_change).not.toHaveBeenCalled();
   });
 
+  it("allows travel across pages without messages at this level", () => {
+    const view = props({ events: [], has_older: true, has_newer: true });
+    render(<Conversation {...view} />);
+    expect(screen.getByText(/No messages in this part/)).toBeInTheDocument();
+    expect(screen.queryByText("No events in this session")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier turns" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load newer events" }));
+    expect(view.on_load_older).toHaveBeenCalledOnce();
+    expect(view.on_load_newer).toHaveBeenCalledOnce();
+  });
+
   it("keeps paging and Inspector controls when every loaded event is filtered", () => {
     const view = props({ events: [event("Turn started"), event("Turn finished")],
       total_events: 250, has_older: true, has_newer: true, selected_event_key: "Turn started",
@@ -351,13 +388,13 @@ describe("Conversation quick filter", () => {
       error_count: 0, unknown_count: 0, started_at: null, ended_at: null, duration_ms: "1000",
     } });
     const view = props({ events: [turn], expanded_event_key: turn.event_key,
-      trajectory_pages: new Map([[SESSION.session_key, new Map([[turn.event_key, {
-        events: [event("Nested lifecycle"), event("Nested mid-turn usage", { type: "usage" }),
+      work_groups: new Map([[turn.event_key, {
+        members: [event("Nested lifecycle"), event("Nested mid-turn usage", { type: "usage" }),
           event("Nested final usage", { type: "usage" }), event("Nested failure", { type: "error", is_error: true })],
-        total_events: 4, has_loaded: true,
+        has_loaded: true,
         is_loading: false,
         error: null,
-      }]])]]) });
+      }]]) });
     render(<Conversation {...view} />);
     const turnButton = screen.getByRole("button", { name: "Worked for 1s" });
     expect(screen.queryByRole("button", { name: "Recorded 1 event" })).not.toBeInTheDocument();

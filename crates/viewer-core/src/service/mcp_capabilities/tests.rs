@@ -1,5 +1,6 @@
 use super::SessionMcpAvailability::{NeedsAttachment, NeedsRecovery};
 use super::*;
+use crate::repository::Fixture;
 use crate::{
   model::{SessionLocator, encode_session_key},
   repository::ViewerRepository,
@@ -11,7 +12,7 @@ use std::{
   sync::Arc,
 };
 use tokn_interaction_core::{Capabilities, ErrorKind, ExecutionState, RuntimeDescriptor, SessionState, SessionTarget};
-use tokn_session_core::{LoadedSession, SessionHeader};
+use tokn_session_core::SessionHeader;
 
 struct HeaderRepository(Vec<SessionHeader>);
 
@@ -30,7 +31,7 @@ impl ViewerRepository for HeaderRepository {
       .ok_or_else(|| "Missing fixture".into())
   }
 
-  fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+  fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
     panic!("MCP capability inspection must not read conversation content");
   }
 }

@@ -1,0 +1,41 @@
+[package]
+name = "tokn-session-source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Provider readers, revision journals, source watches and bounded session windows."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+imbl.workspace = true
+notify.workspace = true
+sha2 = "0.10"
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokn-interaction-core.workspace = true
+tokn-session-client.workspace = true
+tokn-session-codex.workspace = true
+tokn-session-core.workspace = true
+tokn-session-dsh.workspace = true
+tokn-session-engine.workspace = true
+tokn-session-opencode.workspace = true
+tokn-session-pi.workspace = true
+tokn-session-qoder.workspace = true
+tokn-session-grok.workspace = true
+tokn-session-workbuddy.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue = "1.2"
+notify_fsevent = { package = "notify", version = "7.0.0" }
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+zstd = "0.13"

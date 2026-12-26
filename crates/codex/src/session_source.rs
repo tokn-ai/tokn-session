@@ -6,15 +6,14 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use crate::event::CodexLine;
-use crate::normalize::{CodexHistoryBoundary, CodexNormalizer};
+use crate::normalize::CodexHistoryBoundary;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::Deserialize;
 use tokn_codex_protocol::rollout::{ContentItem, ResponseItem, RolloutItem};
-use tokn_session_core::{
-  FileSessionCatalog, LoadedSession, SessionHeader, SessionHistoryStatus, SessionRef, SessionRelationCatalog,
-};
+use tokn_session_core::{FileSessionCatalog, SessionHeader, SessionHistoryStatus, SessionRef, SessionRelationCatalog};
 
 mod catalog;
+mod recent;
 
 const STATE_DB_FILENAME: &str = "state_5.sqlite";
 const SESSION_INDEX_FILENAME: &str = "session_index.jsonl";
@@ -73,6 +72,35 @@ impl CodexSessionSource {
     self.roots()
   }
 
+  /// Bounded startup hints only. Callers must confirm the owning header before
+  /// publishing a session. A missing or incompatible Desktop DB is ordinary.
+  pub fn recent_rollout_paths(&self) -> Vec<(String, PathBuf)> {
+    if self.session_dir.is_some() {
+      return Vec::new();
+    }
+    default_codex_home()
+      .ok()
+      .and_then(|home| recent::paths(&home).ok())
+      .unwrap_or_default()
+  }
+
+  /// Return candidate owners only for a complete set of distinct native
+  /// filenames. The Desktop lookup in session_paths first verifies each
+  /// continuation head. Exports and unresolved lineages need a full read.
+  /// Callers must still check the header of every candidate they return.
+  pub fn unique_native_rollouts(&self) -> Result<Option<HashMap<String, PathBuf>>, String> {
+    if self.session_dir.is_some() {
+      return Ok(None);
+    }
+    Ok(catalog::unique_rollouts(self.session_paths()?))
+  }
+
+  /// Apply the same ownership rule to file headers read in small batches as
+  /// to a complete provider scan, including exports without a Desktop DB.
+  pub fn retain_current_headers(&self, headers: &mut Vec<SessionHeader>) {
+    catalog::retain_heads(self, headers, |header| (&header.id, &header.path));
+  }
+
   /// Enumerates current rollout paths without scanning their bodies.
   ///
   /// Durable indexes use this to reconcile filesystem membership cheaply and
@@ -114,6 +142,16 @@ impl CodexSessionSource {
   /// Applies Codex Desktop's optional title and preview metadata to an
   /// already-discovered header inventory without reopening rollout files.
   pub fn apply_catalog_metadata(&self, headers: &mut [SessionHeader]) {
+    self.apply_header_metadata(headers, indexed_metadata);
+  }
+
+  /// Look up a page without walking the legacy name log on every batch.
+  /// The full pass merges that log once, including explicit renames.
+  pub fn apply_discovery_metadata(&self, headers: &mut [SessionHeader]) {
+    self.apply_header_metadata(headers, state_metadata);
+  }
+
+  fn apply_header_metadata(&self, headers: &mut [SessionHeader], lookup: MetadataLookup) {
     let mut references = headers
       .iter()
       .map(|header| SessionRef {
@@ -131,7 +169,7 @@ impl CodexSessionSource {
         message_count: 0,
       })
       .collect::<Vec<_>>();
-    self.apply_indexed_metadata(&mut references);
+    self.apply_metadata(&mut references, lookup);
     for (header, reference) in headers.iter_mut().zip(references) {
       header.title = reference.title;
       header.preview = reference.preview;
@@ -185,75 +223,6 @@ impl CodexSessionSource {
     Ok(refs)
   }
 
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    let path = self.resolve_session(id_or_path)?;
-    self.load_session_path(&path)
-  }
-
-  pub fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    let path = crate::storage::resolve_path(path);
-    let header = crate::history::history_header(&path)?;
-    let RolloutItem::SessionMeta(meta) = header.item() else {
-      unreachable!("history header validates session metadata")
-    };
-    if meta
-      .history_base()
-      .map_err(|err| format!("invalid Codex history base: {err}"))?
-      .is_some()
-      || crate::storage::is_compressed(&path)
-    {
-      return self
-        .load_session_records_path(&path, false, 128 * 1024 * 1024)
-        .map(Into::into);
-    }
-    let mut reference = inspect_session(&path)?;
-    self.apply_indexed_metadata(std::slice::from_mut(&mut reference));
-    let reader = crate::storage::reader(&path)?;
-    let mut normalizer = CodexNormalizer::new_historical();
-    let mut events = Vec::new();
-
-    let limits = crate::CodexHistoryLimits::default();
-    let mut materialized_bytes = 0usize;
-    for (index, line) in crate::bounded_lines::lines(reader, limits.max_record_bytes).enumerate() {
-      let line = line.map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-      materialized_bytes = materialized_bytes.saturating_add(line.len() + 1);
-      if materialized_bytes > limits.max_snapshot_bytes {
-        return Err("Codex history exceeds the snapshot size limit".into());
-      }
-      if line.trim().is_empty() {
-        continue;
-      }
-      let event: CodexLine = serde_json::from_str(&line)
-        .map_err(|err| format!("invalid codex jsonl at {}:{}: {err}", path.display(), index + 1))?;
-      events.extend(normalizer.normalize(event));
-    }
-
-    Ok(LoadedSession {
-      reference,
-      events,
-      history_status: normalizer.history_status(),
-    })
-  }
-
-  fn resolve_session(&self, id_or_path: &str) -> Result<PathBuf, String> {
-    let candidate = crate::storage::resolve_path(Path::new(id_or_path));
-    if candidate.exists() {
-      return Ok(candidate);
-    }
-
-    let matches: Vec<_> = self
-      .list_session_relations()?
-      .into_iter()
-      .filter(|session| session.id == id_or_path || session.id.starts_with(id_or_path))
-      .collect();
-
-    match matches.as_slice() {
-      [session] => Ok(session.path.clone()),
-      [] => Err(format!("no codex session found for `{id_or_path}`")),
-      _ => Err(format!("multiple codex sessions match `{id_or_path}`")),
-    }
-  }
-
   fn roots(&self) -> Result<Vec<PathBuf>, String> {
     if let Some(root) = &self.session_dir {
       return Ok(vec![root.clone()]);
@@ -264,6 +233,10 @@ impl CodexSessionSource {
   }
 
   pub(crate) fn apply_indexed_metadata(&self, references: &mut [SessionRef]) {
+    self.apply_metadata(references, indexed_metadata);
+  }
+
+  fn apply_metadata(&self, references: &mut [SessionRef], lookup: MetadataLookup) {
     if references.is_empty() {
       return;
     }
@@ -276,7 +249,7 @@ impl CodexSessionSource {
     if !owns_metadata_root(self.session_dir.as_deref(), &codex_home) {
       return;
     }
-    let metadata = indexed_metadata(&codex_home, references);
+    let metadata = lookup(&codex_home, references);
     for reference in references {
       let Some(native) = metadata.get(&reference.id) else {
         continue;
@@ -385,8 +358,9 @@ struct SessionIndexEntry {
   thread_name: String,
 }
 
-fn indexed_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<String, IndexedSessionMetadata> {
-  let ids: HashSet<_> = references.iter().map(|reference| reference.id.as_str()).collect();
+type MetadataLookup = fn(&Path, &[SessionRef]) -> HashMap<String, IndexedSessionMetadata>;
+
+fn state_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<String, IndexedSessionMetadata> {
   let paths_by_id: HashMap<_, Vec<_>> = references.iter().fold(HashMap::new(), |mut paths, reference| {
     paths
       .entry(reference.id.as_str())
@@ -394,7 +368,12 @@ fn indexed_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<Str
       .push(reference.path.as_path());
     paths
   });
-  let mut metadata = read_state_metadata(codex_home, &paths_by_id).unwrap_or_default();
+  read_state_metadata(codex_home, &paths_by_id).unwrap_or_default()
+}
+
+fn indexed_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<String, IndexedSessionMetadata> {
+  let ids: HashSet<_> = references.iter().map(|reference| reference.id.as_str()).collect();
+  let mut metadata = state_metadata(codex_home, references);
 
   // `session_index.jsonl` predates the state database. It remains a useful
   // fallback for explicit names that have not been migrated into `threads`.
@@ -436,6 +415,8 @@ fn read_state_metadata(
   // schema capability checks ensure the viewer never creates or migrates a
   // Codex database and simply falls back when the private schema changes.
   let connection = Connection::open_with_flags(&database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+  // Optional titles must never hold up a batch behind a Desktop write.
+  connection.busy_timeout(std::time::Duration::ZERO)?;
   let columns = sqlite_columns(&connection, "threads")?;
   if !columns.contains("id")
     || !columns.contains("rollout_path")
@@ -935,11 +916,12 @@ mod tests {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].preview.as_deref(), Some("build a tiny test"));
 
-    let loaded = source.load_session(plain.to_str().unwrap()).unwrap();
+    let loaded = source
+      .load_session_records_path(&plain, false, 128 * 1024 * 1024)
+      .unwrap();
     assert_eq!(loaded.reference.path, compressed);
     let texts = loaded
-      .events
-      .iter()
+      .observations()
       .filter_map(|event| match event {
         AgentEvent::Message(message) => Some(message.text.as_str()),
         _ => None,
@@ -1210,7 +1192,7 @@ mod tests {
   fn loads_only_owned_subagent_history_after_the_trigger_boundary() {
     let source = CodexSessionSource::new(Some(fixtures_dir()));
     let loaded = source
-      .load_session_path(&fixtures_dir().join("tree_child.jsonl"))
+      .load_session_records_path(&fixtures_dir().join("tree_child.jsonl"), false, 128 * 1024 * 1024)
       .expect("child session should load from its selected path");
 
     assert_eq!(loaded.reference.id, "tree-child");
@@ -1218,15 +1200,14 @@ mod tests {
     assert_eq!(loaded.reference.message_count, 1);
     assert_eq!(loaded.history_status, SessionHistoryStatus::FilteredSubagent);
     let messages: Vec<_> = loaded
-      .events
-      .iter()
+      .observations()
       .filter_map(|event| match event {
         AgentEvent::Message(event) => Some(event.text.as_str()),
         _ => None,
       })
       .collect();
     assert_eq!(messages, vec!["child result"]);
-    assert!(loaded.events.iter().any(
+    assert!(loaded.observations().any(
       |event| matches!(event, AgentEvent::AgentActivity(event) if event.target_agent_path.as_deref() == Some("/root/researcher"))
     ));
   }
@@ -1235,14 +1216,18 @@ mod tests {
   fn reports_subagent_body_unavailable_without_a_trigger_boundary() {
     let source = CodexSessionSource::new(Some(fixtures_dir()));
     let loaded = source
-      .load_session_path(&fixtures_dir().join("tree_child_no_boundary.jsonl"))
+      .load_session_records_path(
+        &fixtures_dir().join("tree_child_no_boundary.jsonl"),
+        false,
+        128 * 1024 * 1024,
+      )
       .expect("incomplete child session should still load");
 
     assert_eq!(loaded.reference.message_count, 0);
     assert_eq!(loaded.history_status, SessionHistoryStatus::SubagentBodyUnavailable);
-    assert_eq!(loaded.events.len(), 1);
+    assert_eq!(loaded.observations().count(), 1);
     assert!(matches!(
-      &loaded.events[0],
+      loaded.observations().nth(0).unwrap(),
       AgentEvent::SessionStarted(event) if event.session_id == "tree-child-no-boundary"
     ));
   }
@@ -1251,15 +1236,14 @@ mod tests {
   fn keeps_non_thread_spawn_subagent_history_without_a_boundary() {
     let source = CodexSessionSource::new(Some(fixtures_dir()));
     let loaded = source
-      .load_session_path(&fixtures_dir().join("tree_guardian.jsonl"))
+      .load_session_records_path(&fixtures_dir().join("tree_guardian.jsonl"), false, 128 * 1024 * 1024)
       .expect("guardian session should load");
 
     assert_eq!(loaded.reference.parent_session_id.as_deref(), Some("guardian-parent"));
     assert_eq!(loaded.reference.message_count, 2);
     assert_eq!(loaded.history_status, SessionHistoryStatus::Complete);
     let messages: Vec<_> = loaded
-      .events
-      .iter()
+      .observations()
       .filter_map(|event| match event {
         AgentEvent::Message(event) => Some(event.text.as_str()),
         _ => None,

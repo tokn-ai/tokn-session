@@ -84,8 +84,10 @@ Hub request limits. Image metadata in timelines and display details contains no
 image bytes or source paths. Recorded Markdown text retains its original
 destinations; derived metadata adds only resource identities and source ranges. The
 frontend has a separate per-machine blob cache bounded to 64 resources and
-40 MiB, with de-duplicated reads, pinned visible resources, and URL cleanup on
-transport closure. Its keys include the content revision and variant. An assembled
+40 MiB. Concurrent readers share the same request. URLs are revoked when the
+last mounted reader releases them or the transport closes. A read failure is
+remembered for 30 seconds across overlapping pages, with an immediate manual
+retry. Keys include the content revision and variant. An assembled
 tool image has a `source_event_key` pointing to the exact result record owning
 its bytes. The viewer keeps generation and absolute source positions consistent
 across history pagination; older raw output records remain independently readable.

@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 use tokn_session_core::{AgentEvent, Provider, ToolKind};
-use tokn_session_opencode::{OpenCodeSessionCache, OpenCodeSessionSource};
+use tokn_session_opencode::{OpenCodeCompactCache, OpenCodeSessionSource};
 use tokn_session_zcode::ZCodeSessionSource;
 
 fn fixture_database() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -48,10 +48,10 @@ fn soft_deleted_sessions_disappear_from_zcode_catalog_and_exact_reads() {
   let source = ZCodeSessionSource::new(Some(database.clone()));
   let stale_header = source.session_header_exact("sess_zcode").unwrap();
   let shared_source = OpenCodeSessionSource::for_zcode(Some(database.clone()));
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   assert!(
     shared_source
-      .load_session_records_cached_exact("sess_zcode", false, &mut cache)
+      .load_session_records_compact_exact("sess_zcode", false, &mut cache)
       .is_ok()
   );
   let connection = Connection::open(&database).unwrap();
@@ -70,11 +70,19 @@ fn soft_deleted_sessions_disappear_from_zcode_catalog_and_exact_reads() {
   assert_eq!(source.list_session_relations().unwrap().len(), 1);
   assert!(source.session_header_exact("sess_zcode").is_err());
   assert!(source.hydrate_session_header(stale_header).is_err());
-  assert!(source.load_session_exact("sess_zcode").is_err());
-  assert!(source.load_session("sess_z").is_err());
+  assert!(source.load_session_records_exact("sess_zcode", false).is_err());
+  assert!(
+    tokn_session_core::select_session(
+      Provider::ZCode,
+      &source.list_session_relations().unwrap(),
+      "sess_z",
+      |s| &s.id
+    )
+    .is_err()
+  );
   assert!(
     shared_source
-      .load_session_records_cached_exact("sess_zcode", false, &mut cache)
+      .load_session_records_compact_exact("sess_zcode", false, &mut cache)
       .is_err()
   );
   assert!(
@@ -98,41 +106,42 @@ fn lists_relationships_and_normalizes_zcode_events() {
   assert_eq!(child.parent_session_id.as_deref(), Some("sess_zcode"));
   assert_eq!(child.path, database);
 
+  let relations = source.list_session_relations().unwrap();
+  let selected = tokn_session_core::select_session(Provider::ZCode, &relations, "sess_z", |s| &s.id).unwrap();
   let loaded = source
-    .load_session("sess_z")
+    .load_session_records_exact(&selected.id, false)
     .expect("unique session prefix should load");
   assert_eq!(loaded.reference.id, "sess_zcode");
   assert_eq!(loaded.reference.title.as_deref(), Some("ZCode fixture"));
   assert_eq!(loaded.reference.message_count, 3);
   assert!(
     loaded
-      .events
-      .iter()
+      .observations()
       .all(|event| event_provider(event) == Provider::ZCode)
   );
 
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::Message(message) if message.text == "inspect this project" && !event.is_hidden())
   }));
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::Message(message) if message.text == "model-only reminder" && event.is_hidden())
   }));
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::Reasoning(reasoning) if reasoning.signature.as_deref() == Some("sig_fixture"))
   }));
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::ToolCall(tool)
       if tool.tool_name.as_deref() == Some("Bash") && tool.tool_kind == ToolKind::Shell)
   }));
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::Usage(usage)
       if usage.input_tokens == 15 && usage.output_tokens == 6 && usage.total_tokens == Some(23))
   }));
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::ProviderChanged(change)
       if change.thinking_level.as_deref() == Some("high") && change.native_id.as_deref() == Some("entry_model"))
   }));
-  assert!(loaded.events.iter().any(|event| {
+  assert!(loaded.observations().any(|event| {
     matches!(event, AgentEvent::Unknown(unknown)
       if unknown.native_type.as_deref() == Some("runtime/future_entry")
         && unknown.native.as_ref().and_then(|native| native.pointer("/data/answer")) == Some(&serde_json::json!(42)))
@@ -188,11 +197,10 @@ fn shared_error_normalization_preserves_zcode_identity_and_native_records() {
   }
   drop(connection);
   let loaded = ZCodeSessionSource::new(Some(database))
-    .load_session_exact("sess_zcode")
+    .load_session_records_exact("sess_zcode", false)
     .unwrap();
   let errors: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| match event {
       AgentEvent::Error(error) => Some(error),
       _ => None,
@@ -205,8 +213,7 @@ fn shared_error_normalization_preserves_zcode_identity_and_native_records() {
     assert_eq!(error.native.as_ref(), Some(native));
   }
   let diagnostics: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| match event {
       AgentEvent::Metadata(diagnostic) if diagnostic.native_type == "message.error" => Some(diagnostic),
       _ => None,

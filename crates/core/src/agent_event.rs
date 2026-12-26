@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
   SessionStarted(SessionStarted),
@@ -23,8 +23,19 @@ pub enum AgentEvent {
 }
 
 impl AgentEvent {
+  /// Hidden observations and redacted reasoning cannot expose native details.
+  pub fn allows_native_detail(&self) -> bool {
+    !self.is_hidden() && !matches!(self, Self::Reasoning(r) if r.redacted == Some(true))
+  }
+
+  /// A completed final reply closes the active turn and its pending questions.
+  pub fn is_final_reply(&self) -> bool {
+    matches!(self, Self::Message(m) if m.role == Role::Assistant
+      && m.delivery == MessageDelivery::Final && m.phase == Phase::Finished && !self.is_hidden())
+  }
+
   /// A provider-recorded assistant response cancellation. Diagnostic text is
-  /// never evidence: only the native discriminator of supported providers is.
+  /// ignored. Only the native discriminator identifies a cancellation.
   /// Unsuccessful tool results do not terminate the containing response.
   pub fn is_response_cancelled(&self) -> bool {
     let Self::Metadata(event) = self else {
@@ -97,7 +108,7 @@ fn zcode_error_is_hidden(native: &Value) -> bool {
     || native.pointer("/data/semantics/uiVisibility").and_then(Value::as_str) == Some("hidden")
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct SessionStarted {
   pub provider: Provider,
   pub session_id: String,
@@ -105,7 +116,7 @@ pub struct SessionStarted {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct ProviderChanged {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -119,7 +130,7 @@ pub struct ProviderChanged {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct SessionSettingsApplied {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -138,8 +149,9 @@ pub struct SessionSettingsApplied {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct MessageEvent {
+  pub text_update: TextUpdate,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provenance: Option<MessageProvenance>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,7 +185,7 @@ impl MessageEvent {
 }
 
 /// A recorded request for user input, not evidence that input is still pending.
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct QuestionRequestEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -188,7 +200,7 @@ pub struct QuestionRequestEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct UserQuestion {
   pub id: Option<String>,
   pub header: Option<String>,
@@ -198,14 +210,14 @@ pub struct UserQuestion {
   pub is_secret: bool,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct UserQuestionOption {
   pub label: String,
   pub description: Option<String>,
 }
 
 /// Provider-recorded answers correlated by request and question IDs.
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct QuestionReplyEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -216,7 +228,7 @@ pub struct QuestionReplyEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct UserQuestionReply {
   pub question_id: String,
   pub question: Option<String>,
@@ -224,8 +236,9 @@ pub struct UserQuestionReply {
   pub answers: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct ReasoningEvent {
+  pub text_update: TextUpdate,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provenance: Option<MessageProvenance>,
   pub provider: Provider,
@@ -245,7 +258,7 @@ pub struct ReasoningEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct GoalUpdated {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -254,7 +267,7 @@ pub struct GoalUpdated {
   pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct AgentActivity {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -273,14 +286,14 @@ pub struct AgentActivity {
 
 /// Readable inter-agent delivery content, separate from ordinary assistant replies.
 /// Opaque provider content remains available only in the activity's native payload.
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct AgentCommunication {
   pub text: Option<String>,
   pub has_encrypted_content: bool,
   pub trigger_turn: Option<bool>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ToolCallEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -330,7 +343,7 @@ impl ToolCallEvent {
   }
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct ErrorEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -343,7 +356,7 @@ pub struct ErrorEvent {
 }
 
 /// Provider-native attribution and surface edits, not extra conversation text.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MessageProvenance {
   pub source: Value,
   /// Explicit provider visibility; absent means visible. JSONL retains content.
@@ -357,7 +370,7 @@ pub struct MessageProvenance {
   pub source_event_seqs: Option<Vec<u64>>,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct LifecycleEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -371,14 +384,14 @@ pub struct LifecycleEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleScope {
   Turn,
   Step,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleOutcome {
   Completed,
@@ -398,7 +411,7 @@ pub enum UsageKind {
   SessionSnapshot,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct UsageEvent {
   pub kind: UsageKind,
   pub provider: Provider,
@@ -424,7 +437,7 @@ pub struct UsageEvent {
 
 /// Recognized non-conversation records. Unknown is reserved for unsupported or
 /// malformed shapes; metadata must only be emitted after shape validation.
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct MetadataEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -435,7 +448,7 @@ pub struct MetadataEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataKind {
   Session,
@@ -446,7 +459,7 @@ pub enum MetadataKind {
   Stream,
 }
 
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
 pub struct UnknownEvent {
   pub provider: Provider,
   pub session_id: Option<String>,
@@ -455,12 +468,11 @@ pub struct UnknownEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
-  Dsh,
-  Pi,
   Codex,
+  Pi,
   #[serde(rename = "opencode")]
   OpenCode,
   #[serde(rename = "zcode")]
@@ -469,6 +481,33 @@ pub enum Provider {
   Grok,
   #[serde(rename = "workbuddy")]
   WorkBuddy,
+  Dsh,
+}
+
+impl Provider {
+  pub const ALL: [Self; 8] = [
+    Self::Codex,
+    Self::Pi,
+    Self::OpenCode,
+    Self::ZCode,
+    Self::Qoder,
+    Self::Grok,
+    Self::WorkBuddy,
+    Self::Dsh,
+  ];
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Codex => "codex",
+      Self::Pi => "pi",
+      Self::OpenCode => "opencode",
+      Self::ZCode => "zcode",
+      Self::Qoder => "qoder",
+      Self::Grok => "grok",
+      Self::WorkBuddy => "workbuddy",
+      Self::Dsh => "dsh",
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -498,6 +537,15 @@ pub enum Phase {
   Delta,
   Updated,
   Finished,
+}
+
+/// How this observation changes the text of its logical content block.
+/// A provider can report an unfinished phase with a complete text snapshot.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextUpdate {
+  Append,
+  Snapshot,
 }
 
 /// The role of one provider record within a logical tool operation.
@@ -654,7 +702,7 @@ pub fn tool_summary_for_kind_io(kind: ToolKind, input: Option<&Value>, output: O
     ToolKind::Shell => Some(ToolSummary::Shell {
       command: input.and_then(shell_command_from_value),
       cwd: input.and_then(|input| string_field(input, "cwd").or_else(|| string_field(input, "workdir"))),
-      exit_code: output.and_then(output_exit_code),
+      exit_code: output.and_then(tool_output_exit_code),
     }),
     ToolKind::Terminal => Some(ToolSummary::Terminal {
       session_id: input.and_then(terminal_session_id),
@@ -724,14 +772,16 @@ pub fn shell_command_from_value(value: &Value) -> Option<String> {
     .or_else(|| string_array_field(value, "command").map(|parts| parts.join(" ")))
 }
 
-fn output_exit_code(value: &Value) -> Option<i64> {
+/// Shell exit code used for summaries, including providers that wrap a
+/// result in a nested details object.
+pub fn tool_output_exit_code(value: &Value) -> Option<i64> {
   value
     .get("metadata")
     .and_then(|metadata| metadata.get("exit"))
     .and_then(Value::as_i64)
     .or_else(|| value.get("exit_code").and_then(Value::as_i64))
     .or_else(|| value.get("exitCode").and_then(Value::as_i64))
-    .or_else(|| value.get("details").and_then(output_exit_code))
+    .or_else(|| value.get("details").and_then(tool_output_exit_code))
 }
 
 fn terminal_session_id(value: &Value) -> Option<String> {
@@ -973,6 +1023,7 @@ mod tests {
   #[test]
   fn redacted_reasoning_remains_visible() {
     let event = AgentEvent::Reasoning(ReasoningEvent {
+      text_update: crate::TextUpdate::Snapshot,
       provenance: None,
       provider: Provider::Pi,
       session_id: Some("session-1".to_string()),

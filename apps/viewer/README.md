@@ -13,31 +13,34 @@ components, session caches and interaction UI with desktop. Standalone native
 mobile targets are removed. See [the Apell applet](../../docs/viewer-apell.md) for
 packaging, host prerequisites and verification.
 
-## Relay lifetime and data modes
+## Reading a session
 
-By default the viewer uses **Automatic Relay**. Indexed Automatic and Local
-modes share authoritative source readers in `viewer-core` and native file watches;
-there is no second child parsing the same session append. Polling recovers missed
-notifications. Development and packaged builds need no separate Relay install.
+The [Rust engine](../../crates/session-engine/README.md) assembles messages,
+tools, turns and activity on the host. The Viewer opens recent turns
+and pages automatically in either direction. Adjacent pages overlap to
+keep the current row in place while each tab follows live status. Use a
+matching Viewer protocol 7 host.
 
-The Relay panel offers Automatic, External, and Local modes. Automatic supports
-optional native Inspector records (off by default). External connects to an
-independently configured `tokn-viewer-api snapshot` endpoint; its processes are
-never terminated by the viewer. All six providers use the same provider-root
-environment overrides as local reads.
+[sessionReplica.ts](src/lib/sessionReplica.ts) applies a complete update to
+persistent item and order maps. It verifies the generation, predecessor,
+references and order edits before publishing a view. A gap requires a new
+snapshot. [sessionSubscriptions.ts](src/lib/sessionSubscriptions.ts) retains
+unchanged cards and clears details when their source changes. See the
+[delivery contract](../../docs/viewer-session-updates.md).
 
-Conversations receive updates at final, steps, details, or all level.
-The opened session receives all retained source events and display details;
-recent inactive sessions receive final updates.
-The frontend retains eight recent session displays, renders cached content on
-reopening, and catches up through revisioned snapshots/changes. Tool and Inspector details
-come from the active all-level replica. See
-[session update delivery](../../docs/viewer-session-updates.md).
+## Reading modes
 
-Settings persist in app-config `relay.json`; legacy enabled connections keep
-their external endpoint, and explicit disabled settings remain Local. Missing
-settings default to Automatic. External snapshots retain last-good content while
-reconnecting. Unindexed embeddings still support the managed-stdio Relay child.
+**Automatic** uses the host's embedded session service and per-source
+watchers. Polling recovers missed writes. Enable native Inspector records
+only when needed. **External** connects to a separately started
+`tokn-viewer-api snapshot` endpoint. The embedded service continues to
+handle providers the endpoint does not offer.
+
+The host applies the requested detail level and scope before delivery.
+The active session can request work members or details on demand.
+Subscriptions and resources follow the same revision as the displayed
+items. Changing the reading position does not expand the live follower.
+Last-good content stays visible during reconnects.
 
 ## Tools on this computer
 
@@ -70,11 +73,19 @@ pnpm tauri dev
 The WASM bindings CLI version must match `wasm-bindgen` in `Cargo.lock`.
 The development commands generate the Hub WASM bindings before starting Vite.
 
+Run `pnpm run bench:session` here to compare a full refresh and a single
+changed reply on a retained timeline. See [Viewer measurements](../../docs/viewer-performance.md#viewer-update-cost)
+for the fixture, checks and timing boundaries.
+
 `pnpm run dev:web` builds and starts the API, starts Vite with HMR, and prints
 a `#token=…` login link. Open it to connect automatically; the browser removes
 the token from the address bar before rendering. Ctrl-C stops both processes.
 Set `TOKN_VIEWER_DEV_PORT` if port 1437 is occupied. The launcher uses a free
 loopback API port and requires no frontend build.
+
+Use [the Firefox session profiler](../../docs/viewer-performance.md#profile-a-session-end-to-end)
+to measure a release host and the production UI together. It can replay a
+saved JSONL tail on an isolated copy and time history, work and Inspector reads.
 
 To explore a mock Codex rollout, run `pnpm run demo:session` from `apps/viewer`
 and open the printed link. Select **Fix whitespace tokenization**. Its three
@@ -299,96 +310,82 @@ Provider storage is resolved as follows:
 - DSH: `$DSH_HOME/sessions`, then the platform home directory's `.dsh/sessions`
   folder.
 
-For providers using local history, the app commits a stable provider-header catalog to its shared index at
-`~/.tokn/sessions/index.sqlite`, then uses only that durable index for sidebar,
-search, and subagent-tree requests. Provider reads at startup belong to the
-background cataloger, not those UI requests. It then backfills event-derived
-attention and any body-derived title/preview metadata in bounded, newest-first
-batches. Codex and Pi JSONL rollouts update from native filesystem
-notifications; ordinary writes inspect only the changed source. OpenCode,
-ZCode, WorkBuddy, and DSH retain a ten-second provider-local catalog cadence,
-while an all-provider catalog runs only at startup, on recovery, on explicit
-Retry, and as a five-minute safety sweep. While body work is pending, a
-body-only pass runs every second without rediscovering a provider catalog. If
-active source membership changes during a catalog pass, the previous catalog
-remains visible and the app quietly retries; mutable titles, previews, and
-modification times do not become false provider-read errors. A
-row has no dot until its body has finished
-backfilling, except that a relocated row retains an already-unread dot while
-its new path is validated. Sessions first discovered after a provider catalog
-exists can become unread only after that body confirmation finds a new unhidden
-user message or final assistant reply. A dot on a collapsed parent can represent
-unread activity in a known subagent. The open timeline refreshes after successful
-body updates, including progress that does not qualify as unread activity.
-The composer uses the owning runtime; the viewer never edits provider session
-files directly.
+On a first run, the inbox shows available sessions while the host checks
+the remaining files. Codex can use its recent thread list to find the first
+rows before directory enumeration finishes. When that list is absent, Codex
+and Pi start with recently modified files. Each row can open as soon as its
+header is verified. Titles, projects, activity and reply previews fill in
+as the host confirms them. The progress display distinguishes files checked
+from sessions available. Subsequent launches can use the saved index immediately.
 
 ## Architecture
 
-React owns the presentation and calls a small set of typed Tauri commands. The
-Rust backend invokes the workspace's `client`, `core`, and `render` crates
-directly for local providers; Relay-backed providers use received snapshots.
-It does not parse CLI output. Provider histories normalize to `AgentEvent`
-before source-neutral, snake-case DTOs
-cross the IPC boundary. Source errors remain isolated so one unavailable
-provider does not hide sessions from the others.
+React uses typed requests to the local host or remote Relay. Provider records
+normalize to `AgentEvent` before the session engine builds the logical items.
+An unavailable source cannot hide sessions from other providers.
 
-Local session discovery starts with provider headers in the background and
-deliberately does not compute message or event counts. A complete header
-catalog is committed promptly to the shared SQLite sidebar index at
-`~/.tokn/sessions/index.sqlite`; sidebar, search, and tree queries are strictly
-index-only. Before a provider's complete-catalog sentinel exists, its rows are
-reported as indexing rather than read directly from that provider. The separate
-body pass backfills attention and missing title/preview metadata in bounded
-newest-first batches; the one-second pending worker reads only those selected
-bodies. The all-provider catalog is a recovery safety sweep, while unwatched
-providers are discovered on their independent ten-second cadence. The
-index retains opaque source checkpoints, session identity/paths, bounded
-title/preview/cwd/timestamp/relationship metadata, and unread revisions, but
-never event records, native payloads, reasoning, tool I/O, or full message
-bodies. Header-only metadata changes update the index without a body replay.
-Catalog and body replacements are staged with optimistic source-cursor checks:
-a body result must still match the catalog snapshot before it can apply.
-Checkpoints include an index-owned mutation generation as well as the
-provider-owned cursor, so a same-cursor metadata update cannot be overwritten
-by a second viewer. The inbox uses catalog metadata. Selecting a session opens its history. Codex can
-also
-read title metadata from its optional private `state_5.sqlite` in read-only
-mode; rows are correlated by both thread id and rollout path, and incompatible
-or unavailable private state fails softly. Known Codex subagents intentionally
-ignore title and preview fields inherited from their parent in that private
-state; their agent nickname, role, or path becomes the row label instead. The
-selected session's normalized
-event count arrives with its first event page. Root, direct-subagent, and event
-responses are listed in bounded pages. Direct-subagent pages resolve edges only
-within one provider, canonicalize duplicate provider IDs by newest provider
-timestamp (then path), and keep missing-parent or cyclic records visible rather
-than hiding them.
+Sidebar, search and subagent requests use the shared SQLite index at
+`~/.tokn/sessions/index.sqlite`. Discovery reads headers in the background.
+On an empty file index, small batches add verified paths under a provisional
+marker. Interrupted scans leave those rows available. A full reconciliation
+checks moves, removals and duplicate identities. While this runs, the Viewer
+offers reading and following. Controls appear after verification without
+reopening the conversation. Existing sessions discovered
+during setup start with a silent unread baseline.
 
-The index keeps source identity normalized in `sources`. Its read-only
-`indexed_sessions` SQLite view joins `provider` and `source_key` onto every
-session row for diagnostics without duplicating those fields in storage.
-Conversational Markdown previews are capped before IPC,
-tool-card fields are also capped, and full event detail is loaded only when
-requested. Inline tool output keeps at most 64 KiB using a head-and-tail preview;
-the full normalized and native inspector representations retain their separate
-512 KiB limits. The backend keeps at most one normalized session snapshot and
-reuses it across page and inspector requests while the source revision is
-unchanged; OpenCode and ZCode revision checks include their SQLite WAL
-sidecars.
-The independent durable index checkpoint uses the database and WAL but excludes
-the reader-writable SHM file. The current provider readers may still load an
-entire selected session before producing an event page, so paging does not yet
-bound parser memory for very large histories.
-Trajectory items are a viewer presentation projection over that normalized
-timeline: user prompts, final assistant replies, their terminal bookkeeping,
-and hidden-event boundaries remain outside the item, while intermediate
-assistant progress is folded into it. The item's inner rows are loaded only
-after expansion. Their page is bounded separately from the outer conversation
-page, so a long turn cannot make initial timeline loading unbounded.
-Each normalized and provider-native inspector representation is capped at 512
-KiB before IPC. Oversized values become structured JSON truncation placeholders;
-an uncapped export path is future work.
+Codex reads optional titles from `state_5.sqlite` in read-only mode. Each hint
+must match both the thread ID and the rollout path. Missing or incompatible
+state falls back to rollout headers. Subagents use their own nickname, role
+or path because Desktop can copy their parent's title and preview.
+
+The host checks a few small recent files for activity while discovery runs.
+One worker drains ready details continuously. Opening a session uses an
+independent history reader and moves its pending details to the front.
+Changed files follow, then recent history. After three priority reads the
+worker gives ordinary history a turn. It finishes the current read before
+handling a watcher wake. The 150 ms progress limit applies only to UI updates.
+
+In notifications, a provider moves from **Queued** to **Loading details**
+when its first read starts. That state lasts across commits and short file
+checks. **Waiting for files** means the remaining files need to settle.
+After the first scan, new visible replies can become unread
+once activity is confirmed. An unread session keeps its state during a move.
+
+Native filesystem notifications target changed Codex and Pi files. New
+JSONL files under a verified root can join the index immediately when both
+the path and session identity are new. Moves and ambiguous identities still
+require a full scan. Activity readers retain recently written files while
+the worker processes older sessions. Providers
+without file notifications refresh every ten seconds. Startup, recovery,
+explicit Retry and a five-minute safety sweep check all providers. A source
+cursor and an index generation guard each replacement against concurrent
+writers. The index keeps identity, bounded presentation fields, relationships
+and attention revisions. Full messages, event records, reasoning and tool
+payloads stay out of it. The composer sends requests to the owning runtime.
+
+Root, direct-subagent and event responses use bounded pages. Subagent edges
+stay within one provider. Duplicate IDs use the newest provider timestamp,
+then path. Missing parents and cycles leave the affected rows visible.
+
+The read-only `indexed_sessions` SQLite view joins `provider` and `source_key`
+from `sources` onto every session row for diagnostics. OpenCode and ZCode
+revision checks include the SQLite WAL. The durable checkpoint excludes the
+reader-writable SHM file.
+
+Each tab has its own [reading window](../../docs/viewer-session-cache.md#history-windows).
+Scrolling in either direction keeps an overlapping page to anchor the text.
+For Codex and Pi, the selected reader can also retain the live end and the
+previous window and prepare one page in the scroll direction. Each optional
+window has a 4 MiB display budget. Long executions, linked histories and
+sources without checkpoints can still require large reads.
+
+The Viewer folds intermediate work into a trajectory item. User prompts,
+final replies, terminal bookkeeping and hidden-event boundaries stay separate.
+Expanding work loads its own bounded page. The host limits Markdown and tool
+previews before IPC. Inline tool output keeps up to 64 KiB from the beginning
+and end. Inspector fetches details on demand, with separate 512 KiB limits
+for the normalized and native representations. Oversized values become
+structured JSON truncation placeholders.
 
 Usage-card counters cross IPC as decimal strings so every Rust `u64` remains
 exact in the JavaScript renderer. Reasoning-card summaries contain only safe

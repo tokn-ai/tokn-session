@@ -5,7 +5,8 @@
 //! keeps the normalized stream append-only while giving historical and live
 //! consumers one safe, incrementally updated logical operation.
 
-use std::collections::HashMap;
+use imbl::{HashMap, Vector};
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -175,9 +176,9 @@ enum ActiveMatch {
 /// refuses to choose between overlapping invocations that reused the same
 /// scoped call ID. This favors an extra standalone operation over incorrectly
 /// attaching a result to the wrong invocation.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ToolOperationAssembler {
-  operations: Vec<ToolOperation>,
+  operations: Vector<Arc<ToolOperation>>,
   active: HashMap<ToolCorrelationKey, Vec<usize>>,
   next_occurrence: HashMap<ToolCorrelationKey, u64>,
 }
@@ -235,12 +236,12 @@ impl ToolOperationAssembler {
     }
   }
 
-  pub fn operations(&self) -> &[ToolOperation] {
+  pub fn operations(&self) -> &Vector<Arc<ToolOperation>> {
     &self.operations
   }
 
   pub fn into_operations(self) -> Vec<ToolOperation> {
-    self.operations
+    self.operations.into_iter().map(Arc::unwrap_or_clone).collect()
   }
 
   fn active_match(&self, key: &ToolCorrelationKey) -> ActiveMatch {
@@ -301,12 +302,12 @@ impl ToolOperationAssembler {
     refresh_summary(&mut operation);
 
     let index = self.operations.len();
-    self.operations.push(operation);
+    self.operations.push_back(Arc::new(operation));
     index
   }
 
   fn update_operation(&mut self, operation_index: usize, source_event_index: usize, event: &ToolCallEvent) {
-    let operation = &mut self.operations[operation_index];
+    let operation = Arc::make_mut(&mut self.operations[operation_index]);
     operation.source_event_indices.push(source_event_index);
     operation
       .source_event_keys
@@ -683,7 +684,7 @@ mod tests {
       ["replacement", "second"]
     );
     assert!(operation.images.iter().all(|image| image.source_event_index == 3));
-    let serialized = serde_json::to_value(operation).unwrap();
+    let serialized = serde_json::to_value(operation.as_ref()).unwrap();
     assert_eq!(serialized["images"][0]["source_event_index"], 3);
     assert_eq!(serialized["images"][0]["image_id"], "replacement");
     assert!(
@@ -700,7 +701,7 @@ mod tests {
       "an explicit output without images clears earlier attachments"
     );
     assert!(
-      serde_json::to_value(&assembler.operations()[0])
+      serde_json::to_value(assembler.operations()[0].as_ref())
         .unwrap()
         .get("images")
         .is_none()

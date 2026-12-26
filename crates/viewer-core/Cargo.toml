@@ -9,6 +9,10 @@ readme = "README.md"
 license.workspace = true
 
 [dependencies]
+tokn-session-source.workspace = true
+tokn-session-service.workspace = true
+imbl.workspace = true
+tokn-session-engine.workspace = true
 tokn-interaction-core.workspace = true
 tokn-grok-protocol.workspace = true
 tokn-pi-adapter.workspace = true
@@ -24,7 +28,7 @@ tokn-dsh-adapter.workspace = true
 url = "2"
 chrono.workspace = true
 dirs.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 jsonc-parser = { version = "0.33.0", features = ["cst"] }
 sha2 = "0.10"
@@ -36,7 +40,6 @@ tempfile = "3"
 uuid = { version = "1", features = ["serde", "v4"] }
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tokn-session-relay.workspace = true
 tokn-session-codex.workspace = true
 tokn-session-opencode.workspace = true
 tokn-session-zcode.workspace = true
@@ -52,16 +55,11 @@ tokn-session-pi.workspace = true
 tokn-session-dsh.workspace = true
 tokn-session-workbuddy.workspace = true
 
-# Keep the viewer scheduler on FSEvents: recursive Kqueue watches would hold
-# one descriptor per historical rollout. Relay retains its Kqueue backend.
-[target.'cfg(target_os = "macos")'.dependencies]
-notify_fsevent = { package = "notify", version = "7.0.0" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-notify.workspace = true
 
 [dev-dependencies]
+tokn-session-service = { workspace = true, features = ["test-support"] }
 futures-util = "0.3"
 tokio-tungstenite = "0.26"
 tokio = { workspace = true, features = ["test-util"] }

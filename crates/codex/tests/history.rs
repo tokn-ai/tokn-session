@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokn_session_codex::{CodexHistoryReader, CodexSessionSource};
-use tokn_session_core::{AgentEvent, LoadedSessionRecords, SessionHistoryStatus};
+use tokn_session_core::{AgentEvent, SessionHistoryStatus, SessionRecords};
 
 fn meta(id: &str, ordinal: u64, base: Option<Value>) -> Value {
   json!({"type":"session_meta","ordinal":ordinal,"payload":{
@@ -36,11 +36,11 @@ fn base(id: &str, rows: &[Value]) -> Value {
     "end_byte_offset":rows.iter().map(|row| format!("{row}\n").len() as u64).sum::<u64>()})
 }
 
-fn load(source: &CodexSessionSource, path: &Path) -> LoadedSessionRecords {
+fn load(source: &CodexSessionSource, path: &Path) -> SessionRecords {
   source.load_session_records_path(path, true, 1024 * 1024).unwrap()
 }
 
-fn texts(loaded: &LoadedSessionRecords) -> Vec<String> {
+fn texts(loaded: &SessionRecords) -> Vec<String> {
   loaded
     .records
     .iter()
@@ -96,7 +96,7 @@ fn malformed_history_extensions_fail_closed_and_recover_after_header_repair() {
     );
     assert!(
       source
-        .load_session_path(&path)
+        .load_session_records_path(&path, false, 128 * 1024 * 1024)
         .unwrap_err()
         .contains("invalid Codex history metadata")
     );
@@ -405,10 +405,9 @@ fn same_thread_continuation_keeps_prefix_excludes_rolled_back_suffix_and_appends
   );
   assert_eq!(
     source
-      .load_session_path(&current)
+      .load_session_records_path(&current, false, 128 * 1024 * 1024)
       .unwrap()
-      .events
-      .iter()
+      .observations()
       .filter(|event| matches!(event, AgentEvent::Message(_)))
       .count(),
     3

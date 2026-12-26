@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionSummary } from "./types";
 import {
   findKnownSession,
+  isVisiblePrompt,
   formatRecordedDuration,
   groupSessions,
   knownSessionAncestors,
@@ -37,9 +38,6 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     agent_nickname: null,
     agent_role: null,
     child_count: 0,
-    message_count: null,
-    event_count: null,
-    history_status: null,
     has_unread: false,
     ...overrides,
   };
@@ -75,6 +73,14 @@ describe("session identity", () => {
       .toBe("Build the viewer");
     expect(sessionDisplayTitle(session({ title: "  ", preview: "\n\t" })))
       .toBe("Untitled session");
+  });
+
+  it("distinguishes early sessions with the same time prefix until a title arrives", () => {
+    const early = session({ title: null, preview: null, discovery_pending: true, session_id: "abcdef0123456789" });
+    expect(sessionDisplayTitle(early)).toBe("Session abcde…3456789");
+    expect(sessionDisplayTitle({ ...early, session_id: "abcdef0123456780" })).toBe("Session abcde…3456780");
+    expect(sessionDisplayTitle({ ...early, title: "Review" })).toBe("Review");
+    expect(sessionDisplayTitle({ ...early, discovery_pending: false })).toBe("Untitled session");
   });
 
   it("uses an agent label for an otherwise untitled child", () => {
@@ -132,4 +138,11 @@ describe("session identity", () => {
     expect(preserveSessionSelection("codex:child")).toBe("codex:child");
     expect(preserveSessionSelection(null)).toBeNull();
   });
+});
+
+it("navigates to the first visible block of each user prompt", () => {
+  const block = { type: "message", role: "user", is_hidden: false } as const;
+  expect(isVisiblePrompt(block)).toBe(true);
+  expect(isVisiblePrompt({ ...block, prompt_continuation: true })).toBe(false);
+  expect(isVisiblePrompt({ ...block, is_hidden: true })).toBe(false);
 });

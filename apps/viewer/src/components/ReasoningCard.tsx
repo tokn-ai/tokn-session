@@ -1,19 +1,19 @@
 import { useState } from "react";
-import type { EventDetail, EventSummary } from "../lib/types";
+import type { EventDetail, TimelineItem } from "../lib/types";
 import { readableEventContent } from "../lib/state";
 import type { TechnicalCardHeading } from "./CardPresentation";
 import { MarkdownContent } from "./MarkdownContent";
 import { DetailRefreshError } from "./DetailRefreshError";
 
 interface ReasoningCardProps {
-  event: EventSummary;
+  event: TimelineItem;
   detail: EventDetail | null;
   error: string | null;
   is_loading: boolean;
   on_retry: () => void;
 }
 
-function opaqueReasoningLabel(event: EventSummary): string {
+function opaqueReasoningLabel(event: TimelineItem): string {
   if (event.reasoning?.is_redacted) {
     return "Redacted content";
   }
@@ -23,7 +23,7 @@ function opaqueReasoningLabel(event: EventSummary): string {
   return "Opaque metadata";
 }
 
-export function reasoningHeading(event: EventSummary): TechnicalCardHeading {
+export function reasoningHeading(event: TimelineItem): TechnicalCardHeading {
   const reasoning = event.reasoning;
   const preview = reasoning?.preview?.trim();
   const hasReadableContent = reasoning?.has_summary || reasoning?.has_text;

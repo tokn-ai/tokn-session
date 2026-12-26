@@ -1,10 +1,8 @@
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tokn_session_core::{AgentEvent, CompactionState, MessageImageSource, Phase, Role};
+use tokn_session_core::{AgentEvent, CompactionState, Phase, RecordedImageSource, Role};
 use tokn_session_opencode::{
-  CompactRecord, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionCache, OpenCodeSessionSource,
-  media_reference_hash,
+  CompactRecord, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionSource, media_reference_hash,
 };
 
 const HASH: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
@@ -30,12 +28,12 @@ fn assistant_text(events: &[AgentEvent]) -> Vec<&str> {
 #[test]
 fn full_native_id_takes_precedence_over_longer_prefix_matches() {
   let (_directory, _connection, source) = fixture();
-  assert_eq!(source.load_session("ses_current").unwrap().reference.id, "ses_current");
-  assert_eq!(
-    source.load_session("ses_current_e").unwrap().reference.id,
-    "ses_current_empty"
-  );
-  assert!(source.load_session("ses_curr").unwrap_err().contains("multiple"));
+  let sessions = source.list_session_relations().unwrap();
+  let select =
+    |id: &str| tokn_session_core::select_session(tokn_session_core::Provider::OpenCode, &sessions, id, |s| &s.id);
+  assert_eq!(select("ses_current").unwrap().id, "ses_current");
+  assert_eq!(select("ses_current_e").unwrap().id, "ses_current_empty");
+  assert!(select("ses_curr").unwrap_err().contains("multiple"));
 }
 
 #[test]
@@ -58,7 +56,7 @@ fn current_metadata_and_ordered_parts_keep_native_shapes_and_mixed_inline_tail()
   assert_eq!(native["content"].as_array().unwrap().len(), 6);
   assert_eq!(native["content"][4]["opaque"]["preserved"], true);
   assert!(answer.events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("call_stream") && tool.phase==Phase::Started && tool.input.as_ref().is_some_and(Value::is_string) && tool.output.is_none())));
-  assert!(answer.events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("call_done") && tool.output.as_ref().unwrap()["metadata"]["fixture"]==true && matches!(&tool.images[0].source,MessageImageSource::Unavailable { reference:Some(reference) } if media_reference_hash(reference)==Some(HASH)))));
+  assert!(answer.events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("call_done") && tool.output.as_ref().unwrap()["metadata"]["fixture"]==true && matches!(&tool.images[0].source,RecordedImageSource::Unavailable { reference:Some(reference) } if media_reference_hash(reference)==Some(HASH)))));
   let events: Vec<_> = loaded.records.into_iter().flat_map(|record| record.events).collect();
   assert!(events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("sh_fixture") && tool.phase==Phase::Finished && tool.output.as_ref().unwrap()["output"]=="shell")));
   for state in [
@@ -82,40 +80,34 @@ fn current_metadata_and_ordered_parts_keep_native_shapes_and_mixed_inline_tail()
   connection.execute("insert into session_part values ('msg_assistant','ses_current_empty',99,'text',null,123,123,'{\"type\":\"text\",\"text\":\"foreign part\"}')",[]).unwrap();
   assert!(
     !source
-      .load_session_exact("ses_current")
+      .load_session_records_exact("ses_current", false)
       .unwrap()
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event,AgentEvent::Message(message) if message.text=="foreign part"))
   );
 }
 
 #[test]
-fn incremental_caches_detect_part_edits_and_type_changes_without_message_timestamp_changes() {
+fn incremental_reader_detects_part_edits_and_type_changes_without_message_timestamp_changes() {
   let (_directory, connection, source) = fixture();
-  let mut cache = OpenCodeSessionCache::default();
+  let mut cache = OpenCodeCompactCache::default();
   let first = source
-    .load_session_records_cached_exact("ses_current", true, &mut cache)
+    .load_session_records_compact_exact("ses_current", true, &mut cache)
     .unwrap();
   connection.execute("update session_part set data='{\"type\":\"text\",\"text\":\"Edited\"}' where message_id='msg_assistant' and ordinal=1",[]).unwrap();
   let second = source
-    .load_session_records_cached_exact("ses_current", true, &mut cache)
+    .load_session_records_compact_exact("ses_current", true, &mut cache)
     .unwrap();
   let position = first
     .records
     .iter()
-    .position(|record| record.record_id == "v2:msg_assistant")
+    .position(|record| matches!(record, CompactRecord::Changed(row) if row.record_id == "v2:msg_assistant"))
     .unwrap();
-  assert!(!Arc::ptr_eq(&first.records[position], &second.records[position]));
-  assert!(Arc::ptr_eq(&first.records[1], &second.records[1]));
-  assert_eq!(
-    assistant_text(&second.records[position].events),
-    ["Edited", " inline tail"]
-  );
-  let mut compact = OpenCodeCompactCache::default();
-  source
-    .load_session_records_compact_exact("ses_current", true, &mut compact)
-    .unwrap();
+  let CompactRecord::Changed(answer) = &second.records[position] else {
+    panic!("expected the edited answer");
+  };
+  assert!(matches!(second.records[1], CompactRecord::Reused(1)));
+  assert_eq!(assistant_text(&answer.events), ["Edited", " inline tail"]);
   connection
     .execute(
       "update session_part set type='reasoning' where message_id='msg_assistant' and ordinal=1",
@@ -123,7 +115,7 @@ fn incremental_caches_detect_part_edits_and_type_changes_without_message_timesta
     )
     .unwrap();
   let changed = source
-    .load_session_records_compact_exact("ses_current", true, &mut compact)
+    .load_session_records_compact_exact("ses_current", true, &mut cache)
     .unwrap();
   let CompactRecord::Changed(answer) = &changed.records[position] else {
     panic!("part type is part of the snapshot fingerprint")
@@ -148,10 +140,9 @@ fn legacy_v1_and_current_metadata_coexist_but_duplicate_native_ids_are_ambiguous
   );
   assert!(
     source
-      .load_session_exact("ses_legacy")
+      .load_session_records_exact("ses_legacy", false)
       .unwrap()
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event,AgentEvent::Message(message) if message.text=="legacy prompt"))
   );
   connection
@@ -225,10 +216,10 @@ fn blob_reads_require_exact_owner_sequence_size_and_content_hash() {
       .read_blob_exact("ses_current", "msg_assistant", &reference, 1024)
       .is_err()
   );
-  let mut cache = OpenCodeSessionCache::with_max_source_bytes(16384);
+  let mut cache = OpenCodeCompactCache::with_max_source_bytes(16384);
   assert!(
     source
-      .load_session_records_cached_exact("ses_current", false, &mut cache)
+      .load_session_records_compact_exact("ses_current", false, &mut cache)
       .is_ok(),
     "snapshots must not hydrate blob bodies"
   );
@@ -238,8 +229,8 @@ fn blob_reads_require_exact_owner_sequence_size_and_content_hash() {
 fn inline_user_bytes_and_unknown_current_messages_remain_visible() {
   let (_directory, connection, source) = fixture();
   connection.execute("update session_message set data=?1 where id='msg_user'",[json!({"text":"inline","files":[{"data":"Yg==","mime":"image/png","source":{"type":"inline"}}],"time":{"created":110}}).to_string()]).unwrap();
-  let loaded = source.load_session_exact("ses_current").unwrap();
-  assert!(loaded.events.iter().any(|event| matches!(event,AgentEvent::Message(message) if message.role==Role::User && matches!(&message.images[0].source,MessageImageSource::Base64 { data } if data=="Yg=="))));
+  let loaded = source.load_session_records_exact("ses_current", false).unwrap();
+  assert!(loaded.observations().any(|event| matches!(event,AgentEvent::Message(message) if message.role==Role::User && matches!(&message.images[0].source,RecordedImageSource::Base64 { data } if data=="Yg=="))));
   connection
     .execute(
       "insert into session_message values ('msg_future','ses_current','future',99,200,200,'{\"future\":true}')",
@@ -248,10 +239,9 @@ fn inline_user_bytes_and_unknown_current_messages_remain_visible() {
     .unwrap();
   assert!(
     source
-      .load_session_exact("ses_current")
+      .load_session_records_exact("ses_current", false)
       .unwrap()
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event,AgentEvent::Unknown(event) if event.native.as_ref().unwrap()["future"]==true))
   );
 }

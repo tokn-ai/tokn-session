@@ -42,7 +42,7 @@ const project: RegisteredProject = { project_id: "project", group_key: "/repo", 
 const existing: SessionSummary = {
   session_key: "pi:existing", session_id: "existing", parent_session_id: null, is_subagent: false, provider: "pi", title: "Existing task", preview: "Hello",
   project: "Repo", cwd: "/repo", updated_at_ms: 1, timestamp: null, agent_path: null, agent_nickname: null, agent_role: null,
-  child_count: 0, message_count: null, event_count: null, history_status: null, has_unread: false,
+  child_count: 0, has_unread: false,
 };
 const created: SessionSummary = { ...existing, session_key: "pi:created", session_id: "created", title: "Created task" };
 const workspace = {

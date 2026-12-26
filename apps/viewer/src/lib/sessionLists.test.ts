@@ -7,7 +7,7 @@ import type { CommandInvoker } from "./transport";
 const row = (session_key: string, title = session_key, updated_at_ms = -Number(session_key) || 0): SessionSummary => ({
   session_key, session_id: session_key, parent_session_id: null, is_subagent: false, provider: "codex",
   title, preview: null, cwd: null, project: null, updated_at_ms, timestamp: null, agent_path: null,
-  agent_nickname: null, agent_role: null, child_count: 0, message_count: null, event_count: null, history_status: null, has_unread: false,
+  agent_nickname: null, agent_role: null, child_count: 0, has_unread: false,
 });
 function snapshot(request: OpenSessionListRequest, sessions: SessionSummary[], synced_through = "one"): SessionListUpdate {
   return { subscription_id: request.subscription_id, base_cursor: null, synced_through, sessions: sessions.map(revisionedSession),

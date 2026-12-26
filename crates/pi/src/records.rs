@@ -15,6 +15,7 @@ pub(crate) fn normalize(session_id: Option<String>, native: Value, timestamp: Op
       return vec![unknown(session_id, native, timestamp)];
     };
     return vec![AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: native["content"]
         .as_array()
@@ -25,15 +26,15 @@ pub(crate) fn normalize(session_id: Option<String>, native: Value, timestamp: Op
           if block["type"] != "image" {
             return None;
           }
-          Some(tokn_session_core::MessageImage {
+          Some(tokn_session_core::RecordedImage {
             image_id: format!("image.v1.{index}"),
             mime_type: block["mimeType"].as_str().map(str::to_owned),
             name: None,
             source: block["data"]
               .as_str()
               .filter(|data| !data.is_empty())
-              .map(|data| tokn_session_core::MessageImageSource::Base64 { data: data.into() })
-              .unwrap_or(tokn_session_core::MessageImageSource::Unavailable { reference: None }),
+              .map(|data| tokn_session_core::RecordedImageSource::Base64 { data: data.into() })
+              .unwrap_or(tokn_session_core::RecordedImageSource::Unavailable { reference: None }),
           })
         })
         .collect(),

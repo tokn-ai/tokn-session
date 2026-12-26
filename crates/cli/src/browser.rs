@@ -1,4 +1,6 @@
 mod composer;
+mod reader;
+use reader::Reading;
 
 use std::collections::BTreeSet;
 use std::io::{self, Stdout};
@@ -18,8 +20,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use tokn_session_client::{AgentClient, Source};
-use tokn_session_core::{AgentEvent, LoadedSession, SessionHistoryStatus, SessionRef};
-use tokn_session_render::{EventDisplay, display_event};
+use tokn_session_core::{SessionHeader, SessionHistoryStatus};
+use tokn_session_engine::SessionState;
+use tokn_session_render::{display_event, event_type, item_summary, render_event_pretty};
+use tokn_session_service::local::LocalSession;
+use tokn_session_service::reading::Viewport;
 
 use crate::session_control::{self, ControlKind, ControlOptions};
 use composer::{Composer, ComposerAction};
@@ -30,38 +35,18 @@ pub fn resume(
   selector: Option<String>,
   control: &ControlOptions,
 ) -> Result<(), String> {
-  let load = |selector: &str| AgentClient::load_session(source, session_dir.clone(), selector);
+  let runtime = crate::reading::runtime()?;
   if let Some(selector) = selector {
-    return resume_session(source, control, || load(&selector));
+    let selection = LocalSession::resolve(source, session_dir, &selector)?;
+    let mut reading = Reading::open(&runtime, selection)?;
+    let mut terminal = BrowserTerminal::enter()?;
+    let result = EventBrowser::new(&reading.window.view).run(&mut terminal.terminal, source, control, &mut reading);
+    terminal.leave()?;
+    return result;
   }
-  let sessions = AgentClient::list_sessions(source, session_dir.clone())?;
-  resume_sessions(source, control, sessions, load)
-}
-
-fn resume_session(
-  source: Source,
-  control: &ControlOptions,
-  mut load_session: impl FnMut() -> Result<LoadedSession, String>,
-) -> Result<(), String> {
-  let mut session = load_session()?;
-  ensure_browsable_history(&session)?;
+  let sessions = AgentClient::list_session_headers(source, session_dir.clone())?;
   let mut terminal = BrowserTerminal::enter()?;
-  let result = EventBrowser::new(&session).run(&mut terminal.terminal, source, control, &mut session, load_session);
-  terminal.leave()?;
-  result
-}
-
-fn resume_sessions<F>(
-  source: Source,
-  control: &ControlOptions,
-  sessions: Vec<SessionRef>,
-  mut load_session: F,
-) -> Result<(), String>
-where
-  F: FnMut(&str) -> Result<LoadedSession, String>,
-{
-  let mut terminal = BrowserTerminal::enter()?;
-  let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, control, &mut load_session);
+  let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, control, &runtime, session_dir);
   terminal.leave()?;
   result
 }
@@ -132,7 +117,7 @@ struct EventBrowser {
 }
 
 struct SessionBrowser {
-  sessions: Vec<SessionRef>,
+  sessions: Vec<SessionHeader>,
   selected: usize,
   scroll: usize,
 }
@@ -140,11 +125,11 @@ struct SessionBrowser {
 enum SessionBrowserAction {
   Continue,
   Quit,
-  Open(String),
+  Open(usize),
 }
 
 impl SessionBrowser {
-  fn new(sessions: Vec<SessionRef>) -> Self {
+  fn new(sessions: Vec<SessionHeader>) -> Self {
     Self {
       sessions,
       selected: 0,
@@ -152,16 +137,14 @@ impl SessionBrowser {
     }
   }
 
-  fn run<F>(
+  fn run(
     &mut self,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     source: Source,
     control: &ControlOptions,
-    load_session: &mut F,
-  ) -> Result<(), String>
-  where
-    F: FnMut(&str) -> Result<LoadedSession, String>,
-  {
+    runtime: &tokio::runtime::Runtime,
+    root: Option<PathBuf>,
+  ) -> Result<(), String> {
     loop {
       terminal
         .draw(|frame| self.draw(frame))
@@ -177,10 +160,10 @@ impl SessionBrowser {
       match self.handle_key(key) {
         SessionBrowserAction::Continue => {}
         SessionBrowserAction::Quit => return Ok(()),
-        SessionBrowserAction::Open(id) => {
-          let mut loaded = load_session(&id)?;
-          ensure_browsable_history(&loaded)?;
-          EventBrowser::new(&loaded).run(terminal, source, control, &mut loaded, || load_session(&id))?;
+        SessionBrowserAction::Open(index) => {
+          let selection = LocalSession::selected(source, root.clone(), self.sessions[index].clone())?;
+          let mut reading = Reading::open(runtime, selection)?;
+          EventBrowser::new(&reading.window.view).run(terminal, source, control, &mut reading)?;
         }
       }
     }
@@ -210,7 +193,7 @@ impl SessionBrowser {
       KeyCode::Enter => self
         .sessions
         .get(self.selected)
-        .map(|session| SessionBrowserAction::Open(session.id.clone()))
+        .map(|_| SessionBrowserAction::Open(self.selected))
         .unwrap_or(SessionBrowserAction::Continue),
       KeyCode::Char('j') | KeyCode::Down => {
         self.select_next();
@@ -289,11 +272,17 @@ impl SessionBrowser {
       let session = &self.sessions[index];
       let cursor = if index == self.selected { ">" } else { " " };
       let text = format!(
-        "{cursor} {:04} {:<36} {:<25} {:>6}  {}",
+        "{cursor} {:04} {:<36} {:<25}  {}",
         index + 1,
         truncate(&session.id, 36),
-        truncate(session.timestamp.as_deref().unwrap_or("-"), 25),
-        session.message_count,
+        truncate(
+          session
+            .updated_at
+            .as_deref()
+            .or(session.timestamp.as_deref())
+            .unwrap_or("-"),
+          25
+        ),
         session.cwd.as_deref().unwrap_or("-"),
       );
       if index == self.selected {
@@ -310,14 +299,121 @@ impl SessionBrowser {
 }
 
 impl EventBrowser {
-  fn new(session: &LoadedSession) -> Self {
-    Self {
-      session_id: session.reference.id.clone(),
-      rows: session.events.iter().enumerate().map(EventRow::new).collect(),
+  fn new(view: &Viewport) -> Self {
+    let mut browser = Self {
+      session_id: view.display.reference.id.clone(),
+      rows: Vec::new(),
       selected: 0,
       scroll: 0,
       expanded: BTreeSet::new(),
+    };
+    browser.replace_rows(view, None);
+    browser
+  }
+
+  fn replace_rows(&mut self, view: &Viewport, target: Option<usize>) {
+    self.rows = view
+      .display
+      .events
+      .items()
+      .filter_map(|item| {
+        let position = view.start + item.position;
+        (position >= view.anchor).then(|| EventRow {
+          position,
+          kind: event_type(item.event()),
+          summary: item_summary(&item),
+          detail: String::new(),
+        })
+      })
+      .collect();
+    let last = self.rows.len().saturating_sub(1);
+    self.selected = target
+      .map(|p| self.rows.partition_point(|row| row.position < p).min(last))
+      .unwrap_or(last);
+    self.scroll = self.scroll.min(self.selected);
+    self.expanded.clear();
+  }
+
+  fn update(&mut self, reading: &mut Reading<'_>) -> Result<(), String> {
+    let selected = self
+      .rows
+      .get(self.selected)
+      .filter(|_| self.selected + 1 < self.rows.len())
+      .map(|row| row.position);
+    let Some(update) = reading.update(selected) else {
+      return Ok(());
+    };
+    if update? {
+      self.replace_rows(&reading.window.view, None);
+      return Ok(());
     }
+    let expanded = self
+      .expanded
+      .iter()
+      .filter_map(|&i| self.rows.get(i).map(|row| row.position))
+      .collect::<BTreeSet<_>>();
+    self.replace_rows(&reading.window.view, selected);
+    for index in 0..self.rows.len() {
+      if expanded.contains(&self.rows[index].position) {
+        self.load_detail(&reading.window.view, index)?;
+        self.expanded.insert(index);
+      }
+    }
+    Ok(())
+  }
+
+  fn load_detail(&mut self, view: &Viewport, index: usize) -> Result<(), String> {
+    let Some(row) = self.rows.get_mut(index) else {
+      return Ok(());
+    };
+    let local = row.position - view.start;
+    let events = &view.display.events;
+    let item = events
+      .items_from(local)
+      .next()
+      .filter(|item| item.position == local)
+      .ok_or("This item has changed")?;
+    let mut inspect = view.display.inspect();
+    let mut detail = String::new();
+    if let Some(tool) = item.tool {
+      for &position in &tool.source_event_indices {
+        detail.push_str(&render_event_pretty(inspect.detail_event(position, &events[position])?));
+      }
+    } else if let Some(compaction) = item.compaction {
+      detail = display_event(&tokn_session_core::AgentEvent::Compaction(compaction.event.clone())).detail;
+    } else {
+      detail = display_event(inspect.detail_event(item.anchor, item.event())?).detail;
+    }
+    row.detail = detail;
+    Ok(())
+  }
+
+  fn navigate(&mut self, reading: &mut Reading<'_>, key: KeyEvent) -> Result<bool, String> {
+    let up = matches!(key.code, KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp)
+      || (key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL));
+    let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown)
+      || (key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL));
+    if matches!(key.code, KeyCode::End | KeyCode::Char('G')) {
+      reading.jump()?;
+      self.replace_rows(&reading.window.view, None);
+    } else if up && self.selected == 0 && reading.window.view.has_earlier {
+      let edge = reading.window.view.anchor;
+      reading.earlier()?;
+      self.replace_rows(&reading.window.view, Some(edge));
+      self.selected = self.rows.partition_point(|row| row.position < edge).saturating_sub(1);
+    } else if down && self.selected + 1 >= self.rows.len() && !reading.live() {
+      let target = self.rows.last().map(|row| row.position.saturating_add(1));
+      reading.later()?;
+      self.replace_rows(&reading.window.view, target);
+    } else {
+      if matches!(key.code, KeyCode::Char('l' | 'z' | ' ') | KeyCode::Enter)
+        && self.rows.get(self.selected).is_some_and(|row| row.detail.is_empty())
+      {
+        self.load_detail(&reading.window.view, self.selected)?;
+      }
+      return Ok(self.handle_key(key));
+    }
+    Ok(false)
   }
 
   fn run(
@@ -325,13 +421,15 @@ impl EventBrowser {
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     source: Source,
     control: &ControlOptions,
-    session: &mut LoadedSession,
-    mut load_session: impl FnMut() -> Result<LoadedSession, String>,
+    reading: &mut Reading<'_>,
   ) -> Result<(), String> {
     let mut composer: Option<Composer> = None;
     let mut pending: Option<(Receiver<Result<String, String>>, Composer)> = None;
     let mut status = String::new();
     loop {
+      if let Err(error) = self.update(reading) {
+        status = error
+      }
       let reply = match pending.as_ref().map(|(receiver, _)| receiver.try_recv()) {
         Some(Ok(reply)) => Some(reply),
         Some(Err(TryRecvError::Disconnected)) => Some(Err("Could not confirm the session action".into())),
@@ -341,7 +439,7 @@ impl EventBrowser {
         && let Some((_, draft)) = pending.take()
       {
         status = match reply {
-          Ok(message) => match self.refresh(session, &mut load_session) {
+          Ok(message) => match reading.refresh() {
             Ok(()) => message,
             Err(error) => format!("{message}. Could not refresh history: {error}"),
           },
@@ -356,7 +454,7 @@ impl EventBrowser {
           if let Some(composer) = &composer {
             composer.draw(frame, &status);
           } else {
-            self.draw(frame, source, &status);
+            self.draw(frame, source, &status, reading.live());
           }
         })
         .map_err(|err| format!("failed to draw browser: {err}"))?;
@@ -379,7 +477,7 @@ impl EventBrowser {
               status = error;
               continue;
             }
-            let reference = session.reference.clone();
+            let reference = reading.tail.display.reference.clone();
             let control = control.clone();
             let (sender, receiver) = mpsc::channel();
             match std::thread::Builder::new().spawn(move || {
@@ -409,22 +507,27 @@ impl EventBrowser {
         KeyCode::Char('s') => ControlKind::Steer,
         KeyCode::Char('e') => ControlKind::Edit,
         KeyCode::Char('r') => {
-          status = self.refresh(session, &mut load_session).err().unwrap_or_default();
+          status = match reading.refresh() {
+            Ok(()) => {
+              self.replace_rows(&reading.window.view, None);
+              String::new()
+            }
+            Err(error) => error,
+          };
           continue;
         }
         _ => {
-          if self.handle_key(key) {
-            return Ok(());
+          match self.navigate(reading, key) {
+            Ok(true) => return Ok(()),
+            Ok(false) => status.clear(),
+            Err(error) => status = error,
           }
           continue;
         }
       };
-      let prepared = kind.ensure_supported(source).and_then(|()| {
-        if matches!(kind, ControlKind::Edit) {
-          self.refresh(session, &mut load_session)?;
-        }
-        kind.prepare(session)
-      });
+      let prepared = kind
+        .ensure_supported(source)
+        .and_then(|()| kind.prepare(&reading.control_state()?));
       match prepared {
         Ok((target, text)) => {
           composer = Some(Composer::new(kind, target, text));
@@ -435,35 +538,13 @@ impl EventBrowser {
     }
   }
 
-  fn refresh(
-    &mut self,
-    session: &mut LoadedSession,
-    load_session: &mut impl FnMut() -> Result<LoadedSession, String>,
-  ) -> Result<(), String> {
-    let updated = load_session()?;
-    ensure_browsable_history(&updated)?;
-    if updated.reference.id != session.reference.id || updated.reference.path != session.reference.path {
-      return Err("The saved session selection changed. Reopen the session before continuing.".into());
-    }
-    *session = updated;
-    // Row indices can change after a native edit. Refresh the view when the
-    // durable transcript differs and keep the selected index in range.
-    let rows: Vec<_> = session.events.iter().enumerate().map(EventRow::new).collect();
-    if self.rows != rows {
-      self.rows = rows;
-      self.expanded.clear();
-      self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-      self.scroll = self.scroll.min(self.selected);
-    }
-    Ok(())
-  }
-
-  fn draw(&mut self, frame: &mut ratatui::Frame<'_>, source: Source, status: &str) {
+  fn draw(&mut self, frame: &mut ratatui::Frame<'_>, source: Source, status: &str, live: bool) {
     let area = frame.area();
     let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).split(area);
     let help = format!(
-      "Session {}  {}/{}  j/k move  h/l collapse/expand  Enter toggle  z solo  C collapse all  q quit",
+      "Session {}  {}  {}/{}  j/k move  G latest  Enter toggle  z solo  C collapse all  q quit",
       self.session_id,
+      if live { "latest" } else { "history" },
       self.selected.saturating_add(1),
       self.rows.len()
     );
@@ -498,6 +579,8 @@ impl EventBrowser {
       KeyCode::Char('G') | KeyCode::End => self.select_last(),
       KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => self.page_down(),
       KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.page_up(),
+      KeyCode::PageUp => self.page_up(),
+      KeyCode::PageDown => self.page_down(),
       KeyCode::Char('h') => self.collapse_selected(),
       KeyCode::Char('l') => self.expand_selected(),
       KeyCode::Char('z') => self.solo_selected(),
@@ -605,17 +688,13 @@ impl EventBrowser {
 
 #[derive(PartialEq)]
 struct EventRow {
+  position: usize,
   kind: &'static str,
   summary: String,
   detail: String,
 }
 
 impl EventRow {
-  fn new((index, event): (usize, &AgentEvent)) -> Self {
-    let _ = index;
-    Self::from(display_event(event))
-  }
-
   fn header_line(&self, index: usize, selected: bool, expanded: bool) -> Line<'static> {
     let cursor = if selected { ">" } else { " " };
     let fold = if expanded { "-" } else { "+" };
@@ -641,17 +720,7 @@ impl EventRow {
   }
 }
 
-impl From<EventDisplay> for EventRow {
-  fn from(display: EventDisplay) -> Self {
-    Self {
-      kind: display.kind,
-      summary: display.summary,
-      detail: display.detail,
-    }
-  }
-}
-
-fn ensure_browsable_history(session: &LoadedSession) -> Result<(), String> {
+fn ensure_browsable_history(session: &SessionState) -> Result<(), String> {
   if session.history_status == SessionHistoryStatus::SubagentBodyUnavailable {
     return Err(format!(
       "subagent session `{}` body is unavailable because no trigger-turn boundary was recorded",
@@ -671,9 +740,94 @@ fn truncate(value: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-  use std::path::PathBuf;
-
   use super::*;
+  use std::path::PathBuf;
+  use tokn_session_core::SessionRef;
+
+  #[test]
+  fn terminal_reader_pages_both_ways_and_keeps_following_while_detached() {
+    use std::{fs::File, io::Write, time::Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut file = File::create(&path).unwrap();
+    writeln!(
+      file,
+      r#"{{"type":"session","id":"sample","cwd":".","timestamp":"2026-01-01"}}"#
+    )
+    .unwrap();
+    let prompt = |f: &mut File, index| {
+      writeln!(
+        f,
+        r#"{{"type":"message","id":"m{index}","message":{{"role":"user","content":"prompt {index}"}}}}"#
+      )
+      .unwrap()
+    };
+    for n in 0..16 {
+      prompt(&mut file, n);
+    }
+    let runtime = crate::reading::runtime().unwrap();
+    let selection = LocalSession::resolve(Source::Pi, Some(dir.path().into()), "sample").unwrap();
+    let mut reading = Reading::open(&runtime, selection).unwrap();
+    let mut browser = EventBrowser::new(&reading.window.view);
+    let at = |browser: &EventBrowser| browser.rows[browser.selected].summary.clone();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(at(&browser).contains("prompt 15"));
+    for expected in (0..15).rev() {
+      browser.navigate(&mut reading, key(KeyCode::Up)).unwrap();
+      assert!(at(&browser).contains(&format!("prompt {expected}")), "{}", at(&browser));
+    }
+    assert!(!reading.live());
+    let pinned = reading.window.view.display.clone();
+    prompt(&mut file, 16);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !reading
+      .tail
+      .display
+      .events
+      .iter()
+      .any(|e| matches!(e,tokn_session_core::AgentEvent::Message(m) if m.text=="prompt 16"))
+    {
+      assert!(Instant::now() < deadline, "tail did not advance");
+      browser.update(&mut reading).unwrap();
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(std::sync::Arc::ptr_eq(&pinned, &reading.window.view.display));
+    for expected in 1..=16 {
+      browser.navigate(&mut reading, key(KeyCode::Down)).unwrap();
+      assert!(at(&browser).contains(&format!("prompt {expected}")), "{}", at(&browser));
+    }
+    browser.navigate(&mut reading, key(KeyCode::End)).unwrap();
+    assert!(reading.live());
+    assert!(at(&browser).contains("prompt 16"));
+
+    // A burst can evict the selected row from the live tail before the
+    // terminal has a chance to draw the next frame.
+    browser.navigate(&mut reading, key(KeyCode::Up)).unwrap();
+    browser.navigate(&mut reading, key(KeyCode::Enter)).unwrap();
+    assert!(browser.expanded.contains(&browser.selected));
+    assert!(at(&browser).contains("prompt 15"));
+    for n in 17..=27 {
+      prompt(&mut file, n);
+    }
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !reading
+      .tail
+      .display
+      .events
+      .iter()
+      .any(|e| matches!(e,tokn_session_core::AgentEvent::Message(m) if m.text=="prompt 27"))
+    {
+      assert!(Instant::now() < deadline, "tail did not advance");
+      browser.update(&mut reading).unwrap();
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(at(&browser).contains("prompt 15"));
+    assert!(browser.expanded.contains(&browser.selected));
+    for expected in 16..=27 {
+      browser.navigate(&mut reading, key(KeyCode::Down)).unwrap();
+      assert!(at(&browser).contains(&format!("prompt {expected}")), "{}", at(&browser));
+    }
+  }
 
   #[test]
   fn keep_selected_visible_accounts_for_expanded_rows() {
@@ -697,7 +851,7 @@ mod tests {
 
   #[test]
   fn unavailable_subagent_history_is_not_browsed_as_an_empty_session() {
-    let session = LoadedSession {
+    let session = SessionState {
       reference: SessionRef {
         model_baseline: None,
         id: "child".to_string(),
@@ -712,7 +866,7 @@ mod tests {
         timestamp: None,
         message_count: 0,
       },
-      events: Vec::new(),
+      events: Default::default(),
       history_status: SessionHistoryStatus::SubagentBodyUnavailable,
     };
 
@@ -724,6 +878,7 @@ mod tests {
 
   fn test_row(summary: &str, detail: &str) -> EventRow {
     EventRow {
+      position: 0,
       kind: "test",
       summary: summary.to_string(),
       detail: detail.to_string(),

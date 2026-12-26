@@ -1,25 +1,24 @@
 use super::ViewerClient;
-use crate::Error;
+use crate::{Error, SessionDelta};
 use serde_json::json;
 
+pub use tokn_session_service::delivery::{
+  HistoryScope, OpenSessionRequest, OrderEdit, OrderEdits, ResourceDelta, SessionReleaseRequest,
+  SessionReleaseResponse, SessionResume, SessionSubscriptionRenewal, UpdateLevel, UpdateScope,
+};
+pub use tokn_session_service::model::{
+  EventDetail, ListSessionChildrenRequest, ListSessionChildrenResponse, ListSessionsRequest, ListSessionsResponse,
+  Provider as ViewerProvider, SessionActivityFilter, SessionItemRequest, SessionOrder, SessionQuery, SessionSummary,
+  TimelineItem,
+};
 pub use tokn_viewer_core::{
   background::{
     BackgroundScope, BackgroundSubscriptionRenewal, BackgroundUpdateLevel, BackgroundUpdatesRequest,
     BackgroundUpdatesSubscription,
   },
-  delivery::SessionDetailsRequest,
   images::{ImageVariant, LoadSessionImageRequest, SessionImage},
-  model::{
-    AcknowledgeSessionAttentionRequest, AcknowledgeSessionAttentionResponse, EventDetail, EventPage, EventPageRequest,
-    EventSummary, HistoryWindowMode, ListSessionChildrenRequest, ListSessionChildrenResponse, ListSessionsRequest,
-    ListSessionsResponse, LoadEventDetailRequest, LoadTrajectoryEventPageRequest, PageDirection, SessionActivityFilter,
-    SessionOrder, SessionQuery, SessionSummary, SessionViewRequest, TrajectoryEventPage, ViewerProvider,
-  },
+  model::{AcknowledgeSessionAttentionRequest, AcknowledgeSessionAttentionResponse, SessionViewRequest},
   session_list::{OpenSessionListRequest, SessionListEntry, SessionListSubscriptionRequest, SessionListUpdate},
-  updates::{
-    HistoryScope, OpenSessionRequest, OrderEdit, OrderEdits, SessionReleaseRequest, SessionReleaseResponse,
-    SessionResume, SessionSubscriptionRenewal, SessionUpdate, UpdateLevel, UpdateScope,
-  },
 };
 
 impl ViewerClient<'_> {
@@ -49,7 +48,7 @@ impl ViewerClient<'_> {
   }
 
   /// Open a session projection and obtain its baseline or changes from a retained revision.
-  pub async fn open_session(&self, request: OpenSessionRequest) -> Result<SessionUpdate, Error> {
+  pub async fn open_session(&self, request: OpenSessionRequest) -> Result<SessionDelta, Error> {
     self.client.request("open_session", request).await
   }
 
@@ -79,21 +78,6 @@ impl ViewerClient<'_> {
       .await
   }
 
-  pub async fn load_event_page(&self, request: EventPageRequest) -> Result<EventPage, Error> {
-    self.client.request("load_event_page", request).await
-  }
-
-  pub async fn load_event_detail(&self, request: LoadEventDetailRequest) -> Result<EventDetail, Error> {
-    self.client.request("load_event_detail", request).await
-  }
-
-  pub async fn load_trajectory_event_page(
-    &self,
-    request: LoadTrajectoryEventPageRequest,
-  ) -> Result<TrajectoryEventPage, Error> {
-    self.client.request("load_trajectory_event_page", request).await
-  }
-
   /// Acknowledge the exact attention revision accepted by the Viewer.
   pub async fn acknowledge_session_attention(
     &self,
@@ -106,12 +90,12 @@ impl ViewerClient<'_> {
     self.client.request("update_session_view", request).await
   }
 
-  /// Read the tool display projection, which omits its native payload.
-  pub async fn load_session_details(&self, request: SessionDetailsRequest) -> Result<EventDetail, Error> {
+  /// Read a message or tool projection, which omits its native payload.
+  pub async fn load_session_details(&self, request: SessionItemRequest) -> Result<EventDetail, Error> {
     self.client.request("load_session_details", request).await
   }
 
-  pub async fn inspect_session_event(&self, request: LoadEventDetailRequest) -> Result<EventDetail, Error> {
+  pub async fn inspect_session_event(&self, request: SessionItemRequest) -> Result<EventDetail, Error> {
     self.client.request("inspect_session_event", request).await
   }
 

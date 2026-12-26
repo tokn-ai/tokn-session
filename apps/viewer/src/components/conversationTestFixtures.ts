@@ -1,6 +1,6 @@
 import type { ComponentProps } from "react";
 import { vi } from "vitest";
-import type { EventSummary, SessionSummary } from "../lib/types";
+import type { TimelineItem, SessionSummary } from "../lib/types";
 import type { Conversation } from "./Conversation";
 
 export const SESSION: SessionSummary = {
@@ -8,10 +8,10 @@ export const SESSION: SessionSummary = {
   is_subagent: false, provider: "codex", title: "Session title", preview: null,
   project: null, cwd: null, updated_at_ms: null, timestamp: null,
   agent_path: null, agent_nickname: null, agent_role: null, child_count: 0,
-  message_count: null, event_count: null, history_status: null, has_unread: false,
+  has_unread: false,
 };
 
-export function event(key: string, overrides: Partial<EventSummary> = {}): EventSummary {
+export function event(key: string, overrides: Partial<TimelineItem> = {}): TimelineItem {
   return {
     event_key: key, type: "lifecycle", provider: "codex", timestamp: null,
     phase: null, role: null, title: key, summary: `${key} detail`,
@@ -29,7 +29,7 @@ export function props(overrides: Partial<ComponentProps<typeof Conversation>> = 
     is_loading_newer: false, error: null, has_older: false, has_newer: false,
     total_events: 10, history_status: null, inspector_open: false,
     on_sidebar_open: vi.fn(), on_inspector_toggle: vi.fn(), on_event_select: vi.fn(),
-    on_event_toggle: vi.fn(), trajectory_pages: new Map(), trajectory_expanded_key: null,
+    on_event_toggle: vi.fn(), work_groups: new Map(), trajectory_expanded_key: null,
     trajectory_expanded_event_key: null, trajectory_expanded_detail: null,
     trajectory_expanded_detail_error: null, trajectory_expanded_detail_loading: false,
     on_trajectory_retry: vi.fn(), on_trajectory_event_toggle: vi.fn(),

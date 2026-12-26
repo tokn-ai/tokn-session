@@ -1,14 +1,24 @@
 # Session delivery
 
-Viewer-core owns normalized provider history, turn/group membership, stable
-identities, revisions, and live subscription baselines. The frontend owns
-loaded history and per-resource display coverage. Delivery levels are
-projections: they control filtering as well as payload richness. Existing
-`final`, `messages`, `steps`, and `all` are predefined projections; they do
-not describe the frontend's mixed cache contents. `final` selects user messages,
-final assistant replies, and attention; `messages` also selects intermediate
-assistant replies; `steps` adds activity summaries; `all` includes every source
-event. Display details and source inspection load independently.
+The [session engine](../crates/session-engine/README.md) owns normalized
+observations, logical items, user turns, tool correlation and activity.
+[Source readers](../crates/session-source/README.md) follow provider files
+and databases. The [session service](../crates/session-service/README.md)
+owns window selection, subscription leases, revision checks and delivery.
+Viewer-core supplies the timeline projection, attention and resource links.
+React and the Rust SDK apply changes to a single replica per subscription.
+The terminal reader uses the same committed windows and cursor checks.
+
+| Delivery level | What the client receives |
+| --- | --- |
+| `final` | User prompts, final replies and attention |
+| `messages` | Also intermediate assistant messages |
+| `steps` | Also work groups and requested activity summaries |
+| `all` | Also complete group membership, logical details and individual source observations |
+
+Each level has its own revision. Each item's `level` gives its minimum
+delivery level. Both `detail` and `event` items require `all`. An inspector
+can request a detail separately without changing levels.
 
 ## Loading and live delivery
 
@@ -16,23 +26,46 @@ The viewer opens one event stream per machine connection. Direct browsers,
 remote desktop, Hub web and Apell use `POST /api/v1/events` with a fresh
 connection prefix. The host sends general notifications plus timeline and
 sidebar updates whose IDs belong to that prefix. Desktop Local receives the
-same event families through Tauri. Clients establish listeners before reading
-the catalog so they can buffer events that precede a command response.
+same event families through Tauri. Clients establish listeners before listing
+sessions so they can buffer events that precede a command response.
+
+The SDK's `Session::follow` opens a scoped NDJSON stream on the private
+daemon listener. It waits for `ready` before opening the timeline, renews
+the lease while reading and reopens on a revision gap. See the
+[SDK example](../crates/sdk/README.md#follow-a-conversation).
 
 `open_session` registers live interest and returns a coherent timeline in
-one command. A cold open defaults to Steps and the latest three turns with
+one command. A cold open defaults to Steps and targets the latest three turns with
 collapsed groups. Opening a cached session paints its existing cards immediately
 and sends the previous subscription ID, generation, revision and SHA-256 state
 hash in `resume`.
 When the host can identify that exact projection, it sends changed items,
 removals, compact edits to each affected order and current state. An unchanged reopen sends zero
 timeline items. A missing or invalid baseline produces a snapshot in the same
-response. A separate `history_cursor` extends the retained history window.
+response. Send a returned `previous_cursor` or `next_cursor` as the one-shot
+`history_cursor` to move one page. Carry the returned `scope.window_cursor`
+on later reads of that range. To resume following, request `recent_turns`
+without a window cursor.
 Opening a group changes the requested group membership through the same command.
 
-The host captures the baseline under the same lock used for live publication.
-The client checks that a queued delta's generation, base revision and base hash
-match the cached timeline before applying its edits.
+Each session has its own publication lock. The registry tracks leases, open
+tickets and baseline identities. Source reads, projection and diffing run
+outside that registry lock. Releasing an interest or superseding an open
+invalidates the old ticket. A pending open participates in publication so an
+append cannot fall between choosing the source and installing the baseline.
+
+Both clients stage items, removals and three order splices as one revision.
+The display order contains folded cards, semantic order includes messages
+inside work, and source order preserves individual observations. Clients check
+the subscription, generation, predecessor revision and state hash before
+applying the next revision. Duplicate IDs, invalid splices and dangling
+references require another baseline. The prior displayed page remains intact.
+
+A delta may carry `resource_delta` for a specific `base_source_revision`.
+Inspector and tool entries are invalidated by key even for a native-only
+change. Gaps and unverified bases invalidate the session's affected cache in
+full. The same resource can be shared by multiple coverage levels.
+
 After a connection interruption it reopens its retained interest with its last
 accepted revision and hash. A reader reset sends one `relay-changed` invalidation to
 the owner and a targeted notice to affected shared viewers. A replacement
@@ -43,10 +76,12 @@ that submit agent input are independent of reconnect and recovery.
 `release_session` retires a selected interest when the viewer switches away.
 The host keeps up to eight released projections within its existing memory
 budget. Changes to an inactive session do not produce timeline pushes for it.
-A host restart or eviction discards the corresponding resume baseline. Readers
-can explicitly request older history. The first open never searches older
-pages for a saved scroll anchor. New turns extend the retained window, and
-older outstanding questions retain their attention context.
+A host restart or eviction discards the corresponding resume baseline.
+A saved paged view tries its cursor first. If the generation changed,
+the Viewer walks overlapping windows until it finds the saved reading line
+or runs out of history. Ordinary first opens read the latest turns.
+While a tab reads an earlier page, new live output updates the session
+indicators and outstanding questions without moving the reading line.
 
 ## Session list
 
@@ -129,8 +164,8 @@ shared-index followers compare present compact metadata against that baseline.
 Subscription and reconnect therefore do not replay existing sidebar data.
 
 The frontend keeps up to 2,048 compact previews independently of its eight rich
-conversation replicas. Accepted first-screen pages can seed previews, but late
-page responses cannot overwrite newer compact messages. Active semantic replicas
+conversation replicas. Accepted session revisions can seed previews. Stale updates cannot
+overwrite newer compact messages. Active semantic replicas
 at Messages/Steps/All own their previews while subscribed, because their source
 pipeline can be ahead of indexing. Subscription changes retain bounded preview text while
 retiring live activity authority; stale IDs/generations are ignored. Gaps and
@@ -139,13 +174,14 @@ The scope and level preferences persist locally. The live-updates popup
 controls the background subscription and the open conversation independently.
 Changing conversation levels sends a single open for the requested projection.
 The desktop External reader has no compact metadata feed and reports background
-updates unavailable. Local and Automatic readers support compact updates.
+updates unavailable. The embedded reader supports compact updates.
 
 ## Explicit resources and cache coverage
 
 `open_session` with `scope.group_keys` requests complete group membership
-at the active projection's revision. `load_session_details` with kind `tool`
-takes an event key and returns its display payload.
+at the active projection's revision. The Viewer resolves members directly
+from the replica's item map. `load_session_details` takes `session_key` and
+`event_key` and returns the display payload for a message or tool.
 
 `inspect_session_event` independently returns normalized/source inspection
 and opted-in native records. It applies the existing redaction and payload
@@ -165,7 +201,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 4 uses the same open, release, resource and renewal
+Viewer protocol revision 7 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.
@@ -197,9 +233,11 @@ folded display objects. Native inspection is independently opt-in.
 Cold source loading happens before taking the shared subscription lock; snapshot
 capture and publication still share that lock. One slow cold session therefore
 does not hold up unrelated live subscriptions while its source reader starts.
-Codex window readers resolve lineage, scan backward to the latest explicit turn
-start, seed the normalizer from session metadata, and decode only that suffix.
-Earlier requests prepend three turns; ordinary polls retain the loaded range.
+Codex window readers resolve lineage and scan backward to an execution
+boundary. They seed the normalizer with preceding model and usage context
+and decode the selected range. Each history subscription holds at most
+two adjacent [pages](viewer-session-cache.md#history-windows). The shared
+live follower advances independently.
 Split tool results widen the source range to their invocation before publication,
 including late live outputs. Completed lifecycle items already contain their
 own display context. Dependency widening is bounded, with a full-reader fallback
@@ -208,16 +246,17 @@ filtering also use the full reader. Inherited prefix metadata, cutoffs and file
 guards remain verified; omitted body parsing/validation waits until loading.
 The tolerant decoder avoids temporary payload clones.
 
-For a read-only source timing probe, save a JSON object containing `source_path`
-and `session_id`, then run:
+To measure selection, open and navigation on a local file, set
+`TOKN_PROFILE_PATH` to the rollout path and run the ignored test in release mode.
 
 ```sh
-TOKN_PROFILE_SOURCE=/path/to/source-metadata.json TOKN_PROFILE_ROOT=/path/to/codex/sessions \
-  cargo test -p tokn-viewer-core profile_local_codex_open -- --ignored --nocapture
+cargo test --release -p tokn-session-service profile_local_codex_open -- --ignored --nocapture
 ```
 
-It prints lineage/decode/reader timings and source/window counts, never message
-contents. Debug timings are diagnostic, not desktop release benchmarks.
+`TOKN_PROFILE_PAGES` controls how far to read back before returning to the
+latest event. The default is three moves. The test prints times, event
+counts and estimated retained payload sizes. Measure the test executable
+separately to exclude Cargo and compiler memory.
 
 ## Remaining costs
 
@@ -227,12 +266,24 @@ the same page share this cost. Different filters, page boundaries or grants
 can still require separate queries. Lease renewal and transport heartbeats
 do not run them.
 
-Other providers and Codex correctness fallbacks still normalize full history.
-Codex source windows can be broader than the selected projection when dependencies
-require earlier context. Initial delivery covers the latest three turns and required context. Earlier
-source-window expansion can resend the retained window between source service
-and viewer-core. Projection still rebuilds retained timelines and tool assembly
-before comparison, under the shared subscription lock; this work has not been
-made incremental. Embedded source transport still uses JSON framing. This
-change removes automatic history backfill, unrelated browser session traffic,
-and repeated data-fetching heartbeats; it does not eliminate all backend scans.
+A direct append folds the new observations and rebuilds the affected suffix
+after a verified turn boundary. A late result can move that boundary back.
+Open questions, changed agent links, missed revisions and history expansion
+can require a full projection of the retained window. After a local or
+external index write the host checks whether the related sessions, paths or
+target summaries changed. Changes to the current session's own preview leave
+the links intact.
+
+Folded work entries stay typed until selected for delivery. Simultaneous
+requests for activity details share a Steps read with up to 128 group keys.
+For an acknowledged revision, changing those keys revisits the turns from
+the earliest added or removed group. A racing history change forces a fresh
+projection.
+
+A late request for a work row checks that the active delivery still contains
+it before contacting the host. Folding a turn keeps the group disclosure state
+and cached data. The Viewer mounts the child cards again on expansion.
+
+A single long turn can therefore still be expensive. SQLite readers still
+scan source rows for undetectable edits. Other providers and Codex fallback
+paths may normalize full histories. See [performance notes](viewer-performance.md).

@@ -4,8 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokn_session_codex::CodexSessionSource;
 use tokn_session_core::{
-  FileSessionCatalog, LoadedSession, LoadedSessionTree, SessionHeader, SessionHeaderCatalog, SessionRef,
-  SessionRelationCatalog,
+  FileSessionCatalog, SessionHeader, SessionHeaderCatalog, SessionRef, SessionRelationCatalog, SessionTree,
 };
 use tokn_session_dsh::DshSessionSource;
 use tokn_session_grok::GrokSessionSource;
@@ -41,6 +40,60 @@ impl SessionSourceClient {
       Self::ZCode(source) => source.list_session_headers()?,
     };
     sort_headers(&mut headers);
+    Ok(headers)
+  }
+
+  /// Filename hints narrow default Codex discovery. An incomplete, renamed
+  /// or ambiguous set must use the same header resolution as a full listing.
+  pub(crate) fn native_match(&self, selector: &str) -> Result<Option<SessionHeader>, String> {
+    let Self::Codex(source) = self else { return Ok(None) };
+    if selector.is_empty() {
+      return Ok(None);
+    }
+    let Some(owners) = source.unique_native_rollouts()? else {
+      return Ok(None);
+    };
+    let mut matches = owners.iter().filter(|(owner, _)| owner.starts_with(selector));
+    let Some((id, path)) = matches.next() else {
+      return Ok(None);
+    };
+    if matches.next().is_some() {
+      return Ok(None);
+    }
+    Ok(
+      source
+        .session_relation_at_path(path)
+        .ok()
+        .filter(|reference| &reference.id == id)
+        .map(file_header),
+    )
+  }
+
+  pub(crate) fn recent_session_headers(&self, limit: usize) -> Result<Vec<SessionHeader>, String> {
+    if limit == 0 {
+      return self.list_session_headers();
+    }
+    let candidates = match self {
+      Self::Codex(source) => source
+        .unique_native_rollouts()?
+        .map(|owners| owners.into_iter().map(|(id, path)| (path, Some(id))).collect()),
+      Self::Pi(_) | Self::Qoder(_) => Some(
+        self
+          .file_session_paths()?
+          .into_iter()
+          .map(|path| (path, None))
+          .collect(),
+      ),
+      _ => None,
+    };
+    if let Some(paths) = candidates
+      && let Some(mut headers) = recent_file_headers(paths, limit, |path| self.session_header_at_path(path))
+    {
+      self.apply_catalog_metadata(&mut headers);
+      return Ok(headers);
+    }
+    let mut headers = self.list_session_headers()?;
+    headers.truncate(limit);
     Ok(headers)
   }
 
@@ -139,19 +192,6 @@ impl SessionSourceClient {
     Ok(file_header(reference))
   }
 
-  pub(crate) fn list_sessions(&self) -> Result<Vec<SessionRef>, String> {
-    match self {
-      Self::Dsh(source) => source.list_sessions(),
-      Self::Codex(source) => source.list_sessions(),
-      Self::OpenCode(source) => source.list_sessions(),
-      Self::Pi(source) => source.list_sessions(),
-      Self::Qoder(source) => source.list_sessions(),
-      Self::Grok(source) => source.list_sessions(),
-      Self::WorkBuddy(source) => source.list_sessions(),
-      Self::ZCode(source) => source.list_sessions(),
-    }
-  }
-
   pub(crate) fn hydrate_session_header(&self, header: SessionHeader) -> Result<SessionHeader, String> {
     match self {
       Self::Dsh(source) => source.hydrate_session_header(header),
@@ -165,122 +205,55 @@ impl SessionSourceClient {
     }
   }
 
-  pub(crate) fn list_session_relations(&self) -> Result<Vec<SessionRef>, String> {
+  pub(crate) fn selected_path(&self, path: &Path) -> Result<SessionHeader, String> {
     match self {
-      Self::Dsh(source) => source.list_session_relations(),
-      Self::Codex(source) => source.list_session_relations(),
-      Self::OpenCode(source) => source.list_session_relations(),
-      Self::Pi(source) => source.list_session_relations(),
-      Self::Qoder(source) => source.list_session_relations(),
-      Self::Grok(source) => source.list_session_relations(),
-      Self::WorkBuddy(source) => source.list_session_relations(),
-      Self::ZCode(source) => source.list_session_relations(),
-    }
-  }
-
-  pub(crate) fn load_session(&self, session: &str) -> Result<LoadedSession, String> {
-    match self {
-      Self::Dsh(source) => source.load_session(session),
-      Self::Codex(source) => source.load_session(session),
-      Self::OpenCode(source) => source.load_session(session),
-      Self::Pi(source) => source.load_session(session),
-      Self::Qoder(source) => source.load_session(session),
-      Self::Grok(source) => source.load_session(session),
-      Self::WorkBuddy(source) => source.load_session(session),
-      Self::ZCode(source) => source.load_session(session),
-    }
-  }
-
-  pub(crate) fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    match self {
-      Self::Dsh(source) => source.load_session_path(path),
-      Self::Codex(source) => source.load_session_path(path),
-      Self::OpenCode(_) => {
-        Err("opencode sessions are stored in sqlite; pass a session id and use --session-dir for the database".into())
+      Self::Dsh(source) => source.session_relation_at_path(path).map(file_header),
+      Self::Codex(source) => source.session_relation_at_path(path).map(file_header),
+      Self::WorkBuddy(source) => source.session_header_at_path(path),
+      Self::OpenCode(_) | Self::ZCode(_) => {
+        Err("SQLite sessions require an id and --session-dir for the database".into())
       }
-      Self::Pi(source) => source.load_session_path(path),
-      Self::Qoder(source) => source.load_session_path(path),
-      Self::Grok(source) => source.load_session_path(path),
-      Self::WorkBuddy(source) => {
-        let path = path
-          .to_str()
-          .ok_or_else(|| "workbuddy session path is not valid UTF-8".to_string())?;
-        source.load_session(path)
-      }
-      Self::ZCode(_) => {
-        Err("zcode sessions are stored in sqlite; pass a session id and use --session-dir for the database".into())
-      }
+      _ => self.session_header_at_path(path),
     }
   }
+}
 
-  pub(crate) fn load_session_tree(&self, session: &str) -> Result<LoadedSessionTree, String> {
-    let root = self.load_session(session)?;
-    if matches!(self, Self::WorkBuddy(_)) {
-      // The observed WorkBuddy schema has message ancestry, but no
-      // session-level parent relationship. Keep tree output useful for both
-      // cataloged and orphan JSONL histories by treating each as a leaf.
-      return Ok(LoadedSessionTree {
-        session: root,
-        children: Vec::new(),
-      });
+/// Prefer an exact identifier even when it is also a prefix. Duplicate
+/// source paths must be disambiguated by the user, never chosen at random.
+pub(crate) fn select_header(
+  source: Source,
+  headers: &[SessionHeader],
+  selector: &str,
+) -> Result<SessionHeader, String> {
+  tokn_session_core::select_session(source, headers, selector, |h| &h.id).cloned()
+}
+
+pub(crate) fn session_tree(root: SessionHeader, mut headers: Vec<SessionHeader>) -> SessionTree {
+  headers.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.path.cmp(&a.path)));
+  let mut canonical_ids = HashSet::new();
+  headers.retain(|header| canonical_ids.insert(header.id.clone()));
+  headers.reverse();
+  let mut children_by_parent = HashMap::<String, Vec<SessionHeader>>::new();
+  for header in headers {
+    if let Some(parent) = header.parent_session_id.clone() {
+      children_by_parent.entry(parent).or_default().push(header);
     }
-    self.load_session_tree_from(root, self.list_session_relations()?)
   }
-
-  pub(crate) fn load_session_tree_from(
-    &self,
-    root: LoadedSession,
-    mut references: Vec<SessionRef>,
-  ) -> Result<LoadedSessionTree, String> {
-    references.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.path.cmp(&a.path)));
-    let mut canonical_ids = HashSet::new();
-    references.retain(|reference| canonical_ids.insert(reference.id.clone()));
-    references.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.path.cmp(&b.path)));
-
-    let mut children_by_parent = HashMap::<String, Vec<SessionRef>>::new();
-    for reference in references {
-      if let Some(parent_session_id) = reference.parent_session_id.clone() {
-        children_by_parent.entry(parent_session_id).or_default().push(reference);
-      }
-    }
-
-    let mut visited = HashSet::new();
-    visited.insert(root.reference.id.clone());
-    self.load_descendants(root, &mut children_by_parent, &mut visited)
-  }
-
-  fn load_descendants(
-    &self,
-    session: LoadedSession,
-    children_by_parent: &mut HashMap<String, Vec<SessionRef>>,
+  fn descendants(
+    header: SessionHeader,
+    by_parent: &mut HashMap<String, Vec<SessionHeader>>,
     visited: &mut HashSet<String>,
-  ) -> Result<LoadedSessionTree, String> {
+  ) -> SessionTree {
     let mut children = Vec::new();
-    for child in children_by_parent.remove(&session.reference.id).unwrap_or_default() {
-      if !visited.insert(child.id.clone()) {
-        continue;
+    for child in by_parent.remove(&header.id).unwrap_or_default() {
+      if visited.insert(child.id.clone()) {
+        children.push(descendants(child, by_parent, visited));
       }
-      let loaded = self
-        .load_reference(&child)
-        .map_err(|err| format!("failed to load child session `{}`: {err}", child.id))?;
-      children.push(self.load_descendants(loaded, children_by_parent, visited)?);
     }
-
-    Ok(LoadedSessionTree { session, children })
+    SessionTree { header, children }
   }
-
-  fn load_reference(&self, reference: &SessionRef) -> Result<LoadedSession, String> {
-    match self {
-      Self::Dsh(source) => source.load_session_path_with_id(&reference.path, &reference.id),
-      Self::Codex(source) => source.load_session_path(&reference.path),
-      Self::OpenCode(source) => source.load_session_exact(&reference.id),
-      Self::Pi(source) => source.load_session_path(&reference.path),
-      Self::Qoder(source) => source.load_session_path(&reference.path),
-      Self::Grok(source) => source.load_session_path(&reference.path),
-      Self::WorkBuddy(source) => source.load_session_exact(&reference.id),
-      Self::ZCode(source) => source.load_session_exact(&reference.id),
-    }
-  }
+  let mut visited = HashSet::from([root.id.clone()]);
+  descendants(root, &mut children_by_parent, &mut visited)
 }
 
 fn file_headers(references: Vec<SessionRef>) -> Vec<SessionHeader> {
@@ -339,24 +312,50 @@ fn path_targeting_unsupported(source: &str) -> String {
   format!("{source} does not support path-targeted session cataloging")
 }
 
-fn file_header(reference: SessionRef) -> SessionHeader {
-  let updated_at_ms = std::fs::metadata(&reference.path)
+// File providers sort by modification time first, then the timestamp
+// inside the header and the path. Read the entire boundary millisecond
+// before applying the limit. Failed reads do not consume a result slot.
+fn recent_file_headers(
+  paths: Vec<(PathBuf, Option<String>)>,
+  limit: usize,
+  read: impl Fn(&Path) -> Result<SessionHeader, String>,
+) -> Option<Vec<SessionHeader>> {
+  let mut candidates: Vec<_> = paths
+    .into_iter()
+    .map(|(path, owner)| (modified_ms(&path), path, owner))
+    .collect();
+  candidates.sort_unstable_by_key(|(time, ..)| std::cmp::Reverse(*time));
+  let mut headers = Vec::new();
+  for group in candidates.chunk_by(|a, b| a.0 == b.0) {
+    for (time, path, owner) in group {
+      let Ok(header) = read(path) else { continue };
+      if owner.as_ref().is_some_and(|id| id != &header.id) || header.updated_at_ms != *time {
+        return None;
+      }
+      headers.push(header);
+    }
+    if headers.len() >= limit {
+      break;
+    }
+  }
+  sort_headers(&mut headers);
+  headers.truncate(limit);
+  Some(headers)
+}
+
+fn modified_ms(path: &Path) -> Option<i64> {
+  std::fs::metadata(path)
     .ok()
     .and_then(|metadata| metadata.modified().ok())
-    .and_then(system_time_ms);
+    .and_then(system_time_ms)
+}
+
+fn file_header(reference: SessionRef) -> SessionHeader {
+  let updated_at_ms = modified_ms(&reference.path);
   SessionHeader {
-    id: reference.id,
-    parent_session_id: reference.parent_session_id,
-    agent_path: reference.agent_path,
-    agent_nickname: reference.agent_nickname,
-    agent_role: reference.agent_role,
-    title: reference.title,
-    preview: reference.preview,
-    path: reference.path,
-    cwd: reference.cwd,
-    timestamp: reference.timestamp,
-    updated_at: updated_at_ms.map(|value| value.to_string()),
     updated_at_ms,
+    updated_at: updated_at_ms.map(|value| value.to_string()),
+    ..reference.into()
   }
 }
 
@@ -377,5 +376,56 @@ pub(crate) fn session_source(source: Source, session_dir: Option<PathBuf>) -> Re
     Source::OpenCode => Ok(SessionSourceClient::OpenCode(OpenCodeSessionSource::new(session_dir))),
     Source::WorkBuddy => Ok(SessionSourceClient::WorkBuddy(WorkBuddySessionSource::new(session_dir))),
     Source::ZCode => Ok(SessionSourceClient::ZCode(ZCodeSessionSource::new(session_dir))),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::fs::File;
+  use std::time::Duration;
+
+  #[test]
+  fn limited_listing_reads_the_boundary_group_and_skips_older_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = [("old", 1), ("recent", 2), ("tie", 2), ("bad", 3)].map(|(id, second)| {
+      let path = root.path().join(format!("{id}.jsonl"));
+      let timestamp = if id == "recent" { "2026-02-01" } else { "2026-01-01" };
+      let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"timestamp":timestamp}});
+      std::fs::write(
+        &path,
+        if id == "bad" {
+          "invalid".into()
+        } else {
+          header.to_string()
+        },
+      )
+      .unwrap();
+      File::open(&path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(second))
+        .unwrap();
+      (path, Some(id.to_owned()))
+    });
+    let client = session_source(Source::Codex, Some(root.path().into())).unwrap();
+    let full = client.list_session_headers().unwrap();
+    assert_eq!(full.len(), 3);
+    let calls = std::cell::Cell::new(0);
+    let result = recent_file_headers(paths.to_vec(), 1, |path| {
+      assert_ne!(path, paths[0].0);
+      calls.set(calls.get() + 1);
+      client.session_header_at_path(path)
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 3);
+    assert_eq!(result, full[..1]);
+    assert_eq!(result[0].id, "recent");
+    let wrong_owner = vec![(paths[0].0.clone(), Some("renamed".to_string()))];
+    assert_eq!(
+      recent_file_headers(wrong_owner, 1, |path| client.session_header_at_path(path)),
+      None
+    );
+    assert_eq!(client.recent_session_headers(0).unwrap(), full);
+    assert_eq!(client.recent_session_headers(2).unwrap(), full[..2]);
   }
 }

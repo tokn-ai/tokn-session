@@ -46,16 +46,7 @@ fn codex_accounting_and_completed_bookkeeping_stay_out_of_the_reading_view() {
   let directory = tempfile::tempdir().unwrap();
   let session_key = key_for_cached_source(&directory, "fixture");
   let service = service_with_session(loaded_session(events.clone()));
-  let page = service
-    .load_event_page(EventPageRequest {
-      window_mode: None,
-      session_key: session_key.clone(),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
-    .unwrap();
+  let page = service.test_timeline(session_key.clone()).unwrap();
   let visible = page
     .events
     .iter()
@@ -83,7 +74,7 @@ fn codex_accounting_and_completed_bookkeeping_stay_out_of_the_reading_view() {
     let summary = row.usage.as_ref().unwrap();
     counters.push((summary.kind.as_str(), summary.total_tokens.as_deref()));
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: key.clone(),
       })

@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { selectMachine } from "./transport";
-import type { BackgroundSessionUpdate, BackgroundUpdatesRequest, EventSummary, OpenSessionListRequest, SessionSummary, SessionUpdate, OpenSessionRequest } from "./types";
+import type { BackgroundSessionUpdate, BackgroundUpdatesRequest, TimelineItem, OpenSessionListRequest, SessionSummary, SessionUpdate, OpenSessionRequest } from "./types";
 import { useViewerState } from "./useViewerState";
 import { revisionedSession } from "../../tests/sessionListFixtures";
 
@@ -40,11 +40,11 @@ function row(session_key: string): SessionSummary {
   return { session_key, session_id: session_key, parent_session_id: null, is_subagent: false,
     provider: session_key === "live" ? "codex" : "pi", title: session_key, preview: null, project: "repo", cwd: "/repo",
     updated_at_ms: 1, timestamp: null, agent_path: null, agent_nickname: null, agent_role: null,
-    child_count: 0, message_count: null, event_count: 1, history_status: "complete", has_unread: false };
+    child_count: 0, has_unread: false };
 }
 
 function baseline(request: OpenSessionRequest, running: boolean, revision: number): SessionUpdate {
-  const summary: EventSummary = { event_key: "reply", type: "message", provider: "codex", timestamp: null,
+  const summary: TimelineItem = { event_key: "reply", type: "message", provider: "codex", timestamp: null,
     phase: "finished", role: "assistant", delivery: "final", title: "Assistant", summary: "Cached reply",
     summary_truncated: false, is_hidden: false, is_error: false, tool: null, usage: null, reasoning: null };
   return { ...request, generation: "delivery", revision: String(revision), base_revision: null, base_state_hash: null, state_hash: String(revision).padStart(64, "0"), snapshot: true,
@@ -123,6 +123,66 @@ async function heartbeat(timers: ReturnType<typeof vi.spyOn>) {
     for (const [callback, delay] of timers.mock.calls) if (delay === 30_000 && typeof callback === "function") callback();
   });
 }
+
+it("starts one cold read before the selection commits and publishes its result once", async () => {
+  const backend = host(false);
+  const { result } = renderHook(() => useViewerState());
+  await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+  expect(backend.subscriptions.size).toBe(0);
+  await act(async () => {
+    result.current.selectSession("live");
+    await Promise.resolve(); // Already subscribed to session updates.
+    expect(result.current.selectedSessionKey).toBeNull();
+    expect([...backend.subscriptions.values()].map((request) => request.session_key)).toEqual(["live"]);
+  });
+  await waitFor(() => expect(result.current.initialPageLoaded).toBe(true));
+  expect(result.current.events.map((event) => event.summary)).toEqual(["Cached reply"]);
+  expect(nativeInvoke.mock.calls.filter(([command]) => command === "open_session")).toHaveLength(1);
+});
+
+it.each([
+  { scenario: "applies a push", revision: 2, reads: 1 },
+  { scenario: "recovers a revision gap", revision: 3, reads: 2 },
+])("$scenario between the cold response and the selection commit", async ({ revision, reads }) => {
+  const backend = host(false);
+  const { result } = renderHook(() => useViewerState());
+  await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+  await act(async () => {
+    result.current.selectSession("live");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(result.current.selectedSessionKey).toBeNull();
+    const [request] = backend.subscriptions.values();
+    const update = baseline(request, true, revision);
+    const items = update.items.map((item) => ({ ...item, summary: { ...item.summary!, summary: "New reply" } }));
+    backend.block(async (recovery) => ({ ...baseline(recovery, true, revision), items }));
+    handlers.get("session-updated")?.({ payload: {
+      ...update, items, snapshot: false, base_revision: String(revision - 1),
+      base_state_hash: String(revision - 1).padStart(64, "0"),
+      item_order: null, semantic_order: null, event_order: null,
+    } });
+  });
+  await waitFor(() => expect(result.current.events.map((event) => event.summary)).toEqual(["New reply"]));
+  expect(nativeInvoke.mock.calls.filter(([command]) => command === "open_session")).toHaveLength(reads);
+});
+
+it("keeps the current selection when a cold open is superseded before commit", async () => {
+  const backend = host(false);
+  const { result } = renderHook(() => useViewerState());
+  await open(result, "other");
+  const previous = result.current.events;
+  let reject!: (error: Error) => void;
+  backend.block(() => new Promise((_, fail) => { reject = fail; }));
+  await act(async () => {
+    result.current.selectSession("live");
+    await Promise.resolve();
+    result.current.selectSession("other");
+    reject(new Error("retired open"));
+  });
+  await waitFor(() => expect(result.current.initialPageLoaded).toBe(true));
+  expect(result.current.events).toBe(previous);
+  expect(result.current.eventsError).toBeNull();
+  expect([...backend.subscriptions.values()].map((request) => request.session_key)).toEqual(["other"]);
+});
 
 it("recovers a same-revision hash conflict with a fresh snapshot", async () => {
   const backend = host(false);

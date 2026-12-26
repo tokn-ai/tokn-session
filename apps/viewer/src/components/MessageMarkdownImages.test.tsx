@@ -4,7 +4,7 @@ import { MessageCard } from "./MessageCard";
 import { loadSessionImage } from "../lib/tauri";
 import { captureTransport, viewerStorageScope } from "../lib/transport";
 import { useMessageTranslation } from "../lib/useMessageTranslation";
-import type { EventSummary, MessageImageSummary } from "../lib/types";
+import type { TimelineItem, MessageImageSummary } from "../lib/types";
 vi.mock("../lib/tauri", () => ({ loadSessionImage: vi.fn() }));
 vi.mock("../lib/useMessageTranslation", () => ({ useMessageTranslation: vi.fn() }));
 vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), captureTransport: vi.fn(), viewerStorageScope: vi.fn() }));
@@ -12,12 +12,12 @@ const markdown = "![Updated Runtimes screen](/tmp/runtime-screen.png)";
 const prefix = "Before the screen ";
 const image: MessageImageSummary = { image_id: "markdown.v1.authorized", name: "runtime-screen.png", mime_type: "image/png", availability: "available",
   markdown_range: { start: prefix.length, end: prefix.length + markdown.length } };
-function event(overrides: Partial<EventSummary> = {}): EventSummary {
+function event(overrides: Partial<TimelineItem> = {}): TimelineItem {
   return { event_key: "window.v1.generation.event.v1.1", type: "message", role: "assistant", provider: "codex", phase: "finished", timestamp: null,
     title: "Assistant", summary: `${prefix}${markdown} after the screen.`, summary_truncated: false, is_hidden: false, is_error: false,
     images: [image], content_revision: "image-content", tool: null, reasoning: null, usage: null, ...overrides };
 }
-function card(value: EventSummary) { return <MessageCard event={value} session_key="session" button_id="inspect" is_selected={false} on_select={vi.fn()} />; }
+function card(value: TimelineItem) { return <MessageCard event={value} session_key="session" button_id="inspect" is_selected={false} on_select={vi.fn()} />; }
 let translated: string | null = null;
 let scope = 0;
 let close: () => void;

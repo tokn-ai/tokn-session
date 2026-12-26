@@ -201,7 +201,7 @@ impl DaemonClient {
       let response = self.send(&mut connection, Method::POST, &path, body).await?;
       let status = response.status();
       let max_bytes = if status.is_success() {
-        tokn_viewer_core::service_protocol::MAX_RETAINED_WINDOW_BYTES
+        tokn_session_service::protocol::MAX_RETAINED_WINDOW_BYTES
       } else {
         64 * 1024
       };
@@ -239,20 +239,31 @@ impl DaemonClient {
 
   /// The private event stream carries one bounded JSON record per line.
   pub async fn events(&self) -> Result<Response, String> {
-    self.event_response().await.map_err(|error| error.to_string())
+    self.event_response(None).await.map_err(|error| error.to_string())
   }
 
   pub async fn event_stream(&self) -> Result<crate::DaemonEvents, DaemonError> {
-    Ok(crate::DaemonEvents::new(self.event_response().await?))
+    Ok(crate::DaemonEvents::new(self.event_response(None).await?))
   }
 
-  async fn event_response(&self) -> Result<Response, DaemonError> {
-    let response = tokio::time::timeout(
-      Duration::from_secs(5),
-      self.request(Method::GET, "/api/v1/events", Body::empty()),
-    )
-    .await
-    .map_err(|_| DaemonError::Unavailable("Timed out opening daemon events".into()))??;
+  /// Receive general events and the updates addressed to a single client.
+  pub async fn scoped_event_stream(&self, subscription_prefix: &str) -> Result<crate::DaemonEvents, DaemonError> {
+    Ok(crate::DaemonEvents::new(
+      self.event_response(Some(subscription_prefix)).await?,
+    ))
+  }
+
+  async fn event_response(&self, prefix: Option<&str>) -> Result<Response, DaemonError> {
+    let (method, body) = match prefix {
+      Some(prefix) => (
+        Method::POST,
+        Body::from(json!({"subscription_prefix":prefix}).to_string()),
+      ),
+      None => (Method::GET, Body::empty()),
+    };
+    let response = tokio::time::timeout(Duration::from_secs(5), self.request(method, "/api/v1/events", body))
+      .await
+      .map_err(|_| DaemonError::Unavailable("Timed out opening daemon events".into()))??;
     if !response.status().is_success() {
       return Err(DaemonError::Rejected {
         status: response.status().as_u16(),

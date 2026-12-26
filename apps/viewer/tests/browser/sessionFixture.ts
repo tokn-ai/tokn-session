@@ -27,10 +27,10 @@ async function writeSession(home: string) {
     const timestamp = new Date(now.getTime() + sequence++).toISOString();
     records.push(JSON.stringify({ timestamp, type, payload }));
   }
-  async function appendTurn(prompt: string, reply: string) {
+  async function appendTurn(prompt: string, reply: string, images?: string[]) {
     const turn_id = randomUUID();
     record("event_msg", { type: "task_started", turn_id });
-    record("event_msg", { type: "user_message", message: prompt });
+    record("event_msg", { type: "user_message", message: prompt, images });
     record("response_item", {
       type: "message", role: "assistant", phase: "final_answer",
       content: [{ type: "output_text", text: reply }],
@@ -39,9 +39,13 @@ async function writeSession(home: string) {
     await appendFile(file, records.join("\n") + "\n");
     records.length = 0;
   }
-  async function appendWork(text: string) {
+  async function appendWork(text: string, context_rows = 0) {
     const turn_id = randomUUID();
     record("event_msg", { type: "task_started", turn_id });
+    for (let i = 0; i < context_rows; i++) {
+      record("response_item", { type: "message", role: "user",
+        content: [{ type: "input_text", text: "Injected context" }] });
+    }
     record("response_item", { type: "message", role: "assistant", phase: "commentary",
       content: [{ type: "output_text", text }] });
     record("event_msg", { type: "task_complete", turn_id });
@@ -57,8 +61,8 @@ async function writeSession(home: string) {
 
 interface ViewerFixture {
   url: string;
-  appendTurn: (prompt: string, reply: string) => Promise<void>;
-  appendWork: (text: string) => Promise<void>;
+  appendTurn: (prompt: string, reply: string, images?: string[]) => Promise<void>;
+  appendWork: (text: string, context_rows?: number) => Promise<void>;
   restart: () => Promise<void>;
 }
 
@@ -67,7 +71,7 @@ export async function serveFixture(home: string, use: (url: string, restart: () 
   const target = resolve(root, process.env.CARGO_TARGET_DIR || "target");
   const executable = process.platform === "win32" ? "tokn-viewer-api.exe" : "tokn-viewer-api";
   const start = (bind: string) => spawn(join(target, "debug", executable), [
-    "--local", "--bind", bind, "--web-root", join(root, "apps/viewer/dist"),
+    "--bind", bind, "--web-root", join(root, "apps/viewer/dist"),
     "--index-path", join(home, "index.sqlite"), ...(includeNative ? ["--native"] : []),
   ], {
     cwd: home,

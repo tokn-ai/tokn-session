@@ -11,11 +11,19 @@ pub(crate) fn session_started(reference: &SessionRef) -> AgentEvent {
   })
 }
 
-pub(crate) fn normalize(reference: &SessionRef, rows: &[Value], active: &HashSet<usize>) -> Vec<Vec<AgentEvent>> {
-  let mut normalizer = Normalizer {
-    reference,
-    calls: HashMap::new(),
-  };
+#[derive(Default)]
+pub(crate) struct Calls {
+  pending: HashMap<String, (String, Value)>,
+  missing: bool,
+}
+
+pub(crate) fn normalize(
+  calls: &mut Calls,
+  reference: &SessionRef,
+  rows: &[Value],
+  active: &HashSet<usize>,
+) -> Vec<Vec<AgentEvent>> {
+  let mut normalizer = Normalizer { reference, calls };
   rows
     .iter()
     .enumerate()
@@ -57,9 +65,26 @@ pub(crate) fn normalize(reference: &SessionRef, rows: &[Value], active: &HashSet
     .collect()
 }
 
+impl Calls {
+  // Retain only open calls between batches. A late repeat of an earlier
+  // result is resolved by re-reading its invocation.
+  pub(crate) fn finish(&mut self, events: &[Vec<AgentEvent>]) -> bool {
+    let ok = !std::mem::take(&mut self.missing);
+    for event in events.iter().flatten() {
+      if let AgentEvent::ToolCall(call) = event
+        && call.record_kind == ToolRecordKind::Result
+        && let Some(id) = &call.tool_call_id
+      {
+        self.pending.remove(id);
+      }
+    }
+    ok
+  }
+}
+
 struct Normalizer<'a> {
   reference: &'a SessionRef,
-  calls: HashMap<String, (String, Value)>,
+  calls: &'a mut Calls,
 }
 
 impl Normalizer<'_> {
@@ -172,6 +197,7 @@ impl Normalizer<'_> {
           self.flush_message(row, role, &mut text, &mut images, &mut events);
           match block["type"].as_str() {
             Some("thinking") if block["thinking"].is_string() => events.push(AgentEvent::Reasoning(ReasoningEvent {
+              text_update: tokn_session_core::TextUpdate::Snapshot,
               provenance: provenance(row),
               provider: Provider::Qoder,
               session_id: Some(self.reference.id.clone()),
@@ -186,6 +212,7 @@ impl Normalizer<'_> {
               timestamp: time(row),
             })),
             Some("redacted_thinking") => events.push(AgentEvent::Reasoning(ReasoningEvent {
+              text_update: tokn_session_core::TextUpdate::Snapshot,
               provenance: provenance(row),
               provider: Provider::Qoder,
               session_id: Some(self.reference.id.clone()),
@@ -202,7 +229,10 @@ impl Normalizer<'_> {
             Some("tool_use") if block["id"].is_string() && block["name"].is_string() => {
               let id = block["id"].as_str().unwrap().to_owned();
               let name = block["name"].as_str().unwrap().to_owned();
-              self.calls.insert(id.clone(), (name.clone(), block["input"].clone()));
+              self
+                .calls
+                .pending
+                .insert(id.clone(), (name.clone(), block["input"].clone()));
               events.push(self.tool(
                 row,
                 &block,
@@ -216,7 +246,8 @@ impl Normalizer<'_> {
             }
             Some("tool_result") if block["tool_use_id"].is_string() => {
               let id = block["tool_use_id"].as_str().unwrap().to_owned();
-              let call = self.calls.get(&id);
+              let call = self.calls.pending.get(&id);
+              self.calls.missing |= call.is_none();
               events.push(self.tool(
                 row,
                 &block,
@@ -277,6 +308,7 @@ impl Normalizer<'_> {
       return;
     }
     events.push(AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: (role == Role::Assistant
         && row["isMeta"] != true
         && row["isApiErrorMessage"] != true

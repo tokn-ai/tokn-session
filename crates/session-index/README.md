@@ -1,6 +1,6 @@
 # tokn-session-index
 
-SQLite metadata index for agent session catalogs.
+SQLite index of session metadata and reading state.
 
 ```toml
 [dependencies]
@@ -14,6 +14,29 @@ provider identity so similarly named sessions remain distinct.
 The viewer uses the index to schedule discovery, preserve reading state, and
 avoid reloading whole histories for sidebar updates. Conversation data remains
 in provider-owned files; this crate manages its own local index database.
+
+## Reading and following
+
+`related_sessions` resolves a changed session's ancestors, descendants and
+former locations. `baseline_candidates` restricts a completion check to the
+same provider and session ID, excluding other live sources. A source cursor
+belongs to the provider. Each committed replacement or completion advances a
+separate database generation, even when the provider cursor stays unchanged.
+
+`session_progress` reads counts maintained transactionally for each provider.
+Membership changes, baseline completion and tombstones update the same counts.
+
+The `sessions_for_ids` query returns selected identities in one snapshot.
+The Viewer uses it when finishing details cannot affect an ancestor's
+running indicator. Active sessions still use `related_sessions`.
+
+The `pending_session_batch` query reads a bounded page of unbaselined present
+sessions and their source checkpoints together. Migration 15 orders the
+partial index by descending update time with stable session and source ties.
+The worker can take recent work without sorting the remaining queue.
+The progress table contains no session content.
+
+## Launch folders
 
 Launch folders share one stable record whether registered manually or discovered
 from provider sessions. `list_project_folders` includes origin and provider

@@ -3,7 +3,8 @@ mod zcode;
 
 use tokn_interaction_core::admission::MAX_INPUT_LENGTH;
 use tokn_session_client::Source;
-use tokn_session_core::{AgentEvent, LoadedSession, Role, SessionRef};
+use tokn_session_core::{AgentEvent, SessionRef};
+use tokn_session_engine::SessionState;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,24 +67,18 @@ impl ControlKind {
     }
   }
 
-  pub(crate) fn prepare(self, session: &LoadedSession) -> Result<(ControlTarget, String), String> {
+  pub(crate) fn prepare(self, session: &SessionState) -> Result<(ControlTarget, String), String> {
     match self {
       Self::Steer => Ok((ControlTarget::ActiveTurn, String::new())),
       Self::Edit => {
-        let message = session
+        let turn = session
           .events
-          .iter()
-          .rev()
-          .find_map(|event| {
-            if let AgentEvent::Message(message) = event
-              && message.role == Role::User
-              && !event.is_hidden()
-            {
-              return Some(message);
-            }
-            None
-          })
+          .turns()
+          .next_back()
           .ok_or("The session has no visible user message to edit")?;
+        let AgentEvent::Message(message) = &session.events[turn.prompt] else {
+          unreachable!("turns start at user prompts")
+        };
         let expected_message_id = message
           .message_id
           .clone()
@@ -184,26 +179,27 @@ mod tests {
 
   #[test]
   fn edit_targets_the_last_visible_user_message_and_preserves_its_text() {
-    let session: LoadedSession = serde_json::from_value(json!({
-      "reference": { "id": "fixture", "path": "fixture.db", "message_count": 4 },
-      "history_status": "Complete",
-      "events": [
-        message(Some("older"), "user", "Earlier", true),
-        message(Some("latest"), "user", "Last\nask", true),
-        message(Some("answer"), "assistant", "A reply", true),
-        message(Some("hidden"), "user", "Internal context", false),
-      ],
-    }))
+    let mut events: Vec<AgentEvent> = serde_json::from_value(json!([
+      message(Some("older"), "user", "Earlier", true),
+      message(Some("latest"), "user", "Last\nask", true),
+      message(Some("answer"), "assistant", "A reply", true),
+      message(Some("hidden"), "user", "Internal context", false),
+    ]))
     .unwrap();
-    let (target, text) = ControlKind::Edit.prepare(&session).unwrap();
+    let state = |events: Vec<AgentEvent>| SessionState {
+      reference: serde_json::from_value(
+        json!({ "id": "fixture", "path": "fixture.db", "message_count": events.len() }),
+      )
+      .unwrap(),
+      history_status: tokn_session_core::SessionHistoryStatus::Complete,
+      events: events.into(),
+    };
+    let (target, text) = ControlKind::Edit.prepare(&state(events.clone())).unwrap();
     assert_eq!(text, "Last\nask");
     assert!(matches!(target, ControlTarget::LastMessage(id) if id == "latest"));
 
-    let mut unaddressable = session;
-    unaddressable
-      .events
-      .push(serde_json::from_value(message(None, "user", "Missing ID", true)).unwrap());
-    assert!(ControlKind::Edit.prepare(&unaddressable).is_err());
+    events.push(serde_json::from_value(message(None, "user", "Missing ID", true)).unwrap());
+    assert!(ControlKind::Edit.prepare(&state(events)).is_err());
   }
 
   fn message(id: Option<&str>, role: &str, text: &str, display: bool) -> serde_json::Value {
@@ -214,6 +210,7 @@ mod tests {
       "role": role,
       "delivery": "unspecified",
       "phase": "finished",
+      "text_update": "snapshot",
       "text": text,
       "provenance": { "source": "fixture", "display": display },
     })

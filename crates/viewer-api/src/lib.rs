@@ -64,7 +64,7 @@ struct ApiState {
 pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 /// Version of the SDK contract served by the Viewer API.
-pub const SDK_PROTOCOL_VERSION: u32 = 36;
+pub const SDK_PROTOCOL_VERSION: u32 = 39;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -354,13 +354,7 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
   if audience == Audience::Hosted
     && matches!(
       command,
-      "list_session_children"
-        | "load_event_page"
-        | "inspect_session_event"
-        | "load_event_detail"
-        | "load_trajectory_event_page"
-        | "acknowledge_session_attention"
-        | "load_session_image"
+      "list_session_children" | "inspect_session_event" | "acknowledge_session_attention" | "load_session_image"
     )
   {
     let field = if command == "list_session_children" {
@@ -400,7 +394,6 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
     "open_session_list" if audience == Audience::Local => call!(open_local_session_list),
     "open_session_list" => call!(open_session_list),
     "release_session_list" => call!(release_session_list),
-    "load_event_page" => call!(load_event_page),
     "open_session" => call!(open_session),
     "release_session" => call!(release_session),
     "subscribe_background_updates" => call!(subscribe_background),
@@ -445,8 +438,6 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
       serde_json::to_value(result)
     }
     "update_session_view" => call!(update_session_view),
-    "load_event_detail" => call!(load_event_detail),
-    "load_trajectory_event_page" => call!(load_trajectory_event_page),
     "acknowledge_session_attention" => call!(acknowledge_session_attention),
     "get_session_index_progress" => serde_json::to_value(service.session_index_progress()),
     "retry_session_index" => serde_json::to_value(
@@ -484,7 +475,7 @@ struct StreamSubscription {
 
 async fn general_events(State(state): State<ApiState>) -> Result<Response, ApiError> {
   match state.access.audience() {
-    Audience::Local => local::events(state),
+    Audience::Local => local::events(state, None),
     Audience::Hosted => Ok(event_stream(state, None)?.into_response()),
   }
 }
@@ -492,11 +483,12 @@ async fn general_events(State(state): State<ApiState>) -> Result<Response, ApiEr
 async fn scoped_events(
   State(state): State<ApiState>,
   Json(request): Json<StreamSubscription>,
-) -> Result<impl IntoResponse, ApiError> {
-  if state.access.audience() == Audience::Local {
-    return Err(error(StatusCode::METHOD_NOT_ALLOWED, "Use GET for local Viewer events"));
+) -> Result<Response, ApiError> {
+  let prefix = Some(request.into_prefix()?);
+  match state.access.audience() {
+    Audience::Local => local::events(state, prefix),
+    Audience::Hosted => Ok(event_stream(state, prefix)?.into_response()),
   }
-  event_stream(state, Some(request.into_prefix()?))
 }
 
 impl StreamSubscription {
@@ -530,7 +522,7 @@ fn stream_event(mut event: ViewerEvent, prefix: Option<&str>) -> Option<ViewerEv
       || (event.event == "session-updated" && event.payload["snapshot"] == true)
     {
       event.event = "session-subscriptions-lost".into();
-      event.payload = json!({"subscription_ids":[id]});
+      event.payload = Arc::new(json!({"subscription_ids":[id]}));
     }
   }
   Some(event)
@@ -770,7 +762,7 @@ mod tests {
     assert!(value["reader"]["edit_reason"].is_string());
     assert_eq!(
       value["sources"].as_array().unwrap().len(),
-      tokn_session_relay::PROVIDERS.len()
+      tokn_session_source::PROVIDERS.len()
     );
   }
 
@@ -1009,21 +1001,30 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let response = app
-      .oneshot(
-        Request::builder()
-          .method(Method::POST)
-          .uri("/api/v1/load_event_page")
-          .header(header::AUTHORIZATION, "Bearer test-secret")
-          .header(header::CONTENT_TYPE, "application/json")
-          .body(Body::from(r#"{"request":{"session_key":"../../private-file"}}"#))
-          .unwrap(),
-      )
-      .await
-      .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let body = to_bytes(response.into_body(), 1024).await.unwrap();
-    assert!(!String::from_utf8_lossy(&body).contains("private-file"));
+    for (command, expected) in [
+      ("inspect_session_event", StatusCode::NOT_FOUND),
+      ("open_session", StatusCode::BAD_REQUEST),
+      ("load_session_details", StatusCode::BAD_REQUEST),
+    ] {
+      let response = app
+        .clone()
+        .oneshot(
+          Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/{command}"))
+            .header(header::AUTHORIZATION, "Bearer test-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+              r#"{"request":{"session_key":"../../private-file","subscription_id":"invalid","event_key":"unknown"}}"#,
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      assert_eq!(response.status(), expected, "{command}");
+      let body = to_bytes(response.into_body(), 1024).await.unwrap();
+      assert!(!String::from_utf8_lossy(&body).contains("private-file"));
+    }
   }
 
   #[tokio::test]
@@ -1127,7 +1128,7 @@ mod tests {
   #[tokio::test]
   async fn http_matches_core_and_sse_reports_live_updates() {
     use http_body_util::BodyExt;
-    use tokn_session_relay::{ProviderRoot, RelayConfig};
+    use tokn_session_source::{FeedConfig, ProviderRoot};
     use tokn_viewer_core::{
       model::ListSessionsRequest,
       relay::{RelayMode, RelaySettings},
@@ -1145,11 +1146,11 @@ mod tests {
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let config = RelayConfig::new(vec![ProviderRoot::new(
+    let config = FeedConfig::new(vec![ProviderRoot::new(
       serde_json::from_str("\"pi\"").unwrap(),
       sessions,
     )]);
-    let server = tokio::spawn(tokn_viewer_core::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
     service
       .relay
@@ -1221,16 +1222,18 @@ mod tests {
       .oneshot(
         Request::builder()
           .method(Method::POST)
-          .uri("/api/v1/load_event_page")
+          .uri("/api/v1/open_session")
           .header(header::CONTENT_TYPE, "application/json")
-          .body(Body::from(json!({"request":{"session_key":key}}).to_string()))
+          .body(Body::from(
+            json!({"request":{"session_key":key,"subscription_id":"read","level":"steps"}}).to_string(),
+          ))
           .unwrap(),
       )
       .await
       .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let page: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
-    assert!(page["total_events"].as_u64().unwrap() > 0);
+    assert!(page["state"]["total_events"].as_u64().unwrap() > 0);
     let response = app
       .clone()
       .oneshot(Request::builder().uri("/api/v1/events").body(Body::empty()).unwrap())

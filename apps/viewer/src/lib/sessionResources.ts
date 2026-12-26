@@ -41,4 +41,10 @@ export class SessionResources {
   remove(session_key: string) {
     for (const key of this.entries.keys()) if (JSON.parse(key)[0] === session_key) this.entries.delete(key);
   }
+  retain(session_key: string, visible: (key: string) => boolean) {
+    for (const key of this.entries.keys()) {
+      const [owner, , event] = JSON.parse(key) as string[];
+      if (owner === session_key && !visible(event)) this.entries.delete(key);
+    }
+  }
 }

@@ -2,12 +2,12 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   EventDetail,
-  EventSummary,
+  TimelineItem,
   ReasoningCardSummary,
   SessionSummary,
   ToolCardSummary,
   TrajectoryCardSummary,
-  TrajectoryEventPageState,
+  WorkGroup,
   UsageCardSummary,
 } from "../lib/types";
 import { EventCard } from "./EventCard";
@@ -76,15 +76,12 @@ function subagent(overrides: Partial<SessionSummary> = {}): SessionSummary {
     agent_nickname: "Hubble",
     agent_role: "reviewer",
     child_count: 0,
-    message_count: null,
-    event_count: null,
-    history_status: null,
     has_unread: false,
     ...overrides,
   };
 }
 
-function event(overrides: Partial<EventSummary> = {}): EventSummary {
+function event(overrides: Partial<TimelineItem> = {}): TimelineItem {
   return {
     event_key: "event.v1.1",
     type: "message",
@@ -130,12 +127,11 @@ function trajectory(overrides: Partial<TrajectoryCardSummary> = {}): TrajectoryC
   };
 }
 
-function trajectoryPage(
-  overrides: Partial<TrajectoryEventPageState> = {},
-): TrajectoryEventPageState {
+function workGroup(
+  overrides: Partial<WorkGroup> = {},
+): WorkGroup {
   return {
-    events: [],
-    total_events: 0,
+    members: [],
     has_loaded: true,
     is_loading: false,
     error: null,
@@ -144,7 +140,7 @@ function trajectoryPage(
 }
 
 function renderCard(
-  cardEvent: EventSummary,
+  cardEvent: TimelineItem,
   overrides: Partial<React.ComponentProps<typeof EventCard>> = {},
 ) {
   return render(
@@ -476,7 +472,7 @@ describe("EventCard whole-turn trajectories", () => {
     fireEvent.click(toggle);
     expect(props.on_toggle).toHaveBeenCalledWith("work");
 
-    rerender(<EventCard {...props} is_expanded trajectory_page={trajectoryPage({ events: [command], total_events: 1 })} />);
+    rerender(<EventCard {...props} is_expanded work_group={workGroup({ members: [command] })} />);
     expect(screen.getByRole("button", { name: "Shell: cargo check" })).toHaveAccessibleDescription(/exit 1/);
     expect(screen.getByRole("button", { name: "Inspect cargo check" })).toBeVisible();
   });
@@ -487,12 +483,12 @@ describe("EventCard whole-turn trajectories", () => {
     const command = event({ event_key: "build", type: "tool_call", tool: tool({ exit_code: 7 }) });
     const group = event({ event_key: "activity:start", type: "activity_group", summary: "1 command, 1 event",
       child_keys: [routine.event_key, command.event_key], single_tool_key: command.event_key });
-    const members = trajectoryPage({ events: [routine, command], total_events: 2 });
+    const members = workGroup({ members: [routine, command] });
     const props = {
       button_id: "work", event: work, is_selected: false, detail: null, detail_error: null, detail_loading: false,
       on_retry_detail: vi.fn(), on_select: vi.fn(), on_toggle: vi.fn(), on_trajectory_event_toggle: vi.fn(),
       hide_lifecycle: true, on_activity_load: vi.fn(), on_activity_visibility: vi.fn(), on_trajectory_retry: vi.fn(),
-      trajectory_page: transport === "scoped" ? trajectoryPage({ events: [group], total_events: 1 }) : members,
+      work_group: transport === "scoped" ? workGroup({ members: [group] }) : members,
     };
     const { rerender } = render(<EventCard {...props} is_expanded={false} />);
     expect(props.on_activity_load).not.toHaveBeenCalled();
@@ -501,10 +497,10 @@ describe("EventCard whole-turn trajectories", () => {
     if (transport === "scoped") {
       expect(props.on_activity_load).toHaveBeenCalledWith(group.event_key);
       expect(screen.getByText("Loading activity…")).toBeVisible();
-      rerender(<EventCard {...props} is_expanded activity_pages={new Map([[group.event_key, trajectoryPage({ error: "Offline" })]])} />);
+      rerender(<EventCard {...props} is_expanded activity_groups={new Map([[group.event_key, workGroup({ error: "Offline" })]])} />);
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
       expect(props.on_trajectory_retry).toHaveBeenCalledWith(group.event_key);
-      rerender(<EventCard {...props} is_expanded activity_pages={pages} />);
+      rerender(<EventCard {...props} is_expanded activity_groups={pages} />);
     }
     const toolToggle = screen.getByRole("button", { name: "Shell: cargo test", expanded: false });
     expect(toolToggle).toHaveAccessibleDescription("exit 7");
@@ -514,7 +510,7 @@ describe("EventCard whole-turn trajectories", () => {
     expect(props.on_select).toHaveBeenCalledWith(command.event_key);
     fireEvent.click(toolToggle);
     expect(props.on_trajectory_event_toggle).toHaveBeenCalledWith(work.event_key, command.event_key);
-    rerender(<EventCard {...props} is_expanded hide_lifecycle={false} activity_pages={pages}
+    rerender(<EventCard {...props} is_expanded hide_lifecycle={false} activity_groups={pages}
       trajectory_expanded_event_key={command.event_key} trajectory_expanded_detail={detail({ event_key: command.event_key,
         tool_output: { sections: [{ label: "Output", text: "compiler stopped", format: "text" }],
           truncated: false, original_size_bytes: 16, source_event_key: command.event_key } })} />);
@@ -587,7 +583,7 @@ describe("EventCard whole-turn trajectories", () => {
   it("keeps existing child items visible during a live refresh", () => {
     renderCard(event({ type: "trajectory", trajectory: trajectory({ status: "working" }) }), {
       is_expanded: true,
-      trajectory_page: trajectoryPage({ is_loading: true, has_loaded: false, events: [event({ summary: "Still visible" })] }),
+      work_group: workGroup({ is_loading: true, has_loaded: false, members: [event({ summary: "Still visible" })] }),
     });
     expect(screen.getByText("Still visible")).toBeInTheDocument();
     expect(screen.queryByText("Loading work groups…")).not.toBeInTheDocument();
@@ -664,10 +660,9 @@ describe("EventCard whole-turn trajectories", () => {
         on_toggle={onToggle}
         on_trajectory_event_toggle={onToggleChild}
         selected_event_key={message.event_key}
-        trajectory_page={trajectoryPage({
-          events: [message, nestedTool, delegation],
-          total_events: 3,
-        })}
+        work_group={workGroup({
+          members: [message, nestedTool, delegation],
+          })}
       />,
     );
 
@@ -699,12 +694,14 @@ describe("EventCard whole-turn trajectories", () => {
     children.push(event({ event_key: "search", type: "tool_call", tool: tool({ kind: "search", query: "state" }) }));
     const props = {button_id: "work", event: trajectoryEvent, is_selected: false, detail: null,
       detail_error: null, detail_loading: false, on_retry_detail: vi.fn(), on_select: vi.fn(), on_toggle: vi.fn(),
-      trajectory_page: trajectoryPage({events: children})};
+      work_group: workGroup({members: children})};
     const {rerender} = render(<EventCard {...props} is_expanded />);
     fireEvent.click(screen.getByRole("button", {name: "Read 4 files, performed 1 search"}));
     expect(screen.getByRole("button", {name: "Read: a.rs"})).toBeVisible();
-    rerender(<EventCard {...props} is_expanded={false} trajectory_page={{ ...props.trajectory_page, has_loaded: false }} />);
+    rerender(<EventCard {...props} is_expanded={false} work_group={{ ...props.work_group, has_loaded: false }} />);
     expect(screen.queryByRole("button", {name: "Read: a.rs"})).not.toBeInTheDocument();
+    expect(screen.queryByText("a.rs", { exact: true })).not.toBeInTheDocument();
+    expect(document.querySelector(".trajectory-section__item")).toBeNull();
     rerender(<EventCard {...props} is_expanded />);
     expect(screen.getByRole("button", {name: "Read: a.rs"})).toBeVisible();
   });
@@ -714,12 +711,12 @@ describe("EventCard whole-turn trajectories", () => {
     const test = event({ event_key: "test", type: "tool_call", tool: tool() });
     const group = event({ event_key: "activity:fix", type: "activity_group", summary: "1 command, 1 file edit",
       child_keys: [edit.event_key, test.event_key] });
-    const children = trajectoryPage({ events: [edit, test], total_events: 2 });
+    const children = workGroup({ members: [edit, test] });
     const onToggle = vi.fn();
     renderCard(event({ type: "trajectory", trajectory: trajectory({ tool_count: 2 }) }), {
       is_expanded: true,
-      trajectory_page: transport === "scoped" ? trajectoryPage({ events: [group], total_events: 1 }) : children,
-      activity_pages: new Map([[group.event_key, children]]), on_trajectory_event_toggle: onToggle,
+      work_group: transport === "scoped" ? workGroup({ members: [group] }) : children,
+      activity_groups: new Map([[group.event_key, children]]), on_trajectory_event_toggle: onToggle,
     });
     const editToggle = screen.getByRole("button", { name: "Edit: src/lexer.rs", expanded: false });
     const testToggle = screen.getByRole("button", { name: "Shell: cargo test", expanded: false });
@@ -733,7 +730,7 @@ describe("EventCard whole-turn trajectories", () => {
     const onRetry = vi.fn();
     const routine = event({ event_key: "event.routine", type: "lifecycle", title: "Turn started", role: null, is_bookkeeping: true });
     renderCard(trajectoryEvent, { is_expanded: true, hide_lifecycle: true,
-      trajectory_page: trajectoryPage({ events: [routine], total_events: 1, error: "Group unavailable" }),
+      work_group: workGroup({ members: [routine], error: "Group unavailable" }),
       on_trajectory_retry: onRetry });
     expect(screen.getByText(/No events match this filter in this turn/)).toHaveTextContent("1 event hidden");
     expect(screen.getByRole("alert")).toHaveTextContent("Group unavailable");
@@ -746,7 +743,7 @@ describe("EventCard whole-turn trajectories", () => {
     const onRetry = vi.fn();
     const { rerender } = renderCard(trajectoryEvent, {
       is_expanded: true,
-      trajectory_page: null,
+      work_group: null,
     });
 
     expect(screen.getByRole("status")).toHaveTextContent("Loading work groups");
@@ -764,7 +761,7 @@ describe("EventCard whole-turn trajectories", () => {
         on_select={vi.fn()}
         on_toggle={vi.fn()}
         on_trajectory_retry={onRetry}
-        trajectory_page={trajectoryPage({
+        work_group={workGroup({
           error: "trajectory record was unavailable",
         })}
       />,

@@ -2,8 +2,9 @@
 
 Provider-neutral types for agent session readers and viewers. `AgentEvent`
 represents messages, reasoning, tools, usage, compaction, lifecycle, metadata,
-and unknown provider records. `SessionHeader`, `SessionRef`, and `LoadedSession`
-describe discovery results and normalized histories.
+and unknown provider records. `NormalizedRecord` preserves source identity
+across zero or more observations. `SessionHeader` describes a discovery result
+and `SessionRef` identifies the conversation represented by an engine state.
 
 ```toml
 [dependencies]

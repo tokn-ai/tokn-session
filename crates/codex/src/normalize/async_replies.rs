@@ -13,6 +13,36 @@ pub(super) fn normalize(line: &RolloutLine, session_id: Option<String>) -> Optio
     return None;
   }
   let payload = &native["payload"];
+  let replies = parse_payload(payload)?;
+  let mut events: Vec<QuestionReplyEvent> = Vec::new();
+  for reply in replies {
+    let request_id = request_id(&reply.question_item_id);
+    let index = events
+      .iter()
+      .position(|event| event.request_id == request_id)
+      .unwrap_or_else(|| {
+        events.push(QuestionReplyEvent {
+          provider: Provider::Codex,
+          session_id: session_id.clone(),
+          request_id,
+          turn_id: string_field(payload, "turn_id"),
+          replies: Vec::new(),
+          native: payload.clone(),
+          timestamp: line.timestamp().map(str::to_owned),
+        });
+        events.len() - 1
+      });
+    events[index].replies.push(UserQuestionReply {
+      question_id: reply.question_item_id,
+      question: Some(reply.question),
+      header: None,
+      answers: vec![reply.answer],
+    });
+  }
+  Some(events.into_iter().map(AgentEvent::QuestionReply).collect())
+}
+
+pub(super) fn parse_payload(payload: &serde_json::Value) -> Option<Vec<AsyncQuestionReply>> {
   let text = match payload["type"].as_str()? {
     "user_message" => {
       // Preserve attachment-bearing messages intact rather than silently
@@ -44,33 +74,7 @@ pub(super) fn normalize(line: &RolloutLine, session_id: Option<String>) -> Optio
     }
     _ => return None,
   };
-  let replies = parse(&text)?;
-  let mut events: Vec<QuestionReplyEvent> = Vec::new();
-  for reply in replies {
-    let request_id = request_id(&reply.question_item_id);
-    let index = events
-      .iter()
-      .position(|event| event.request_id == request_id)
-      .unwrap_or_else(|| {
-        events.push(QuestionReplyEvent {
-          provider: Provider::Codex,
-          session_id: session_id.clone(),
-          request_id,
-          turn_id: string_field(payload, "turn_id"),
-          replies: Vec::new(),
-          native: payload.clone(),
-          timestamp: line.timestamp().map(str::to_owned),
-        });
-        events.len() - 1
-      });
-    events[index].replies.push(UserQuestionReply {
-      question_id: reply.question_item_id,
-      question: Some(reply.question),
-      header: None,
-      answers: vec![reply.answer],
-    });
-  }
-  Some(events.into_iter().map(AgentEvent::QuestionReply).collect())
+  parse(&text)
 }
 
 fn request_id(question_id: &str) -> Option<String> {

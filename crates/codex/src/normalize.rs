@@ -2,6 +2,7 @@ mod async_replies;
 mod code_mode;
 mod communication;
 mod diagnostics;
+mod duplicate_outputs;
 mod goals;
 #[cfg(test)]
 mod image_tests;
@@ -30,6 +31,21 @@ use crate::event::CodexLine;
 use code_mode::{DecodedCodeModeCall, decode_call, decode_output};
 use communication::{normalize_agent_message, normalize_inter_agent_communication};
 use item_lifecycle::{normalize_item_lifecycle, normalize_legacy_item_completed};
+
+/// A completed UserMessage can be an async answer or metadata. Apply the same
+/// rules during backward discovery as when emitting the chronological page.
+pub(crate) fn is_canonical_prompt(payload: &Value) -> bool {
+  async_replies::parse_payload(payload).is_none()
+    && normalize_item_lifecycle(None, payload, Phase::Finished, None)
+      .iter()
+      .any(|event| matches!(event, AgentEvent::Message(m) if m.role == Role::User) && !event.is_hidden())
+}
+
+pub(crate) fn is_legacy_prompt(payload: &Value) -> bool {
+  async_replies::parse_payload(payload).is_none()
+    && (payload["message"].as_str().is_some_and(|text| !text.is_empty())
+      || !images::legacy_user_images(payload).is_empty())
+}
 
 const MAX_PENDING_CODE_MODE_CALLS: usize = 256;
 
@@ -173,6 +189,10 @@ impl CodexNormalizer {
   }
 
   pub fn normalize(&mut self, line: CodexLine) -> Vec<AgentEvent> {
+    self.normalize_with_native(line).0
+  }
+
+  pub(crate) fn normalize_with_native(&mut self, line: CodexLine) -> (Vec<AgentEvent>, Value) {
     let timestamp = line.timestamp().map(str::to_string);
     // Delivery metadata belongs only to the immediately following raw record.
     // Track it before filtering: the first child-task marker is a consumed
@@ -186,12 +206,12 @@ impl CodexNormalizer {
       .as_mut()
       .is_some_and(|boundary| !boundary.accepts(line.item()))
     {
-      return Vec::new();
+      return (Vec::new(), line.into_native());
     }
 
     let metadata = self.response_context.observe(&line);
     let goal = self.goals.observe(&line, self.session_id.as_deref());
-    let mut events = self.normalize_accepted_line(line, timestamp, communication_trigger);
+    let (mut events, native) = self.normalize_accepted_line(line, timestamp, communication_trigger);
     events.extend(goal);
     if let Some(metadata) = metadata.filter(|_| self.response_context.owns_session(self.session_id.as_deref())) {
       for event in &mut events {
@@ -202,7 +222,7 @@ impl CodexNormalizer {
         }
       }
     }
-    events
+    (events, native)
   }
 
   fn normalize_accepted_line(
@@ -210,7 +230,7 @@ impl CodexNormalizer {
     line: CodexLine,
     timestamp: Option<String>,
     communication_trigger: Option<bool>,
-  ) -> Vec<AgentEvent> {
+  ) -> (Vec<AgentEvent>, Value) {
     let duplicate_generation = self.generation_dedup.observe(
       line.item(),
       matches!(self.history_mode, CodexRolloutHistoryMode::Paginated),
@@ -222,24 +242,30 @@ impl CodexNormalizer {
       self.session_id.clone(),
       matches!(self.history_mode, CodexRolloutHistoryMode::Paginated),
     ) {
-      return self.observe_models(events);
+      return (self.observe_models(events), line.into_native());
     }
     if duplicate_generation {
-      return Vec::new();
+      return (Vec::new(), line.into_native());
     }
     if let Some(events) = async_replies::normalize(&line, self.session_id.clone()) {
-      return events;
+      return (events, line.into_native());
     }
     if let Some(events) = self.question_replies.output(&line, self.session_id.clone()) {
-      return events;
+      return (events, line.into_native());
     }
-    let events = self.normalize_item(line.into_item(), timestamp, communication_trigger);
+    let (item, native) = line.into_parts();
+    let events = self.normalize_item(item, timestamp, communication_trigger);
     self.question_replies.observe(&events);
-    self.observe_models(events)
+    (self.observe_models(events), native)
   }
 
   /// Seed a lazy reader without inventing a source event at the window edge.
-  pub(crate) fn seed_model(&mut self, baseline: Option<&tokn_session_core::ModelObservation>) {
+  pub(crate) fn seed_window(
+    &mut self,
+    baseline: Option<&tokn_session_core::ModelObservation>,
+    tokens: crate::records::TokenBaseline,
+  ) {
+    self.records.tokens = tokens;
     if let Some(baseline) = baseline {
       self.model = Some(baseline.model.clone());
       self.model_provider.clone_from(&baseline.model.model_provider);
@@ -914,6 +940,7 @@ fn normalize_message(session_id: Option<String>, item: MessageItem, timestamp: O
   }
 
   vec![AgentEvent::Message(MessageEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     response_metadata: None,
     images,
     provenance: None,
@@ -937,6 +964,7 @@ fn normalize_reasoning(session_id: Option<String>, item: ReasoningItem, timestam
   }
 
   vec![AgentEvent::Reasoning(ReasoningEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     provenance: None,
     provider: Provider::Codex,
     session_id,
@@ -1102,6 +1130,11 @@ fn normalize_reasoning_event(
     return Vec::new();
   };
   vec![AgentEvent::Reasoning(ReasoningEvent {
+    text_update: if phase == Phase::Delta {
+      tokn_session_core::TextUpdate::Append
+    } else {
+      tokn_session_core::TextUpdate::Snapshot
+    },
     provenance: None,
     provider: Provider::Codex,
     session_id,
@@ -1596,6 +1629,11 @@ fn message_event(
   timestamp: Option<String>,
 ) -> AgentEvent {
   AgentEvent::Message(MessageEvent {
+    text_update: if phase == Phase::Delta {
+      tokn_session_core::TextUpdate::Append
+    } else {
+      tokn_session_core::TextUpdate::Snapshot
+    },
     response_metadata: None,
     images: Vec::new(),
     provenance: None,
@@ -1829,18 +1867,18 @@ mod tests {
     assert!(message.text.is_empty());
     assert_eq!(message.images.len(), 4);
     assert!(
-      matches!(&message.images[0].source, tokn_session_core::MessageImageSource::Unavailable { reference: Some(reference) } if reference == "file-opaque")
+      matches!(&message.images[0].source, tokn_session_core::RecordedImageSource::Unavailable { reference: Some(reference) } if reference == "file-opaque")
     );
     assert!(matches!(
       &message.images[1].source,
-      tokn_session_core::MessageImageSource::DataUrl { .. }
+      tokn_session_core::RecordedImageSource::DataUrl { .. }
     ));
     assert!(matches!(
       &message.images[2].source,
-      tokn_session_core::MessageImageSource::Unavailable { .. }
+      tokn_session_core::RecordedImageSource::Unavailable { .. }
     ));
     assert!(
-      matches!(&message.images[3].source, tokn_session_core::MessageImageSource::LocalFile { path } if path.to_str() == Some("/tmp/local.png"))
+      matches!(&message.images[3].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("/tmp/local.png"))
     );
   }
 
@@ -1884,11 +1922,11 @@ mod tests {
     );
     assert!(matches!(
       &message.images[0].source,
-      tokn_session_core::MessageImageSource::Unavailable { .. }
+      tokn_session_core::RecordedImageSource::Unavailable { .. }
     ));
     assert!(matches!(
       &message.images[1].source,
-      tokn_session_core::MessageImageSource::LocalFile { .. }
+      tokn_session_core::RecordedImageSource::LocalFile { .. }
     ));
   }
 

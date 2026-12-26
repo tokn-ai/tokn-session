@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type TouchEvent, type WheelEvent } from "react";
 
 import { flushReadingPositions, readReadingPosition, saveReadingPosition } from "./readingPosition";
 import { createTimelineRowIndex, visibleTimelineRows } from "./timelineRows";
@@ -20,6 +20,11 @@ interface TimelineScrollOptions {
   initial_page_loaded: boolean;
   last_event?: string;
   on_follow_change?: (following: boolean) => void;
+  has_newer?: boolean;
+  window_cursor?: string;
+  on_older?: () => void;
+  on_newer?: () => void;
+  on_prefetch?: (earlier: boolean) => void;
 }
 
 const BOTTOM_THRESHOLD = 48;
@@ -37,12 +42,16 @@ function restorePosition(timeline: HTMLElement, position: ScrollPosition, rows?:
 }
 
 /** One owner for both React updates and asynchronous changes to layout. */
-export function useTimelineScroll({ session_key, initial_page_loaded, last_event, on_follow_change }: TimelineScrollOptions) {
-  const [isFollowing, setIsFollowing] = useState(true);
+export function useTimelineScroll({
+  session_key, initial_page_loaded, last_event, on_follow_change, has_newer = false, window_cursor, on_older, on_newer, on_prefetch,
+}: TimelineScrollOptions) {
+  const [isFollowing, setIsFollowing] = useState(!has_newer);
   const [returnPosition, setReturnPosition] = useState<ScrollPosition | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const focusedDisclosure = useRef<HTMLButtonElement | null>(null);
+  const gesture = useRef({ until: 0, requested: false });
+  const lastTouch = useRef<{ x: number; y: number } | null>(null);
   const rowIndex = useMemo(createTimelineRowIndex, []);
   const inputFrame = useRef<number | null>(null);
   const observation = useRef<{
@@ -53,7 +62,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
   const state = useRef({
     session_key,
     initialized: false,
-    following: true,
+    following: !has_newer,
     user_scroll: false,
     downward_scroll: false,
     position: null as ScrollPosition | null,
@@ -105,6 +114,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
         }));
       if (anchors.length) saveReadingPosition(state.current.session_key, {
         anchors, last_event, at_end: state.current.following,
+        ...(!state.current.following && window_cursor ? { window_cursor } : {}),
       });
     }
   }
@@ -134,8 +144,9 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
         && bottom - timeline.scrollTop < BOTTOM_THRESHOLD) {
         state.current.user_scroll = false;
         state.current.downward_scroll = false;
-        setFollowing(true);
+        setFollowing(!has_newer);
         capture();
+        approachEdge(timeline, false);
         return true;
       }
       return false;
@@ -144,8 +155,12 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
     state.current.downward_scroll = false;
     // Even a small upward gesture pauses following. The proximity threshold
     // only resumes it when the reader actually moves down toward the end.
-    setFollowing(movement > 0 && bottom - timeline.scrollTop < BOTTOM_THRESHOLD);
+    setFollowing(!has_newer && movement > 0 && bottom - timeline.scrollTop < BOTTOM_THRESHOLD);
     capture();
+    // A layout effect or ResizeObserver can accept the gesture before its
+    // native scroll event or animation frame. Check the edge in that same
+    // operation so all three paths deliver it once.
+    approachEdge(timeline, movement < 0);
     return true;
   }
 
@@ -187,15 +202,17 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
   useLayoutEffect(() => {
     if (state.current.session_key !== session_key) {
       flushReadingPositions();
+      gesture.current.until = 0;
+      lastTouch.current = null;
       focusedDisclosure.current = null;
-      setIsFollowing(true);
+      setIsFollowing(!has_newer);
       setReturnPosition(null);
-      state.current = { session_key, initialized: false, following: true, user_scroll: false, downward_scroll: false, position: null };
+      state.current = { session_key, initialized: false, following: !has_newer, user_scroll: false, downward_scroll: false, position: null };
     }
     if (session_key && initial_page_loaded && !state.current.initialized) {
       const saved = last_event ? readReadingPosition(session_key) : null;
       if (saved) {
-        const following = saved.at_end && saved.last_event === last_event;
+        const following = !has_newer && saved.at_end && saved.last_event === last_event;
         setFollowing(following);
         if (!following && timelineRef.current) {
           const timeline = timelineRef.current;
@@ -216,7 +233,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
           capture();
         }
       } else {
-        setFollowing(true);
+        setFollowing(!has_newer);
       }
       state.current.initialized = true;
     }
@@ -253,6 +270,28 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
     observation.current = { observer, timeline, content };
   });
 
+  // React commits, resize observers and anchor restoration also cause scroll
+  // events. Only a reader gesture may move the history window. A fresh
+  // gesture can page a short conversation even when the scroll box is full.
+  function approachEdge(timeline: HTMLElement, upward: boolean) {
+    if (gesture.current.requested || gesture.current.until <= performance.now() || !state.current.initialized) return;
+    const load = upward ? on_older : has_newer && on_newer;
+    if (!load) return;
+    const bottom = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
+    const distance = upward ? timeline.scrollTop : bottom - timeline.scrollTop;
+    const threshold = Math.min(320, timeline.clientHeight * 0.4, bottom * 0.25);
+    if (distance > threshold + 1) {
+      // Read one adjacent page on directional intent. Only the narrower
+      // commit threshold may move the anchor or change the visible rows.
+      if (distance <= Math.min(timeline.clientHeight * 1.5, bottom * 0.55)) on_prefetch?.(upward);
+      return;
+    }
+    gesture.current.requested = true;
+    setFollowing(false);
+    capture();
+    load();
+  }
+
   function onScroll() {
     const timeline = timelineRef.current;
     if (!timeline || !state.current.initialized) return;
@@ -265,18 +304,45 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
 
   function noteUserScroll(upward?: boolean) {
     focusedDisclosure.current = null;
+    gesture.current = { until: performance.now() + 500, requested: false };
     state.current.user_scroll = true;
     state.current.downward_scroll = upward === false;
     if (upward) setFollowing(false);
     if (inputFrame.current !== null) cancelAnimationFrame(inputFrame.current);
     inputFrame.current = requestAnimationFrame(() => {
       inputFrame.current = null;
+      const timeline = timelineRef.current;
+      if (timeline && upward !== undefined && state.current.user_scroll) {
+        acceptUserScroll();
+        // A short page or an upward gesture at the top may never scroll.
+        if (state.current.user_scroll) approachEdge(timeline, upward);
+      }
       state.current.user_scroll = false;
       state.current.downward_scroll = false;
     });
   }
 
+  function wheel(event: WheelEvent<HTMLDivElement>) {
+    // Pinch-to-zoom also produces wheel events. Dialogs rendered through a
+    // portal bubble through React even when they are outside the timeline.
+    if (event.defaultPrevented || event.ctrlKey || event.shiftKey || !event.currentTarget.contains(event.target as Node)) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) noteUserScroll(event.deltaY < 0);
+  }
+
+  function touch(event: TouchEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
+    const previous = lastTouch.current;
+    const point = event.touches.length === 1 ? event.touches[0] : undefined;
+    lastTouch.current = point ? { x: point.clientX, y: point.clientY } : null;
+    if (!previous || !point || event.type !== "touchmove") return;
+    const movement = point.clientY - previous.y;
+    // A short page can have no native scroll event. Use the finger's
+    // vertical direction, ignoring horizontal pans and pinch gestures.
+    if (Math.abs(movement) > Math.abs(point.clientX - previous.x)) noteUserScroll(movement > 0);
+  }
+
   function pause(disclosure?: HTMLButtonElement) {
+    gesture.current.until = 0;
     focusedDisclosure.current = disclosure ?? null;
     state.current.user_scroll = false;
     state.current.downward_scroll = false;
@@ -286,6 +352,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
   }
 
   function jumpToLatest() {
+    gesture.current.until = 0;
     focusedDisclosure.current = null;
     setReturnPosition(null);
     state.current.user_scroll = false;
@@ -317,6 +384,6 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
     setReturnPosition(null);
   }
 
-  return { timelineRef, contentRef, onScroll, noteUserScroll, pause, reveal, jumpToLatest,
+  return { timelineRef, contentRef, onScroll, noteUserScroll, wheel, touch, pause, reveal, jumpToLatest,
     returnToPosition, canReturn: !!returnPosition, isFollowing };
 }
