@@ -211,6 +211,7 @@ fi
     run_case extensions::sdk_applies_opencode_extensions_to_a_managed_runtime || result=1
     run_case extensions::session_denials::sdk_keeps_opencode_tool_denials_on_one_session || result=1
     run_case planned_ownership::sdk_releases_opencode_planned_ownership_after_model_refusal || result=1
+    run_case planned_ownership::sdk_releases_opencode_planned_ownership_after_tool_denials_refusal || result=1
     if [ -n "$2" ]; then
       suite="$binaries/$2"
       install -m 755 /fixtures/grok "$binaries/grok"

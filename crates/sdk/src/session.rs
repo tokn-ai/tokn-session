@@ -1616,6 +1616,7 @@ mod tests {
         Err(Error::InvalidResponse(_))
       ));
     }
+    assert!(decode_event(raw("unrelated", json!({}))).unwrap().is_none());
     let attention = decode_event(raw("session-interactions-changed", json!({"session_key":"opaque"})))
       .unwrap()
       .unwrap();

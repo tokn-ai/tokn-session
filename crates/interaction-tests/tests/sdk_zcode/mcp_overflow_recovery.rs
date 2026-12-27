@@ -16,8 +16,8 @@ use tokn_interaction_core::{
   InteractionRequest, InteractionService, McpServer, MessageInput, Ownership, Provider, Reply, RuntimeDescriptor,
   RuntimeEvent, RuntimeEventKind, SessionTarget,
   runtime::{
-    CreateNativeSessionRequest, CreatedNativeSession, NativeSessionDescriptor, ProfileDescriptor, RuntimeCoordinator,
-    RuntimeHandle, RuntimeHost, SessionBinding,
+    CreateNativeSessionRequest, CreatedNativeSession, NativeCreationError, NativeSessionDescriptor, ProfileDescriptor,
+    RuntimeCoordinator, RuntimeHandle, RuntimeHost, SessionBinding,
   },
   session_ownership::SessionOwnership,
 };
@@ -544,7 +544,7 @@ impl RuntimeHandle for FixtureHandle {
   fn create_native<'a>(
     &'a self,
     request: &'a CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, NativeCreationError>> {
     Box::pin(async move {
       self.adapter.probes.creations.fetch_add(1, Ordering::Relaxed);
       let id = request

@@ -1,12 +1,12 @@
 use super::{
-  MODEL, has_current_prompt, is_native_web_search, launch, model_config, model_tools, only_runtime, profile_input,
-  wait_idle,
+  MODEL, has_current_prompt, is_native_web_search, model_config, model_tools, only_runtime, profile_input, wait_idle,
 };
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, time::Duration};
+use tokio::time::timeout;
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, DaemonError, Error, HostedClient, InputDeliveryStatus, InputReceiptLookup, Message, Uuid,
-  codex::CodexWebSearchPolicy,
+  Client, DaemonError, Error, Event, HostedClient, InputDeliveryStatus, InputReceiptLookup, Message, Provider,
+  SessionObservation, SessionObserver, SessionView, UpdateLevel, Uuid, codex::CodexWebSearchPolicy,
 };
 
 const DEFAULT_PROFILE: &str = "Offline Codex receipt fixture default";
@@ -14,6 +14,7 @@ const PROFILE: &str = "Offline Codex receipt fixture selected profile";
 const INITIAL_PROMPT: &str = "Initialize the local Codex receipt fixture.";
 const ATTACHED_PROMPT: &str = "Accept the attached local image in this follow-up.";
 const FRESH_PROMPT: &str = "Reply after resuming the exact thread on its current profile.";
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(20);
 // A solid 32×32 PNG for the actual Codex follow-up.
 const PNG: &[u8] = &[
   137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0, 32, 8, 2, 0, 0, 0, 252, 24, 237,
@@ -67,7 +68,36 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
     .iter()
     .find(|profile| profile.name == PROFILE)
     .ok_or("Missing selected Codex profile")?;
-  let (draft, session) = launch(&client, &project, &profile.profile_id, INITIAL_PROMPT).await?;
+  let draft = client
+    .prepare_session_using(
+      &project,
+      Provider::Codex,
+      Some(&profile.profile_id),
+      Uuid::new_v4(),
+      INITIAL_PROMPT,
+    )
+    .await?;
+  let mut observer = SessionObserver::for_creation(draft.request_id, UpdateLevel::Messages);
+  let SessionObservation::Ready(client) = timeout(OBSERVATION_TIMEOUT, observer.next()).await?? else {
+    return Err("The observer did not subscribe before creation".into());
+  };
+  let session = client.create_session(&draft).await?;
+  timeout(OBSERVATION_TIMEOUT, async {
+    loop {
+      match observer.next().await? {
+        SessionObservation::Changed {
+          event: Event::ManagedSessionChanged(snapshot),
+          ..
+        } => {
+          assert_eq!(snapshot.request_id, draft.request_id);
+          return Ok::<_, Error>(());
+        }
+        SessionObservation::Changed { .. } | SessionObservation::Refresh(_) => {}
+        _ => panic!("The observer lost its subscription during creation"),
+      }
+    }
+  })
+  .await??;
   assert!(
     !model_tools(&model, 1, INITIAL_PROMPT)
       .await?
@@ -77,6 +107,8 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   let snapshot = wait_idle(&session).await?;
   let native = snapshot.session_id.ok_or("Missing exact native Codex thread")?;
   let key = snapshot.session_key.ok_or("Missing exact SDK session key")?;
+  observer.pin_session(&key)?;
+  let original = wait_for_prompt(&mut observer, &key, INITIAL_PROMPT).await?;
   let runtime = only_runtime(&client, &profile.profile_id, profiles.revision).await?;
   let hosted = hosted_client().await?;
   let hosted_session = hosted.session_by_key(&key);
@@ -112,6 +144,8 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
     "The real Codex follow-up did not deliver its image"
   );
   wait_idle(&session).await?;
+  let followup = wait_for_prompt(&mut observer, &key, ATTACHED_PROMPT).await?;
+  assert_eq!(followup.cursor().subscription_id, original.cursor().subscription_id);
   assert_eq!(
     hosted_session.lookup_input_receipt(&lookup).await?.status,
     InputDeliveryStatus::Accepted
@@ -123,18 +157,48 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
     .await?;
   assert_eq!(updated.revision, profiles.revision + 1);
   client.shutdown().await?;
-  assert!(Client::connect().await?.is_none());
   drop((client, session, upload, hosted_session, hosted));
+  timeout(OBSERVATION_TIMEOUT, async {
+    loop {
+      match observer.next().await? {
+        SessionObservation::Stale => return Ok::<_, Error>(()),
+        SessionObservation::Changed { .. } | SessionObservation::Refresh(_) | SessionObservation::Window(_) => {}
+        _ => panic!("Unexpected observation before a daemon was started"),
+      }
+    }
+  })
+  .await??;
+  assert!(
+    timeout(Duration::from_secs(2), observer.next()).await.is_err(),
+    "The offline observer must report stale once, then wait for a daemon"
+  );
+  assert!(Client::connect().await?.is_none());
+  assert_eq!(model.requests().len(), 2, "Passive observation sent model input");
 
-  let client = Client::connect_or_start(&cli).await?;
+  Client::connect_or_start(&cli).await?;
+  let SessionObservation::Ready(client) = timeout(OBSERVATION_TIMEOUT, observer.next()).await?? else {
+    return Err("The observer did not subscribe to the replacement daemon".into());
+  };
   let hosted = hosted_client().await?;
   assert_cold(&client, &model).await?;
   let by_key = client.session_by_key(key.clone());
+  let restored_view = wait_for_prompt(&mut observer, &key, ATTACHED_PROMPT).await?;
+  assert_ne!(
+    restored_view.cursor().subscription_id,
+    original.cursor().subscription_id
+  );
+  assert!(contains_prompt(&restored_view, INITIAL_PROMPT));
+  assert!(by_key.pending_interactions().await?.is_empty());
   let hosted_by_key = hosted.session_by_key(&key);
   let by_request = client
     .recover_session(&draft, Some(&key))
     .await?
     .ok_or("Missing prepared Codex launch after restart")?;
+  let recovered = by_request.snapshot().await?.ok_or("Missing recovered Codex session")?;
+  assert_eq!(recovered.request_id, draft.request_id);
+  assert_eq!(recovered.session_id.as_deref(), Some(native.as_str()));
+  assert_eq!(recovered.session_key.as_deref(), Some(key.as_str()));
+  assert_cold(&client, &model).await?;
   let restored: InputReceiptLookup = serde_json::from_str(&saved_lookup)?;
   assert_eq!(restored.request_id(), request_id);
   assert_eq!(restored.session_key(), key);
@@ -225,11 +289,38 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   let resumed = only_runtime(&client, &profile.profile_id, updated.revision).await?;
   assert_ne!(resumed.instance_id, runtime.instance_id);
   assert_eq!(model.requests().len(), 3);
+  wait_for_prompt(&mut observer, &key, FRESH_PROMPT).await?;
+  observer.close().await?;
   client.shutdown().await?;
   assert!(Client::connect().await?.is_none());
   assert_eq!(fs::read_to_string(config_path)?, config);
   assert_eq!(fs::read_to_string(notes)?, project_bytes);
   Ok(())
+}
+
+fn contains_prompt(view: &SessionView, prompt: &str) -> bool {
+  view
+    .timeline()
+    .any(|row| row.role.as_deref() == Some("user") && row.summary.contains(prompt))
+}
+
+async fn wait_for_prompt(observer: &mut SessionObserver, key: &str, prompt: &str) -> TestResult<SessionView> {
+  timeout(OBSERVATION_TIMEOUT, async {
+    loop {
+      match observer.next().await? {
+        SessionObservation::Window(view) => {
+          assert_eq!(view.session_key(), key);
+          assert_eq!(view.level(), UpdateLevel::Messages);
+          if contains_prompt(&view, prompt) {
+            return Ok(view);
+          }
+        }
+        SessionObservation::Changed { .. } | SessionObservation::Refresh(_) => {}
+        _ => return Err("The observer lost its pinned session".into()),
+      }
+    }
+  })
+  .await?
 }
 
 async fn hosted_client() -> TestResult<Client> {

@@ -1,5 +1,6 @@
 //! Scope ZCode's reverse configuration requests to the exact native activation.
 use super::*;
+use tokn_interaction_core::runtime::NativeCreationError;
 use tokn_zcode_protocol::subagent_config::{
   ZCodeSubagentConfiguration, ZCodeSubagentSource,
   wire::{
@@ -145,12 +146,18 @@ impl ZCodeAdapter {
     servers: &[McpServer],
     revision: u64,
     subagents: &ZCodeSubagentConfiguration,
-  ) -> Result<CreatedSession, InteractionError> {
-    let subagents = self.prepare_subagent_configuration(revision, subagents)?;
+  ) -> Result<CreatedSession, NativeCreationError> {
+    let subagents = self
+      .prepare_subagent_configuration(revision, subagents)
+      .map_err(NativeCreationError::NotDispatched)?;
     let mcp = (!servers.is_empty())
       .then(|| mcp_replace::Configuration::for_activation(self, servers))
-      .transpose()?;
-    self.create_session_native(id, model, mcp, subagents).await
+      .transpose()
+      .map_err(NativeCreationError::NotDispatched)?;
+    self
+      .create_session_native(id, model, mcp, subagents)
+      .await
+      .map_err(NativeCreationError::MayHaveDispatched)
   }
 
   pub async fn resume_session_with_extensions(

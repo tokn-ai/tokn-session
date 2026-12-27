@@ -489,6 +489,21 @@ event bridge. Browser, Apell, and remote desktop use the selected host's
 Viewer API through their respective transports. After a lost Send response,
 the composer checks the exact retained receipt and keeps its draft until
 admission is confirmed.
+The local SDK observer subscribes before a caller reads a creation receipt.
+Pinning its native key opens a bounded live window on the same stream.
+`SessionObserver` and `SessionFeed` share scoped subscriptions, lease renewal,
+revision checks and gap recovery. The observer reports stale state once per
+disconnect and opens a fresh view of the pinned session on a verified
+replacement daemon. Observation never starts a daemon or restores a runtime.
+If locally managed Codex refuses to resume the exact thread because an
+existing writer owns it, plain-text Send can enqueue through the selected
+server's verified native history. The writer sharing the Codex queue
+consumes the message using its live thread settings. The daemon records queue
+admission and keeps uncertain replies fenced against replay.
+When OpenCode refuses initial tool denials or ZCode cannot verify its initial
+session configuration before native creation, the daemon releases the lease
+acquired by that attempt. Earlier owners and requests with an uncertain
+dispatch outcome retain their leases for recovery.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

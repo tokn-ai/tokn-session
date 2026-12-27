@@ -5,10 +5,14 @@
 use std::{
   fs::{File, OpenOptions},
   io::Write,
+  path::Path,
   process::{Child, Command},
   time::Duration,
 };
-use tokn_session_sdk::{Client, HistoryProvider, SessionQuery, UpdateLevel};
+use tokio::time::timeout;
+use tokn_session_sdk::{
+  Client, HistoryProvider, SessionObservation, SessionObserver, SessionQuery, SessionView, UpdateLevel,
+};
 use tokn_session_storage::SessionPaths;
 
 struct Host(Child);
@@ -18,6 +22,45 @@ impl Drop for Host {
     let _ = self.0.kill();
     let _ = self.0.wait();
   }
+}
+
+async fn start_host(home: &Path) -> (Host, tokn_session_daemon::DaemonClient, Client, String) {
+  let paths = SessionPaths::from_home(home);
+  let mut host = Host(
+    // The packaged desktop binary exposes the same private daemon command.
+    Command::new(std::env::var_os("TOKN_TEST_DESKTOP").unwrap_or_else(|| env!("CARGO_BIN_EXE_tokn-session").into()))
+      .arg("daemon")
+      .env_clear()
+      .env("HOME", home)
+      .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+      .env("TMPDIR", std::env::temp_dir())
+      .spawn()
+      .unwrap(),
+  );
+  let (daemon, client, key) = timeout(Duration::from_secs(15), async {
+    let daemon = loop {
+      if let Some(daemon) = tokn_session_daemon::discover_in(&paths).await.unwrap() {
+        break daemon;
+      }
+      assert!(host.0.try_wait().unwrap().is_none());
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let client = Client::from_daemon(daemon.clone()).await.unwrap();
+    let query = SessionQuery {
+      providers: vec![HistoryProvider::Pi],
+      ..Default::default()
+    };
+    loop {
+      let result = client.list_sessions(&query, None, 8).await.unwrap();
+      if let Some(row) = result.sessions.into_iter().find(|row| row.session_id == "pi-test") {
+        break (daemon, client, row.session_key);
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+  })
+  .await
+  .expect("isolated daemon did not index Pi history");
+  (host, daemon, client, key)
 }
 
 fn prompt(file: &mut File, index: usize) {
@@ -55,41 +98,7 @@ async fn local_daemon_delivers_a_typed_feed_with_backfill_follow_and_release() {
       }
     }
   }
-  let paths = SessionPaths::from_home(root.path());
-  let mut host = Host(
-    // The packaged desktop binary exposes the same private daemon command.
-    Command::new(std::env::var_os("TOKN_TEST_DESKTOP").unwrap_or_else(|| env!("CARGO_BIN_EXE_tokn-session").into()))
-      .arg("daemon")
-      .env_clear()
-      .env("HOME", root.path())
-      .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-      .env("TMPDIR", std::env::temp_dir())
-      .spawn()
-      .unwrap(),
-  );
-  let (daemon, client, key) = tokio::time::timeout(Duration::from_secs(15), async {
-    let daemon = loop {
-      if let Some(daemon) = tokn_session_daemon::discover_in(&paths).await.unwrap() {
-        break daemon;
-      }
-      assert!(host.0.try_wait().unwrap().is_none());
-      tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    let client = Client::from_daemon(daemon.clone()).await.unwrap();
-    let query = SessionQuery {
-      providers: vec![HistoryProvider::Pi],
-      ..Default::default()
-    };
-    loop {
-      let result = client.list_sessions(&query, None, 8).await.unwrap();
-      if let Some(row) = result.sessions.into_iter().find(|row| row.session_id == "pi-test") {
-        break (daemon, client, row.session_key);
-      }
-      tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-  })
-  .await
-  .expect("isolated daemon did not index Pi history");
+  let (mut host, daemon, client, key) = start_host(root.path()).await;
   let session = client.session_by_key(&key);
   // The standalone terminal and the daemon start from the same bounded
   // tail. Reading one snapshot releases its lease but leaves a usable cursor.
@@ -202,7 +211,7 @@ async fn local_daemon_delivers_a_typed_feed_with_backfill_follow_and_release() {
     .clone();
   let id = feed.view().cursor().subscription_id.clone();
   prompt(&mut file, 6);
-  tokio::time::timeout(Duration::from_secs(12), async {
+  timeout(Duration::from_secs(12), async {
     loop {
       let view = feed
         .next()
@@ -254,7 +263,7 @@ async fn local_daemon_delivers_a_typed_feed_with_backfill_follow_and_release() {
   assert!(feed.view().detail(&oldest).is_none());
   assert_eq!(feed.view().timeline().next_back().unwrap().summary, "prompt 6");
   prompt(&mut file, 7);
-  tokio::time::timeout(Duration::from_secs(12), async {
+  timeout(Duration::from_secs(12), async {
     while let Some(view) = feed.next().await.unwrap() {
       if view.timeline().next_back().is_some_and(|row| row.summary == "prompt 7") {
         return;
@@ -279,11 +288,142 @@ async fn local_daemon_delivers_a_typed_feed_with_backfill_follow_and_release() {
     .call_checked::<()>("stop_daemon", serde_json::json!({}))
     .await
     .unwrap();
-  tokio::time::timeout(Duration::from_secs(10), async {
+  wait_for_exit(&mut host).await;
+}
+
+async fn wait_for_exit(host: &mut Host) {
+  timeout(Duration::from_secs(10), async {
     while host.0.try_wait().unwrap().is_none() {
       tokio::time::sleep(Duration::from_millis(30)).await;
     }
   })
   .await
   .unwrap();
+}
+
+#[tokio::test]
+async fn passive_observer_recovers_a_pinned_window_after_daemon_restart() {
+  // Discover the daemon through the public SDK just as an application would.
+  // Isolate HOME in a subprocess so concurrent tests keep their own environment.
+  const CHILD: &str = "TOKN_TEST_OBSERVER_HOME";
+  let Some(home) = std::env::var_os(CHILD) else {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+      .args([
+        "--exact",
+        "passive_observer_recovers_a_pinned_window_after_daemon_restart",
+        "--nocapture",
+      ])
+      .env_clear()
+      .env("HOME", root.path())
+      .env(CHILD, root.path())
+      .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+      .env("TMPDIR", std::env::temp_dir());
+    if let Some(app) = std::env::var_os("TOKN_TEST_DESKTOP") {
+      child.env("TOKN_TEST_DESKTOP", app);
+    }
+    assert!(child.status().unwrap().success());
+    return;
+  };
+  assert_eq!(std::env::var_os("HOME"), Some(home.clone()));
+  let home = Path::new(&home);
+  let directory = home.join(".pi/agent/sessions/test");
+  std::fs::create_dir_all(&directory).unwrap();
+  let mut file = File::create_new(directory.join("session.jsonl")).unwrap();
+  writeln!(
+    file,
+    r#"{{"type":"session","id":"pi-test","timestamp":"2026-01-01","cwd":"."}}"#
+  )
+  .unwrap();
+  for i in 0..6 {
+    prompt(&mut file, i);
+  }
+  let (mut host, _, client, key) = start_host(home).await;
+  let mut observer = SessionObserver::for_session(&key, UpdateLevel::Messages);
+  let SessionObservation::Ready(_) = next_observation(&mut observer).await else {
+    panic!("Missing original daemon subscription");
+  };
+  let original = next_window(&mut observer, &key, "prompt 5").await;
+  assert!(original.state().previous_cursor.is_some());
+  assert_eq!(original.timeline().count(), 3);
+
+  // A second subscription must not leak its richer projection into this one.
+  let other = client.session_by_key(&key).follow(UpdateLevel::All).await.unwrap();
+  let id = &original.cursor().subscription_id;
+  assert_ne!(id, &other.view().cursor().subscription_id);
+  prompt(&mut file, 6);
+  let updated = next_window(&mut observer, &key, "prompt 6").await;
+  assert_eq!(id, &updated.cursor().subscription_id);
+  assert_eq!(original.timeline().next_back().unwrap().summary, "prompt 5");
+  other.close().await.unwrap();
+
+  client.shutdown().await.unwrap();
+  wait_for_exit(&mut host).await;
+  timeout(Duration::from_secs(5), async {
+    loop {
+      match observer.next().await.unwrap() {
+        SessionObservation::Stale => break,
+        SessionObservation::Ready(_) => panic!("An offline observer must not start a daemon"),
+        _ => {}
+      }
+    }
+  })
+  .await
+  .expect("Observer did not report a disconnected daemon");
+  assert!(timeout(Duration::from_millis(600), observer.next()).await.is_err());
+  assert!(Client::connect().await.unwrap().is_none());
+  assert_eq!(observer.session_key(), Some(key.as_str()));
+  prompt(&mut file, 7);
+
+  let (mut replacement, _, _, rediscovered) = start_host(home).await;
+  assert_eq!(key, rediscovered);
+  let SessionObservation::Ready(reconnected) = next_observation(&mut observer).await else {
+    panic!("Missing replacement subscription");
+  };
+  let restored = next_window(&mut observer, &key, "prompt 7").await;
+  assert_ne!(id, &restored.cursor().subscription_id);
+  assert!(restored.state().previous_cursor.is_some());
+  assert_eq!(restored.timeline().count(), 3);
+  prompt(&mut file, 8);
+  let followed = next_window(&mut observer, &key, "prompt 8").await;
+  let restored_id = &restored.cursor().subscription_id;
+  assert_eq!(restored_id, &followed.cursor().subscription_id);
+  observer.close().await.unwrap();
+  let renewal = reconnected
+    .viewer()
+    .renew_session_subscriptions(std::slice::from_ref(restored_id))
+    .await
+    .unwrap();
+  assert_eq!(renewal.missing_ids, std::slice::from_ref(restored_id));
+  reconnected.shutdown().await.unwrap();
+  wait_for_exit(&mut replacement).await;
+}
+
+async fn next_observation(observer: &mut SessionObserver) -> SessionObservation {
+  timeout(Duration::from_secs(10), observer.next())
+    .await
+    .expect("Observer timed out")
+    .unwrap()
+}
+
+async fn next_window(observer: &mut SessionObserver, key: &str, prompt: &str) -> SessionView {
+  timeout(Duration::from_secs(12), async {
+    loop {
+      match observer.next().await.unwrap() {
+        SessionObservation::Window(view) => {
+          assert_eq!(view.session_key(), key);
+          assert_eq!(view.level(), UpdateLevel::Messages);
+          assert_eq!(view.observations().count(), 0);
+          if view.timeline().next_back().is_some_and(|row| row.summary == prompt) {
+            return view;
+          }
+        }
+        SessionObservation::Changed { .. } | SessionObservation::Refresh(_) => {}
+        _ => panic!("Observer unexpectedly lost its connection"),
+      }
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("No observer window ending at {prompt}"))
 }

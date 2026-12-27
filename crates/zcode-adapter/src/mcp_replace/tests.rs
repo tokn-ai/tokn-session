@@ -3,6 +3,7 @@ use std::{
   fs,
   os::unix::fs::{DirBuilderExt, symlink},
 };
+use tokn_interaction_core::runtime::NativeCreationError;
 
 const SESSION_ID: &str = "sess_fixture";
 
@@ -371,7 +372,13 @@ async fn profile_activation_requires_both_callback_writes_and_cold_inheritance_k
     .create_session_with_id_and_extensions(SESSION_ID, None, &[], 1, &ZCodeSubagentConfiguration::BuiltInOnly)
     .await
     .unwrap_err();
-  assert_eq!(failure.kind, ErrorKind::Uncertain);
+  assert!(matches!(
+    failure,
+    NativeCreationError::MayHaveDispatched(InteractionError {
+      kind: ErrorKind::Uncertain,
+      ..
+    })
+  ));
   assert_eq!(
     adapter.inner.require_confirmed_residency(SESSION_ID).unwrap_err().kind,
     ErrorKind::Uncertain
@@ -759,9 +766,22 @@ async fn ordinary_sessions_without_an_anchor_stay_usable_and_never_reanchor_on_w
 
 #[tokio::test]
 async fn incompatible_and_unverified_activations_send_no_mutation() {
+  use tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration;
+
   let fixture = Fixture::new();
   let adapter = fixture.adapter("0.17.1", "").await;
   assert!(!adapter.supports_session_mcp_replacement());
+  let failure = adapter
+    .create_session_with_id_and_extensions(SESSION_ID, None, &servers(), 0, &ZCodeSubagentConfiguration::Inherit)
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    failure,
+    NativeCreationError::NotDispatched(InteractionError {
+      kind: ErrorKind::Unsupported,
+      ..
+    })
+  ));
   assert_eq!(
     adapter
       .create_session_with_id_and_mcp(SESSION_ID, None, &servers())

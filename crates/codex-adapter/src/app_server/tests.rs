@@ -915,7 +915,7 @@ async fn named_mcp_status_sanitizes_native_errors_and_discards_a_closed_thread_r
 
 #[test]
 fn classifies_only_known_resume_rejections_for_the_requested_id() {
-  use ThreadResumeFailure::{Archived, Other, RolloutNotFound};
+  use ThreadResumeFailure::{ActiveWriter, Archived, Other, RolloutNotFound};
   let id = "thread-one";
   let not_found = "Codex RPC -32600: no rollout found for thread id thread-one";
   let archived =
@@ -923,6 +923,26 @@ fn classifies_only_known_resume_rejections_for_the_requested_id() {
   for (kind, message, expected) in [
     (ErrorKind::Rejected, not_found, RolloutNotFound),
     (ErrorKind::Rejected, archived, Archived),
+    (
+      ErrorKind::Rejected,
+      "Codex RPC -32600: thread thread-one already has an active writer",
+      ActiveWriter,
+    ),
+    (
+      ErrorKind::Rejected,
+      "Codex RPC -32600: thread thread-two already has an active writer",
+      Other,
+    ),
+    (
+      ErrorKind::Rejected,
+      "Codex RPC -32603: thread thread-one already has an active writer",
+      Other,
+    ),
+    (
+      ErrorKind::Rejected,
+      "Codex RPC -32600: thread thread-one already has a live local writer",
+      Other,
+    ),
     (ErrorKind::Unavailable, not_found, Other),
     (
       ErrorKind::Rejected,
@@ -950,6 +970,138 @@ fn classifies_only_known_resume_rejections_for_the_requested_id() {
       expected
     );
   }
+}
+
+const QUEUE_REQUEST_ID: &str = "01a0c923-943a-7820-b93f-15e26e7e7cd4";
+
+#[tokio::test]
+async fn external_writer_queue_checks_rollout_and_sends_only_native_queue_add() {
+  let directory = tempfile::tempdir().unwrap();
+  let plain = directory.path().join("rollout-with-continuation-id.jsonl");
+  let compressed = plain.with_extension("jsonl.zst");
+  std::fs::write(&compressed, "fixture").unwrap();
+  let (adapter, mut peer) = attach().await;
+  let task = {
+    let adapter = adapter.clone();
+    tokio::spawn(async move {
+      adapter
+        .queue_external_writer(
+          "thread-one",
+          &compressed,
+          QUEUE_REQUEST_ID,
+          &MessageInput {
+            text: "queue this".into(),
+            ..Default::default()
+          },
+        )
+        .await
+    })
+  };
+  let read = peer.next().await;
+  assert_eq!(read["method"], "thread/read");
+  assert_eq!(read["params"], json!({"threadId":"thread-one", "includeTurns":false}));
+  peer
+    .answer(
+      &read,
+      json!({"thread":{"id":"thread-one", "path":plain, "status":{"type":"notLoaded"}}}),
+    )
+    .await;
+  let queue = peer.next().await;
+  assert_eq!(queue["method"], "thread/queue/add");
+  assert_eq!(
+    queue["params"],
+    json!({
+      "threadId":"thread-one",
+      "input":[{"type":"text", "text":"queue this", "text_elements":[]}],
+      "clientUserMessageId":QUEUE_REQUEST_ID,
+    })
+  );
+  peer
+    .answer(
+      &queue,
+      json!({"queuedSubmission":{
+        "id":"queued-message",
+        "clientUserMessageId":QUEUE_REQUEST_ID,
+        "input":queue["params"]["input"],
+      }}),
+    )
+    .await;
+  task.await.unwrap().unwrap();
+  assert!(adapter.inner.snapshot.lock().unwrap().bound.is_empty());
+}
+
+#[tokio::test]
+async fn external_writer_queue_keeps_mismatched_identity_and_ambiguous_replies_distinct() {
+  let directory = tempfile::tempdir().unwrap();
+  let selected = directory.path().join("selected-segment.jsonl");
+  let other = directory.path().join("other-segment.jsonl");
+  std::fs::write(&selected, "fixture").unwrap();
+  std::fs::write(&other, "fixture").unwrap();
+  let (adapter, mut peer) = attach().await;
+  for (read_id, read_path, reply, expected) in [
+    ("thread-other", &selected, None, ErrorKind::StaleTarget),
+    ("thread-one", &other, None, ErrorKind::StaleTarget),
+    (
+      "thread-one",
+      &selected,
+      Some(json!({"result":{"queuedSubmission":{
+        "id":"queued-item", "clientUserMessageId":"different-id",
+      }}})),
+      ErrorKind::Uncertain,
+    ),
+    (
+      "thread-one",
+      &selected,
+      Some(json!({"error":{"code":-32603,"message":"private queue diagnostic"}})),
+      ErrorKind::Uncertain,
+    ),
+    (
+      "thread-one",
+      &selected,
+      Some(json!({"error":{"code":-32601,"message":"method not found"}})),
+      ErrorKind::Unsupported,
+    ),
+  ] {
+    let task = {
+      let adapter = adapter.clone();
+      let selected = selected.clone();
+      tokio::spawn(async move {
+        adapter
+          .queue_external_writer(
+            "thread-one",
+            &selected,
+            QUEUE_REQUEST_ID,
+            &MessageInput {
+              text: "queue this".into(),
+              ..Default::default()
+            },
+          )
+          .await
+      })
+    };
+    let read = peer.next().await;
+    assert_eq!(read["method"], "thread/read");
+    peer
+      .answer(
+        &read,
+        json!({"thread":{"id":read_id, "path":read_path, "status":{"type":"notLoaded"}}}),
+      )
+      .await;
+    if let Some(mut reply) = reply {
+      let queue = peer.next().await;
+      assert_eq!(queue["method"], "thread/queue/add");
+      reply["id"] = queue["id"].clone();
+      peer.send(reply).await;
+    }
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, expected);
+    assert!(!error.message.contains("private queue diagnostic"));
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
 }
 
 #[tokio::test]

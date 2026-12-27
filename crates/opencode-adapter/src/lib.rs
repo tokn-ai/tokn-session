@@ -246,7 +246,8 @@ impl OpenCodeAdapter {
     Ok(())
   }
 
-  fn require_session_tool_denials(&self) -> Result<(), InteractionError> {
+  /// Check native tool denial support without creating or changing a session.
+  pub fn require_session_tool_denials(&self) -> Result<(), InteractionError> {
     if self.inner.has_session_tool_denials {
       Ok(())
     } else {

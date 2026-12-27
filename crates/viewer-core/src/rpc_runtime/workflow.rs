@@ -133,6 +133,21 @@ impl RpcRuntimeManager {
       .map(Into::into)
   }
 
+  pub(crate) async fn activate_for_input(
+    &self,
+    request_id: &str,
+    session_key: &str,
+    plan: tokn_interaction_core::runtime_plan::RuntimePlan,
+    descriptor: tokn_interaction_core::runtime_plan::VerifiedSessionDescriptor,
+    queue_text: String,
+  ) -> Result<tokn_interaction_core::runtime::SessionInputActivation, InteractionError> {
+    self
+      .0
+      .runtimes
+      .activate_with_plan(request_id, session_key, plan, descriptor, Some(queue_text))
+      .await
+  }
+
   pub(crate) async fn execute_binding(
     &self,
     binding: &RpcSessionBinding,

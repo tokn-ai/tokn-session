@@ -283,12 +283,22 @@ The Codex child approval case checks the request on the native child through
 the exact parent. Cancelling the approval interrupts only the child's turn,
 leaves the requested command unexecuted, and retains a response receipt.
 
-The Codex restart receipt case sends a real follow-up with an image and
-releases the upload. After a daemon restart, both SDK session locators read
-the serialized receipt handle. Exact retries leave the runtime inactive,
+The Codex restart receipt case subscribes before creation, pins the verified
+key, sends a real follow-up with an image and releases the upload. The SDK
+observer reports the outage once and follows the same bounded message window
+on the replacement daemon. Both session locators read the serialized receipt
+handle. Exact retries leave the runtime inactive,
 and the same request ID rejects changed text or attachments before resolving
 uploads. A new request resumes the same native thread on its current saved
 profile and sends one model prompt.
+
+The opt-in `external_writer` test needs a Codex build with
+`thread/queue/add` and a shared native queue. Run it separately from the
+pinned Linux cases with the same isolated home, SDK CLI and Codex executable
+settings. One app server holds the first model turn open while the daemon
+submits the same request ID twice through another server. The test checks
+queue admission before releasing the first turn and observes a single
+follow-up in both the model requests and the SDK timeline.
 
 A delayed-history case uses a loopback Codex JSON-RPC fixture to control when
 the rollout becomes visible to the real daemon. The SDK observes an accepted

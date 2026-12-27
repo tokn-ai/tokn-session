@@ -5,6 +5,8 @@ mod app_dynamic_tools;
 mod child_attention;
 #[path = "sdk_codex/delayed_history.rs"]
 mod delayed_history;
+#[path = "sdk_codex/external_writer.rs"]
+mod external_writer;
 #[path = "sdk_codex/live_binding_recovery.rs"]
 mod live_binding_recovery;
 #[path = "sdk_codex/live_subagents.rs"]

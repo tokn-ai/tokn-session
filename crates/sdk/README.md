@@ -207,6 +207,27 @@ fingerprint identifies the exact input, including attachment order, model
 intent, and delivery mode. A known or guessed message can be checked against
 the fingerprint, so the handle still needs private storage.
 
+For automatic recovery on a local daemon, use
+`SessionObserver::for_creation(request_id, level)` or, with a known native key,
+`SessionObserver::for_session(session_key, level)`. Choose the same `UpdateLevel`
+you would use for `follow`. The observer tracks the live edge.
+
+- Each `Ready(client)` follows a fresh subscription. Read the creation receipt
+  and pending interactions through that client. Once you verify a native key
+  from the receipt, call `pin_session` to follow it on the same stream.
+- `Window(view)` supplies the first bounded `SessionView` after pinning or
+  reconnecting and each subsequent revision. The observer applies deltas,
+  renews the lease and recovers gaps using the same reader as `SessionFeed`.
+- `Changed` carries an activity or control notification. `Refresh` asks for
+  another control-state read in case a notification was missed. Neither
+  requires reloading the timeline.
+- `Stale` marks a disconnect. Keep the previous view visible until a new
+  `Window` arrives. The observer rediscovers the daemon with bounded backoff,
+  without starting a process or replaying input. Call `refresh_failed` if a
+  separate control read detects a disconnect first.
+
+Call `observer.close().await?` to release the window when finished.
+
 The regular Viewer uses the same operations for Send and for checking delivery
 after an interrupted request. The daemon saves a private reservation before
 sending a follow-up and can recover admission status from the same journal

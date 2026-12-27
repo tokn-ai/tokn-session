@@ -53,8 +53,9 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     match self
       .action(request_id, "ensure_session", fingerprint, async move {
         manager
-          .ensure_session_inner(key, provider, native_id, cwd, None)
+          .ensure_session_inner(key, provider, native_id, cwd, None, None)
           .await
+          .and_then(SessionInputActivation::into_binding)
           .map(ActionReply::Bound)
       })
       .await?
@@ -78,44 +79,83 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     plan: RuntimePlan,
     descriptor: VerifiedSessionDescriptor,
   ) -> Result<SessionBinding, String> {
-    validate_uuid(request_id)?;
+    self
+      .activate_with_plan(request_id, session_key, plan, descriptor, None)
+      .await
+      .map_err(|error| error.message)?
+      .into_binding()
+  }
+
+  /// Prepare a bound Send, or enqueue its plain text after a confirmed external writer conflict.
+  /// Call only from a broker that already reserved this message ID and can retain uncertain delivery.
+  pub async fn activate_with_plan(
+    &self,
+    request_id: &str,
+    session_key: &str,
+    plan: RuntimePlan,
+    descriptor: VerifiedSessionDescriptor,
+    queue_text: Option<String>,
+  ) -> Result<SessionInputActivation, InteractionError> {
+    validate_uuid(request_id).map_err(InteractionError::invalid)?;
     if session_key.is_empty() || session_key.len() > 8192 {
-      return Err("Invalid verified session target".into());
+      return Err(InteractionError::invalid("Invalid verified session target"));
     }
-    plan.validate_resume(&descriptor)?;
-    let selection = plan.shared_runtime_selection()?;
+    plan.validate_resume(&descriptor).map_err(InteractionError::invalid)?;
+    let selection = plan.shared_runtime_selection().map_err(InteractionError::invalid)?;
     let fingerprint = Sha256::digest(
-      serde_json::to_vec(&("runtime-plan-v1", session_key, &plan, &descriptor))
-        .map_err(|_| "Invalid verified session target")?,
+      serde_json::to_vec(&("runtime-plan-v1", session_key, &plan, &descriptor, &queue_text))
+        .map_err(|_| InteractionError::invalid("Invalid verified session target"))?,
     )
     .into();
+    let queue = queue_text.map(|text| WriterQueueInput {
+      request_id: request_id.to_owned(),
+      text,
+    });
     let manager = self.clone();
     let key = session_key.to_owned();
     let selected_plan = plan.clone();
     match self
-      .action(request_id, "ensure_session", fingerprint, async move {
-        manager.validate_resolved_plan(&selected_plan).await?;
-        manager
-          .ensure_session_inner(
-            key,
-            selected_plan.provider,
-            descriptor.native().native_id.clone(),
-            descriptor.native().working_directory.clone(),
-            Some(selection),
-          )
-          .await
-          .map(ActionReply::Bound)
-      })
-      .await?
+      .action_with_pending(
+        request_id,
+        "ensure_session",
+        fingerprint,
+        Ok(ActionReply::InputActivation(SessionInputActivation::Queued(Err(
+          InteractionError::uncertain("Runtime input activation is still pending"),
+        )))),
+        async move {
+          manager.validate_resolved_plan(&selected_plan).await?;
+          manager
+            .ensure_session_inner(
+              key,
+              selected_plan.provider,
+              descriptor.native().native_id.clone(),
+              descriptor.native().working_directory.clone(),
+              Some(selection),
+              queue,
+            )
+            .await
+            .map(ActionReply::InputActivation)
+        },
+      )
+      .await
+      .map_err(|error| match error {
+        ActionAdmissionError::Interrupted => InteractionError::uncertain(error.into_message()),
+        _ => InteractionError::unavailable(error.into_message()),
+      })?
+      .map_err(InteractionError::unavailable)?
     {
-      ActionReply::Bound(binding) => {
-        self
-          .check_binding(&binding, Some(plan.provider))
-          .map_err(|error| error.to_string())?;
-        self.check_binding_plan(&binding, &plan)?;
-        Ok(binding)
+      ActionReply::InputActivation(activation) => {
+        if let SessionInputActivation::Bound(binding) = &activation {
+          self.check_binding(binding, Some(plan.provider))?;
+          self
+            .check_binding_plan(binding, &plan)
+            .map_err(InteractionError::unavailable)?;
+        }
+        Ok(activation)
       }
-      _ => Err("Request ID belongs to another runtime action".into()),
+      _ => Err(InteractionError::invalid(
+        "Request ID belongs to another runtime action",
+      )),
     }
   }
 
@@ -162,7 +202,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     native_id: String,
     cwd: PathBuf,
     selection: Option<RuntimeSelection>,
-  ) -> Result<SessionBinding, String> {
+    queue: Option<WriterQueueInput>,
+  ) -> Result<SessionInputActivation, String> {
     self.ensure_open()?;
     let owner_key = format!("{provider:?}:{native_id}");
     let gate = self.gate(&format!("session:{owner_key}"));
@@ -203,7 +244,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       self
         .check_binding(&binding, Some(provider))
         .map_err(|error| error.message)?;
-      return Ok(binding);
+      return Ok(SessionInputActivation::Bound(binding));
     }
     let (profile_id, revision) = match selection {
       Some(selection) => (selection.profile_id, selection.expected_revision),
@@ -234,7 +275,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .start_inner(&profile_id, revision, partition.as_ref(), Some(provider))
       .await?;
     self
-      .bind_owned_session(key, profile_id, info.instance_id, native_id, provider)
+      .bind_owned_session(key, profile_id, info.instance_id, native_id, provider, queue)
       .await
   }
 

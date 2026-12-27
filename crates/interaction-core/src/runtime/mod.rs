@@ -8,7 +8,9 @@ mod suspended;
 #[cfg(test)]
 mod tests;
 mod workflow;
-pub use creation::{CreateNativeSessionRequest, CreatedNativeSession, NativeSessionDescriptor, RuntimeSelection};
+pub use creation::{
+  CreateNativeSessionRequest, CreatedNativeSession, NativeCreationError, NativeSessionDescriptor, RuntimeSelection,
+};
 pub use mcp::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 pub(crate) use models::{creation_model_identity, validate_creation_model};
 
@@ -50,6 +52,8 @@ pub struct ProfileDescriptor {
 pub enum HistoryActivationError {
   /// The provider confirmed that this attempt did not activate the session.
   NotActivated(String),
+  /// The provider refused activation because another native writer owns the session.
+  ExternalWriter(String),
   /// The provider did not establish that this attempt left the session inactive.
   Unconfirmed(String),
 }
@@ -57,7 +61,7 @@ pub enum HistoryActivationError {
 impl HistoryActivationError {
   pub fn into_message(self) -> String {
     match self {
-      Self::NotActivated(message) | Self::Unconfirmed(message) => message,
+      Self::NotActivated(message) | Self::ExternalWriter(message) | Self::Unconfirmed(message) => message,
     }
   }
 }
@@ -170,16 +174,31 @@ pub trait RuntimeHandle: Any + Send + Sync {
         .map_err(HistoryActivationError::Unconfirmed)
     })
   }
+  /// Queue through the provider's shared store after a proven writer conflict.
+  /// This must never open the thread, retry the write, or claim it was delivered.
+  fn queue_after_writer_conflict<'a>(
+    &'a self,
+    _key: &'a str,
+    _native_id: &'a str,
+    _request_id: &'a str,
+    _text: &'a str,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot queue input for the existing writer",
+      ))
+    })
+  }
   /// Explicit native creation. This never sends the first message or resumes an
   /// existing session. Unsupported implementations must reject before writing.
   fn create_native<'a>(
     &'a self,
     _request: &'a CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, NativeCreationError>> {
     Box::pin(async {
-      Err(InteractionError::unsupported(
+      Err(NativeCreationError::NotDispatched(InteractionError::unsupported(
         "This runtime cannot create native sessions",
-      ))
+      )))
     })
   }
 }
@@ -403,6 +422,17 @@ impl State {
     Ok(true)
   }
 
+  /// The caller holds the exact session gate and installed this owner.
+  fn remove_matching_session_owner(&mut self, owner_key: &str, runtime_id: &str, instance_id: &str) {
+    if self
+      .binding_owners
+      .get(owner_key)
+      .is_some_and(|owner| owner.runtime_id == runtime_id && owner.instance_id == instance_id)
+    {
+      self.binding_owners.remove(owner_key);
+    }
+  }
+
   fn owns_connected_handle(&self, info: &RuntimeInfo, handle: &Arc<dyn RuntimeHandle>) -> bool {
     self.runtimes.get(&info.runtime_id).is_some_and(|record| {
       record.info.instance_id == info.instance_id
@@ -485,7 +515,29 @@ enum ActionReply {
   Started(RuntimeInfo),
   Closed(CloseRuntimeResponse),
   Bound(SessionBinding),
+  InputActivation(SessionInputActivation),
   ZCodeMcpApply(SessionMcpApplyStatus),
+}
+
+#[derive(Clone)]
+pub enum SessionInputActivation {
+  Bound(SessionBinding),
+  Queued(Result<(), InteractionError>),
+}
+
+impl SessionInputActivation {
+  fn into_binding(self) -> Result<SessionBinding, String> {
+    match self {
+      Self::Bound(binding) => Ok(binding),
+      Self::Queued(Err(error)) => Err(error.message),
+      Self::Queued(Ok(())) => Err("Input was queued for the existing writer".into()),
+    }
+  }
+}
+
+struct WriterQueueInput {
+  request_id: String,
+  text: String,
 }
 
 enum ActionAdmissionError {
@@ -760,7 +812,15 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       let result = operation.await;
       {
         let mut state = manager.0.state.lock().unwrap_or_else(|error| error.into_inner());
-        if result.is_err() || matches!(result, Ok(ActionReply::ZCodeMcpApply(SessionMcpApplyStatus::Unknown))) {
+        if result.is_err()
+          || matches!(
+            result,
+            Ok(
+              ActionReply::ZCodeMcpApply(SessionMcpApplyStatus::Unknown)
+                | ActionReply::InputActivation(SessionInputActivation::Queued(Err(_)))
+            )
+          )
+        {
           state.receipts.retain_outcome(&id, result.clone());
         } else {
           state.receipts.complete(&id, result.clone());
@@ -1402,8 +1462,9 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let session_gate = self.gate(&format!("session:{owner_key}"));
     let _session_guard = session_gate.lock().await;
     self
-      .bind_owned_session(key, profile_id, instance, native_id, provider)
-      .await
+      .bind_owned_session(key, profile_id, instance, native_id, provider, None)
+      .await?
+      .into_binding()
   }
 
   /// The caller holds the exact provider/native-session gate.
@@ -1414,7 +1475,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     instance: String,
     native_id: String,
     provider: Provider,
-  ) -> Result<SessionBinding, String> {
+    queue: Option<WriterQueueInput>,
+  ) -> Result<SessionInputActivation, String> {
     let gate = self.gate(&profile_id);
     let _guard = gate.lock().await;
     self.ensure_open()?;
@@ -1448,7 +1510,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         self
           .check_binding(&binding, Some(provider))
           .map_err(|error| error.message)?;
-        return Ok(binding);
+        return Ok(SessionInputActivation::Bound(binding));
       }
     }
     let owner_key = format!("{provider:?}:{native_id}");
@@ -1491,17 +1553,32 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .map_err(|error| error.message)?
     };
     if let Err(error) = handle.bind_history(&key, &native_id).await {
-      if installed_owner && matches!(error, HistoryActivationError::NotActivated(_)) {
-        let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state
-          .binding_owners
-          .get(&owner_key)
-          .is_some_and(|owner| owner.runtime_id == target.runtime_id && owner.instance_id == target.instance_id)
+      let queued = match queue {
+        Some(input)
+          if installed_owner
+            && info.ownership == Ownership::Managed
+            && matches!(error, HistoryActivationError::ExternalWriter(_)) =>
         {
-          state.binding_owners.remove(&owner_key);
+          Some(
+            handle
+              .queue_after_writer_conflict(&key, &native_id, &input.request_id, &input.text)
+              .await,
+          )
         }
+        _ => None,
+      };
+      if installed_owner
+        && matches!(
+          error,
+          HistoryActivationError::NotActivated(_) | HistoryActivationError::ExternalWriter(_)
+        )
+      {
+        let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.remove_matching_session_owner(&owner_key, &target.runtime_id, &target.instance_id);
       }
-      return Err(error.into_message());
+      return queued
+        .map(SessionInputActivation::Queued)
+        .ok_or_else(|| error.into_message());
     }
     self
       .recover_session_baseline(&target, "bind", |_| {
@@ -1530,7 +1607,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     state.bindings.insert(key, binding.clone());
     drop(state);
     self.changed();
-    Ok(binding)
+    Ok(SessionInputActivation::Bound(binding))
   }
 
   async fn recover_session_baseline(
