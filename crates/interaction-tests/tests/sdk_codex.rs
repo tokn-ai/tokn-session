@@ -1,4 +1,4 @@
-//! Exercise the public SDK against pinned Codex in the offline Linux runner.
+//! Exercise the public SDK against Codex in an isolated home with a local model.
 #[path = "sdk_codex/app_dynamic_tools.rs"]
 mod app_dynamic_tools;
 #[path = "sdk_codex/child_attention.rs"]
@@ -15,6 +15,9 @@ mod live_subagents;
 mod mcp_overlay;
 #[path = "sdk_codex/restart_receipts.rs"]
 mod restart_receipts;
+#[cfg(unix)]
+#[path = "sdk_codex/shared_owner.rs"]
+mod shared_owner;
 #[path = "sdk_codex/subagents.rs"]
 mod subagents;
 #[path = "sdk_codex/view_image_policy.rs"]
@@ -42,9 +45,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  AgentRuntime, Client, CodexMcpServerState, CreateSession, Error, ErrorKind, InputDeliveryStatus,
+  AgentRuntime, Client, CodexMcpServerState, CreateSession, Error, ErrorKind, HistoryProvider, InputDeliveryStatus,
   ManagedSessionStatus, Message, Project, Provider, RuntimeMode, RuntimeProfileInput, Session, SessionAttachment,
-  SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime, SessionSnapshot, Uuid,
+  SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime, SessionQuery, SessionSnapshot, Uuid,
 };
 
 const READY: &str = "fixture_ready";
@@ -263,6 +266,37 @@ trust_level = "trusted"
     model_url = model.url(),
     project = project.to_string_lossy(),
   )
+}
+
+fn fixture_host() -> TestResult<PathBuf> {
+  Ok(
+    env::var_os("TOKN_TEST_DESKTOP")
+      .or_else(|| env::var_os("TOKN_SDK_TEST_CLI"))
+      .ok_or("Missing fixture daemon executable")?
+      .into(),
+  )
+}
+
+async fn wait_for_codex_key(client: &Client, id: &str) -> TestResult<String> {
+  let query = SessionQuery {
+    providers: vec![HistoryProvider::Codex],
+    ..Default::default()
+  };
+  tokio::time::timeout(Duration::from_secs(20), async {
+    loop {
+      let page = client.list_sessions(&query, None, 10).await?;
+      if let Some(row) = page
+        .sessions
+        .into_iter()
+        .find(|row| row.session_id == id && !row.discovery_pending)
+      {
+        return Ok(row.session_key);
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await
+  .map_err(|_| "The daemon did not verify the native Codex thread")?
 }
 
 async fn wait_idle(session: &Session) -> TestResult<SessionSnapshot> {

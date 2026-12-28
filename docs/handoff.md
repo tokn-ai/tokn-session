@@ -247,9 +247,11 @@ definitive missing-thread response. Paginated history needs its original Codex
 home. A confirmed activation rejection releases a new session lease, so a user
 can correct the profile and retry. Archived and missing histories have separate
 error messages. Attached runtimes receive only the native ID. On Unix hosts,
-an attached Codex profile can use an explicit `unix:///absolute/path.sock`
-endpoint. It upgrades the local stream to the app-server WebSocket protocol
-and uses filesystem permissions.
+an attached Codex profile can create and resume local threads through an
+explicit `unix:///absolute/path.sock` endpoint. It uses filesystem permissions
+and shares a live app-server with the stock CLI. See
+[Codex ownership](codex-ownership.md) for the checks and the remaining
+Desktop connection gap.
 Cross-process provider/native-ID leases coordinate RPC, owned Pi, and explicit
 Desktop control independently of runtime profile leases. Pi retains its existing
 driver; arbitrary Pi history adoption and remote-only RPC history remain

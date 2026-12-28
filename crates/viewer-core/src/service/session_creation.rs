@@ -487,6 +487,10 @@ pub(crate) fn validate_creation_profile(
       .endpoint
       .as_deref()
       .ok_or("The runtime endpoint is missing")?;
+    // An explicit Codex socket is local by construction and has no URL host.
+    if profile.profile.provider == LiveProvider::Codex && tokn_codex_adapter::unix_socket_path(endpoint).is_some() {
+      return Ok(());
+    }
     let url = url::Url::parse(endpoint).map_err(|_| "The runtime endpoint is invalid")?;
     if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1")) {
       return Err(

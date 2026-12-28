@@ -1,13 +1,11 @@
 //! Two independent, real app servers share a disposable Codex home. The
 //! writer holds the first turn open until the daemon has acknowledged Send.
-use super::{MODEL, model_config, model_tools, profile_input};
+use super::{MODEL, fixture_host, model_config, model_tools, profile_input, wait_for_codex_key};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, EndpointOptions, LaunchOptions, ThreadOptions};
 use tokn_interaction_core::{Command, DeliveryMode, InteractionAdapter, InteractionRequest, MessageInput, Reply};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
-use tokn_session_sdk::{
-  Client, HistoryProvider, InputDeliveryStatus, Message, SessionQuery, UpdateLevel, Uuid, codex::CodexWebSearchPolicy,
-};
+use tokn_session_sdk::{Client, InputDeliveryStatus, Message, UpdateLevel, Uuid, codex::CodexWebSearchPolicy};
 
 const FIRST: &str = "Hold the original local writer turn.";
 const QUEUED: &str = "Follow up through the existing writer.";
@@ -16,7 +14,7 @@ const QUEUED: &str = "Follow up through the existing writer.";
 #[ignore = "requires an isolated SDK fixture and Codex with native thread/queue/add support"]
 async fn sdk_queues_once_while_an_external_codex_writer_owns_the_thread() -> TestResult {
   let root = PathBuf::from(env::var_os("TOKN_SDK_TEST_ROOT").ok_or("Missing fixture home")?);
-  let cli = PathBuf::from(env::var_os("TOKN_SDK_TEST_CLI").ok_or("Missing fixture CLI")?);
+  let host = fixture_host()?;
   let codex_home = PathBuf::from(env::var_os("CODEX_HOME").ok_or("Missing isolated Codex home")?);
   let executable = env::var("TOKN_SESSION_CODEX_EXECUTABLE")?;
   let project = root.join("codex-external-writer");
@@ -64,7 +62,7 @@ async fn sdk_queues_once_while_an_external_codex_writer_owns_the_thread() -> Tes
   assert!(matches!(first, Reply::Admission(_)));
   model_tools(&model, 1, FIRST).await?;
 
-  let client = Client::connect_or_start(&cli).await?;
+  let client = Client::connect_or_start(&host).await?;
   client
     .save_codex_runtime_profile(
       client.runtime_profiles().await?.revision,
@@ -72,21 +70,7 @@ async fn sdk_queues_once_while_an_external_codex_writer_owns_the_thread() -> Tes
       CodexWebSearchPolicy::Inherit,
     )
     .await?;
-  let query = SessionQuery {
-    providers: vec![HistoryProvider::Codex],
-    ..Default::default()
-  };
-  let key = tokio::time::timeout(Duration::from_secs(20), async {
-    loop {
-      let page = client.list_sessions(&query, None, 10).await?;
-      if let Some(row) = page.sessions.into_iter().find(|row| row.session_id == id) {
-        return Ok::<_, tokn_session_sdk::Error>(row.session_key);
-      }
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  })
-  .await??;
-  let session = client.session_by_key(key);
+  let session = client.session_by_key(wait_for_codex_key(&client, &id).await?);
   let message = Message::new(Uuid::new_v4(), QUEUED);
   let lookup = session.prepare_input_receipt(&message).await?;
   for _ in 0..2 {
