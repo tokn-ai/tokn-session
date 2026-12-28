@@ -143,7 +143,17 @@ impl Fixture {
     assert_eq!(runtime.session_count, 1);
     client.shutdown().await?;
     assert!(self.server.try_wait()?.is_none(), "Detaching killed the shared owner");
-    self.server.kill().await?;
+    // Codex may link this endpoint to a socket in its own runtime directory.
+    // Let the owner unlink both. kill_on_drop is the fallback on a timeout.
+    let socket = tokn_codex_adapter::unix_socket_path(&self.endpoint).ok_or("Missing fixture socket")?;
+    let target = socket.canonicalize()?;
+    let pid = libc::pid_t::try_from(self.server.id().ok_or("Missing owner process")?)?;
+    // SAFETY: this is the unreaped fixture child. Its PID cannot be reused before wait.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+      return Err(std::io::Error::last_os_error().into());
+    }
+    assert!(timeout(WAIT, self.server.wait()).await??.success());
+    assert!(!target.try_exists()?, "Codex left its listening socket behind");
     Ok(())
   }
 }
