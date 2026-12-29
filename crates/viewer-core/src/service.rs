@@ -53,6 +53,7 @@ mod grok_project_override;
 mod image_resources;
 mod index_priority;
 mod input;
+mod managed_codex;
 mod managed_sessions;
 mod mcp_capabilities;
 pub use mcp_capabilities::{SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime};
@@ -160,6 +161,7 @@ pub struct ViewerService {
   input_broker: crate::input::InputBroker,
   interactions: tokn_interaction_core::InteractionService,
   pub(crate) sessions: crate::session_supervisor::SessionSupervisor,
+  codex_sources: Arc<managed_codex::Sources>,
   pub(crate) images: crate::images::ImageStore,
   question_claims: Arc<Mutex<question_input::QuestionClaims>>,
   pub(crate) updates: Arc<Mutex<crate::updates::UpdateStore>>,
@@ -828,8 +830,6 @@ impl ViewerService {
     let _stage = tokn_session_source::timing::stage("start_native_host");
     let session_index =
       SessionIndex::open(index_path).map_err(|error| format!("failed to open the viewer session index: {error}"))?;
-    let mut service = Self::with_repository(Arc::new(NativeRepository::default()), Arc::new(session_index), owner);
-    service.indexer_lock = Some(crate::indexer::IndexerLock::new(index_path)?);
     let image_root = index_path
       .parent()
       .unwrap_or_else(|| Path::new("."))
@@ -844,6 +844,14 @@ impl ViewerService {
         .map_err(|error| error.to_string())?
         .join(session_directory)
     };
+    let mut service = Self::with_repository(
+      Arc::new(NativeRepository::default()),
+      Arc::new(session_index),
+      owner,
+      Some(session_directory.clone()),
+      reviewer,
+    )?;
+    service.indexer_lock = Some(crate::indexer::IndexerLock::new(index_path)?);
     if owner == crate::runtimes::RuntimeOwnership::Daemon {
       service.input_broker = crate::input::InputBroker(
         tokn_interaction_core::admission::InputBroker::with_message_receipt_journal(
@@ -851,11 +859,6 @@ impl ViewerService {
         ),
       );
     }
-    service.sessions = crate::session_supervisor::SessionSupervisor::new_with_codex_human_command_reviewer(
-      Some(session_directory),
-      service.interactions.clone(),
-      reviewer,
-    )?;
     let _ = service.creation_manager();
     service.images = crate::images::ImageStore::persistent(image_root.clone())
       .unwrap_or_else(|_| crate::images::ImageStore::configured(image_root));
@@ -865,32 +868,42 @@ impl ViewerService {
   #[cfg(test)]
   fn new(repository: Arc<dyn ViewerRepository>) -> Self {
     let session_index = SessionIndex::open_in_memory().expect("test session index should open");
-    Self::with_repository(
-      repository,
-      Arc::new(session_index),
-      crate::runtimes::RuntimeOwnership::Viewer,
-    )
+    Self::new_with_index(repository, Arc::new(session_index))
   }
 
   #[cfg(test)]
   fn new_with_index(repository: Arc<dyn ViewerRepository>, session_index: Arc<SessionIndex>) -> Self {
-    Self::with_repository(repository, session_index, crate::runtimes::RuntimeOwnership::Viewer)
+    Self::with_repository(
+      repository,
+      session_index,
+      crate::runtimes::RuntimeOwnership::Viewer,
+      None,
+      None,
+    )
+    .expect("temporary session supervision should be available")
   }
 
   fn with_repository(
     repository: Arc<dyn ViewerRepository>,
     session_index: Arc<SessionIndex>,
     owner: crate::runtimes::RuntimeOwnership,
-  ) -> Self {
+    session_directory: Option<std::path::PathBuf>,
+    reviewer: Option<crate::CodexHumanCommandReviewer>,
+  ) -> Result<Self, String> {
     // Capture the shared-index revision before the first IPC list request.
     // If another viewer commits after that list but before our first catalog
     // pass, the pass will detect the revision change and ask this UI to read
     // the durable catalog again.
     let observed_index_data_version = session_index.data_version().ok();
     let interactions = tokn_interaction_core::InteractionService::default();
+    let sessions = crate::session_supervisor::SessionSupervisor::new_with_codex_human_command_reviewer(
+      session_directory,
+      interactions.clone(),
+      reviewer,
+    )?;
     let service = Self {
       runtime_owner: owner,
-      relay: crate::relay::ViewerRelay::with_host(session_index.clone(), owner),
+      relay: crate::relay::ViewerRelay::with_host(session_index.clone(), owner, Some(sessions.runtimes.codex_lookup())),
       indexer_lock: None,
       repository,
       session_index,
@@ -912,8 +925,8 @@ impl ViewerService {
       #[cfg(test)]
       notification_work_stats: Arc::new(Mutex::new(notifications::NotificationWorkStats::default())),
       input_broker: crate::input::InputBroker::default(),
-      sessions: crate::session_supervisor::SessionSupervisor::new(None, interactions.clone())
-        .expect("temporary session supervision should be available"),
+      sessions,
+      codex_sources: Arc::default(),
       interactions,
       images: crate::images::ImageStore::temporary().expect("temporary image storage should be available"),
       question_claims: Arc::new(Mutex::new(question_input::QuestionClaims::default())),
@@ -923,7 +936,7 @@ impl ViewerService {
     // reopened. This is SQLite-only bookkeeping; the progress snapshot itself
     // remains a pure in-memory clone.
     service.refresh_index_progress_from_index();
-    service
+    Ok(service)
   }
 
   /// Project catalogs and navigation onto an explicit set of complete sessions.
@@ -2188,7 +2201,7 @@ impl ViewerService {
         complete = false;
         continue;
       };
-      let Ok(cursor) = source_cursor(provider, &path) else {
+      let Ok(cursor) = self.index_cursor(provider, &path) else {
         complete = false;
         continue;
       };
@@ -2318,7 +2331,7 @@ impl ViewerService {
       let source_path = paths_by_source
         .get(&source_key_string)
         .expect("source path should be collected with its headers");
-      let cursor = source_cursor(provider, source_path)?;
+      let cursor = self.index_cursor(provider, source_path)?;
       let previous = existing_by_key.get(&source_key_string).copied();
       let source_key = SourceKey::new(provider.as_str(), source_key_string);
       let source_headers = canonical_session_headers(source_headers);
@@ -2478,7 +2491,7 @@ impl ViewerService {
     let changed_sources = checked_sources
       .iter()
       .map(|(source_key, source_path, cursor)| {
-        let confirmed_cursor = source_cursor(provider, source_path)?;
+        let confirmed_cursor = self.index_cursor(provider, source_path)?;
         Ok((confirmed_cursor != *cursor).then_some(source_key.clone()))
       })
       .collect::<Result<Vec<_>, String>>()?
@@ -2687,7 +2700,7 @@ impl ViewerService {
         continue;
       };
 
-      let cursor = match source_cursor(provider, path) {
+      let cursor = match self.index_cursor(provider, path) {
         Ok(cursor) => cursor,
         Err(_) => {
           retry_catalog_soon = true;
@@ -2752,7 +2765,7 @@ impl ViewerService {
       // verify the file revision around it. A concurrent append retries this
       // one established path shortly; bounded retries escalate only if the
       // source never stays still long enough for a safe snapshot.
-      let confirmed_cursor = match source_cursor(provider, path) {
+      let confirmed_cursor = match self.index_cursor(provider, path) {
         Ok(cursor) => cursor,
         Err(_) => {
           retry_catalog_soon = true;
@@ -2783,7 +2796,7 @@ impl ViewerService {
           retry_catalog_soon = true;
           continue;
         };
-        if source_cursor(provider, &header.path).ok().as_ref() != Some(&cursor) {
+        if self.index_cursor(provider, &header.path).ok().as_ref() != Some(&cursor) {
           retry_changed_file_paths.insert(header.path);
           continue;
         }
@@ -3076,10 +3089,16 @@ impl ViewerService {
     if current_source.as_ref() != Some(&job.source) {
       return Ok(BodyJobRefresh::Stale);
     }
-    if source_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
+    if self.index_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
       return self.classify_body_source_change(job);
     }
-    match self.repository.session_body_indexing(&job.locator)? {
+    let managed = self.sessions.runtimes.managed_codex_source(&job.locator);
+    let policy = if managed.is_some() {
+      SessionBodyIndexing::Ready
+    } else {
+      self.repository.session_body_indexing(&job.locator)?
+    };
+    match policy {
       policy @ (SessionBodyIndexing::Deferred | SessionBodyIndexing::CatalogOnly) => {
         let existing = self
           .session_index
@@ -3118,14 +3137,17 @@ impl ViewerService {
     if !existing.present || existing.attention_baselined {
       return Ok(BodyJobRefresh::Stale);
     }
-    let activity = self
-      .repository
-      .load_activity(&job.locator, &indexed_session_header(existing)?)?;
+    let header = indexed_session_header(existing)?;
+    let activity = if let Some(thread) = managed {
+      self.codex_sources.activity(&job.locator, &header, thread)?
+    } else {
+      self.repository.load_activity(&job.locator, &header)?
+    };
     let presentation = activity.presentation.clone();
     let presentation_changed = existing.title != existing.catalog_title.clone().or(presentation.title.clone())
       || existing.preview != existing.catalog_preview.clone().or(presentation.preview.clone());
     let attention_marker = Some(activity.marker());
-    if source_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
+    if self.index_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
       return self.classify_body_source_change(job);
     }
 

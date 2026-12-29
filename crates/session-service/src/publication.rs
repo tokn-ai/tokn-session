@@ -1034,15 +1034,31 @@ impl SessionDelivery<'_> {
   }
 
   pub fn invalidate_session_subscriptions(&self, key: Option<&str>) -> Vec<SessionReleaseRequest> {
+    // A reader installs its new generation before queuing a reset. Order the
+    // reset with projections for that key: an open still preparing its source
+    // will project the new generation and must keep its ticket. A connection
+    // reset invalidates the prepared source itself, including pending opens.
+    let gate = match key {
+      Some(key) => {
+        let Ok(mut store) = self.updates.lock() else {
+          return Vec::new();
+        };
+        Some(store.gate(key))
+      }
+      None => None,
+    };
+    let Ok(_guard) = gate.as_ref().map(|gate| gate.lock()).transpose() else {
+      return Vec::new();
+    };
     let Ok(mut store) = self.updates.lock() else {
       return Vec::new();
     };
     store.expire_leases(Instant::now());
     let affected = |sub: &Subscription| key.is_none_or(|key| key == sub.request.session_key);
     store.dormant.retain(|_, sub| !affected(sub));
-    store
-      .opening
-      .retain(|_, open| key.is_some_and(|key| key != open.session_key));
+    if key.is_none() {
+      store.opening.clear();
+    }
     let mut guest_interests = Vec::new();
     store.subscriptions.retain(|id, sub| {
       if !affected(sub) {
@@ -1372,6 +1388,36 @@ mod tests {
     assert_eq!(
       service.renew_session_subscriptions(&["expired".into()]).unwrap(),
       renewal
+    );
+  }
+
+  #[test]
+  fn changing_a_reader_during_open_keeps_the_ticket_only_on_the_same_connection() {
+    let store = Mutex::new(UpdateStore::default());
+    let service = SessionDelivery {
+      updates: &store,
+      session_scope: None,
+      source: &NoReads,
+    };
+    let request = subscription(UpdateLevel::Steps).request;
+    let open = || store.lock().unwrap().begin_open(&request, &None).unwrap();
+    let ticket = open();
+    service.invalidate_session_subscriptions(Some(&request.session_key));
+    assert!(
+      store
+        .lock()
+        .unwrap()
+        .finish_open(&request.subscription_id, &ticket)
+        .is_ok()
+    );
+    let ticket = open();
+    service.invalidate_session_subscriptions(None);
+    assert!(
+      store
+        .lock()
+        .unwrap()
+        .finish_open(&request.subscription_id, &ticket)
+        .is_err()
     );
   }
 

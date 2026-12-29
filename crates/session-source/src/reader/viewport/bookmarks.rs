@@ -9,11 +9,26 @@ use std::{
 };
 use tokn_session_codex::CodexHistoryBoundary;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) enum Boundary {
+  File(CodexHistoryBoundary),
+  Native(Option<String>, Option<[u8; 32]>),
+}
+
+impl Boundary {
+  pub(super) fn is_start(&self) -> bool {
+    match self {
+      Self::File(position) => position.is_start(),
+      Self::Native(cursor, _) => cursor.is_none(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Bookmark {
   pub start: usize,
   pub end: usize,
-  pub boundary: CodexHistoryBoundary,
+  pub boundary: Boundary,
 }
 
 #[derive(Default)]
@@ -63,7 +78,7 @@ impl Bookmarks {
       .transpose()
   }
 
-  pub(super) fn insert(&mut self, bookmark: Bookmark) -> Result<(), String> {
+  pub(super) fn insert(&mut self, bookmark: &Bookmark) -> Result<(), String> {
     if self.index.is_none() {
       let db = Connection::open("").map_err(|e| e.to_string())?;
       db.execute_batch(

@@ -19,7 +19,7 @@ use crate::{
 };
 use tokn_session_core::SessionHeader;
 
-const MAX_QUESTION_STATE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_QUESTION_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ACTIVITY_READERS: usize = 32;
 
 enum Reader {

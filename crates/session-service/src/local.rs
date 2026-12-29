@@ -11,15 +11,15 @@ use tokn_session_client::AgentClient;
 use tokn_session_core::{AgentEvent, Provider, SessionHeader, SessionHistoryStatus};
 use tokn_session_engine::{Events, RecordEdit};
 use tokn_session_source::SourceEntry;
-use tokn_session_source::{
-  journal::History,
-  reader::{NativePayloads, PresentationSource, ReadMode, SessionReader},
-};
+pub use tokn_session_source::reader::managed_codex;
+pub mod codex;
+use tokn_session_source::{journal::History, reader::SessionReader};
 
 #[derive(Clone)]
 pub struct LocalSession {
   entry: SourceEntry,
   root: PathBuf,
+  lookup: Option<managed_codex::Lookup>,
 }
 
 impl LocalSession {
@@ -38,21 +38,22 @@ impl LocalSession {
       Some(root) => root,
       None => entry.root()?,
     };
-    Ok(Self { entry, root })
+    Ok(Self {
+      entry,
+      root,
+      lookup: None,
+    })
+  }
+
+  pub fn with_codex_reader(mut self, lookup: managed_codex::Lookup) -> Self {
+    self.lookup = Some(lookup);
+    self
   }
 
   /// Freeze a forward scan for an explicit full report. It does not start
   /// a watcher or widen any live window. Only the journal survives the scan.
   pub fn report(self) -> Result<SessionReport, String> {
-    let snapshot = SessionReader::open(
-      self.entry,
-      NativePayloads::Disabled,
-      self.root,
-      None,
-      ReadMode::Report,
-      PresentationSource::Provider,
-    )?
-    .snapshot;
+    let snapshot = SessionReader::open_report(self.entry, self.root, self.lookup.as_ref())?.snapshot;
     Ok(SessionReport {
       header: snapshot.entry.header,
       history_status: snapshot.history_status,
@@ -63,7 +64,7 @@ impl LocalSession {
   /// A single task owns the frame decoder through every commit. Slow
   /// terminals only retain the latest revision and the view being read.
   pub async fn follow(&self) -> Result<LocalFollow, String> {
-    let service = Service::selected(self.entry.clone(), self.root.clone())?;
+    let service = Service::selected(self.entry.clone(), self.root.clone(), self.lookup.clone())?;
     let mut subscription = SessionSubscription::follow(&Connection::Embedded(service.clone()), &self.entry.key).await?;
     let initial = subscription.next_window().await?;
     let (send, updates) = watch::channel(Ok(initial));

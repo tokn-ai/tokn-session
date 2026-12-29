@@ -35,6 +35,19 @@ for UI measurements. Keep source-specific costs visible. SQLite still scans
 row fingerprints on changes. Long executions, dependent tools, inherited
 histories and compressed sources can require extra decoding or disk space.
 
+For a verified managed Codex binding, the embedded Viewer, SDK, sidebar
+activity and terminal read app-server notifications. A bounded adapter
+buffer covers output before publication. Resume, missed events and older
+pages use private `thread/turns/list` requests with full items. Those pages
+cannot reproduce transient deltas that have left the buffer. A change of
+owner replaces the reader generation. Registration and creation still
+verify the local header, project and path. Unbound threads, externally
+connected runtimes and offline reads use rollouts. Explicit external Relay
+feeds retain their own sources. Terminal reads never start a host or
+resume a thread. The offline SDK fixture
+`managed_history::sdk_follows_native_codex_history_across_ownership_changes`
+covers streaming, CLI export, close, reattachment and paging.
+
 ## Current Status
 
 The local desktop’s **Settings → Tools** and `tokn-session tools` group the host

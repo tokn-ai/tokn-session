@@ -67,7 +67,9 @@ fn run() -> Result<(), String> {
     } => {
       kind.ensure_supported(source)?;
       let selected = LocalSession::resolve(source, session_dir, &session)?;
-      let loaded = reading::runtime()?.block_on(selected.follow())?.latest()?.display;
+      let runtime = reading::runtime()?;
+      let selection = reading::with_owner(&runtime, selected);
+      let loaded = runtime.block_on(selection.follow())?.latest()?.display;
       let (target, _) = kind.prepare(&loaded)?;
       println!(
         "{}",

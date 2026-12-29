@@ -12,8 +12,8 @@ use tokn_session_codex::CodexSessionSource;
 use tokn_session_engine::{Events, RecordBatch};
 
 mod bookmarks;
-use bookmarks::Bookmark;
 pub(super) use bookmarks::Bookmarks;
+use bookmarks::{Bookmark, Boundary};
 
 pub use crate::WindowSeek as Seek;
 
@@ -169,28 +169,62 @@ impl SessionReader {
 
   fn provider_page(&mut self, seek: Seek) -> Result<(Bookmark, Arc<SourcePage>), String> {
     let known = self.paging.find(seek)?;
-    if let Some(bookmark) = known
+    if let Some(bookmark) = &known
       && let Some(page) = self.paging.active(bookmark.start)
     {
-      return Ok((bookmark, page));
+      return Ok((bookmark.clone(), page));
     }
-    let Input::Codex(reader) = &mut self.input else {
-      return Err("No earlier provider page".into());
-    };
-    let end = match (seek, known) {
+    let end = match (seek, &known) {
       (_, Some(bookmark)) => bookmark.end,
       (Seek::Before(end), None) => end,
       _ => return Err("Unknown history page".into()),
     };
     // Never interpret an untrusted position as a provider byte offset.
     let before = if end == self.snapshot.event_base {
-      reader.window_boundary().ok_or("Missing history boundary")?
+      match &self.input {
+        Input::ManagedCodex(live) => Boundary::Native(live.earlier.clone(), None),
+        Input::Codex(reader) => Boundary::File(reader.window_boundary().ok_or("Missing history boundary")?),
+        _ => return Err("No earlier provider page".into()),
+      }
     } else {
       self.paging.find(Seek::At(end))?.ok_or("Unknown history page")?.boundary
     };
     if before.is_start() {
       return Err("Already at the beginning of history".into());
     }
+    let (boundary, page) = match before {
+      Boundary::Native(Some(cursor), _) => {
+        let Input::ManagedCodex(live) = &self.input else {
+          return Err("Codex owner changed".into());
+        };
+        let (history, next, digest) = live.previous(&self.snapshot, &cursor, self.cancel.as_ref())?;
+        let page = self.journal_page(&history, 0, history.events)?;
+        (Boundary::Native(next, Some(digest)), page)
+      }
+      Boundary::File(position) => self.file_page(position)?,
+      Boundary::Native(None, _) => unreachable!(),
+    };
+    let start = end
+      .checked_sub(page.history.events)
+      .filter(|&n| n < end)
+      .ok_or("Invalid Codex page length")?;
+    let bookmark = Bookmark { start, end, boundary };
+    match known {
+      Some(previous) if previous != bookmark => return Err("History changed while reopening an earlier page".into()),
+      Some(_) => {}
+      None => self.paging.insert(&bookmark)?,
+    }
+    self.paging.remember(start, &page);
+    Ok((bookmark, page))
+  }
+
+  fn file_page(
+    &mut self,
+    before: tokn_session_codex::CodexHistoryBoundary,
+  ) -> Result<(Boundary, Arc<SourcePage>), String> {
+    let Input::Codex(reader) = &mut self.input else {
+      return Err("Codex history source changed".into());
+    };
     let source = CodexSessionSource::new(Some(self.root.clone()));
     let mut prompts = HISTORY_TURNS;
     // A steer can add another prompt without starting another execution.
@@ -208,23 +242,12 @@ impl SessionReader {
       turns = turns.saturating_mul(2);
     };
     let (history, records) = page.commit()?;
-    let start = end
-      .checked_sub(history.events)
-      .filter(|&n| n < end)
-      .ok_or("Invalid Codex page length")?;
     let page = Arc::new(SourcePage {
       history,
       offset: 0,
       records,
     });
-    let bookmark = Bookmark { start, end, boundary };
-    match known {
-      Some(previous) if previous != bookmark => return Err("History changed while reopening an earlier page".into()),
-      Some(_) => {}
-      None => self.paging.insert(bookmark)?,
-    }
-    self.paging.remember(start, &page);
-    Ok((bookmark, page))
+    Ok((Boundary::File(boundary), page))
   }
 
   fn journal_page(&self, history: &History, offset: usize, end: usize) -> Result<Arc<SourcePage>, String> {

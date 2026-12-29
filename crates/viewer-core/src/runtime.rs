@@ -490,6 +490,7 @@ impl ViewerRuntime {
       }
     }));
     let (retry_sender, mut retry_receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks.push(tokio::spawn(service.clone().follow_codex_sources(retry_sender.clone())));
     service.set_session_index_retry_sender(retry_sender);
     // Filesystem registration can block (FSEventStreamStart on macOS).
     // Serve cached pages and the UI immediately, while still establishing

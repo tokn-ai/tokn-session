@@ -9,6 +9,12 @@ Rust adapter for Codex's public `app-server` RPC. It uses wire types from
 `tokn-interaction-core` contract. The viewer also has a Codex Desktop IPC input
 path.
 
+`managed_history` returns a read-only handle for an already bound managed
+thread. Each adapter retains up to 8,192 notifications or 16 MiB across
+its threads. The handle signals gaps and reads native turn pages without
+changing runtime control state. Closing the thread expires the handle.
+Server requests, approval callbacks and private launch settings are excluded.
+
 The default `app-server` feature enables live control. `CodexAdapter::spawn`
 owns an explicitly configured `codex app-server --listen
 stdio://` child. `attach` accepts stdio handles supplied by their owner.

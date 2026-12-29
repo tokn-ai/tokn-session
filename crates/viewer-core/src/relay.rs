@@ -91,6 +91,7 @@ struct State {
 pub struct ViewerRelay {
   owner: crate::runtimes::RuntimeOwnership,
   index: Arc<tokn_session_index::SessionIndex>,
+  managed_codex: Option<tokn_session_source::reader::managed_codex::Lookup>,
   pub(crate) index_scope_changed: Notify,
   pub configure_lock: tokio::sync::Mutex<()>,
   state: Mutex<State>,
@@ -108,16 +109,18 @@ impl ViewerRelay {
 
   #[cfg(test)]
   pub(crate) fn with_index(index: Arc<tokn_session_index::SessionIndex>) -> Arc<Self> {
-    Self::with_host(index, crate::runtimes::RuntimeOwnership::Viewer)
+    Self::with_host(index, crate::runtimes::RuntimeOwnership::Viewer, None)
   }
 
   pub(crate) fn with_host(
     index: Arc<tokn_session_index::SessionIndex>,
     owner: crate::runtimes::RuntimeOwnership,
+    managed_codex: Option<tokn_session_source::reader::managed_codex::Lookup>,
   ) -> Arc<Self> {
     Arc::new(Self {
       owner,
       index,
+      managed_codex,
       index_scope_changed: Notify::new(),
       configure_lock: tokio::sync::Mutex::new(()),
       state: Mutex::new(State {
@@ -194,9 +197,10 @@ impl ViewerRelay {
     // endpoint explicitly advertises it. Configuration never reads bodies.
     let mut config = tokn_session_source::default_config(settings.include_native)?;
     config.poll_interval = Duration::from_millis(500);
-    let embedded = Connection::Embedded(tokn_session_service::server::Service::from_index(
+    let embedded = Connection::Embedded(tokn_session_service::server::Service::from_index_with_codex(
       config,
       self.index.clone(),
+      self.managed_codex.clone(),
     )?);
     let (connection, local) = match settings.mode {
       RelayMode::Automatic => (Some(embedded), None),
