@@ -23,9 +23,14 @@ sole suitable saved profile; ambiguous profiles require a default. OpenCode and 
 profiles must match the session's native directory. With no suitable saved
 profile, the host can discover local Codex/OpenCode/ZCode/DSH executables through
 `TOKN_SESSION_CODEX_EXECUTABLE`, `TOKN_SESSION_OPENCODE_EXECUTABLE`, `TOKN_SESSION_ZCODE_EXECUTABLE`, or
-`TOKN_SESSION_DSH_EXECUTABLE`, then `PATH`. These project-scoped managed
+`TOKN_SESSION_DSH_EXECUTABLE`, then `PATH`. These project-scoped
 configurations do not write saved profiles. An invalid explicit executable
 override does not fall back to another binary.
+
+On Unix the discovered Codex client uses the
+[CLI daemon](viewer-rpc-runtimes.md#codex-cli-daemon). The shared connection
+can read a thread after explicit activation. Private process settings and
+application tool callbacks require a saved managed profile.
 
 On macOS, automatic Codex discovery also searches the Codex CLI bundled in
 ChatGPT when `PATH` has no executable. The viewer and CLI preserve the

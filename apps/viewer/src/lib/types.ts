@@ -41,6 +41,7 @@ export interface ViewerPreferences {
   background_updates_scope: BackgroundUpdatesScope;
   background_update_level: BackgroundUpdateLevel;
   conversation_update_level: ConversationUpdateLevel;
+  message_delivery?: MessageDeliveryMode;
   show_lifecycle: boolean;
 }
 
@@ -647,7 +648,7 @@ export interface RuntimeRestartRequest { request_id: string; runtime_id: string;
 export interface RuntimeRestartResponse { request_id: string; runtime_id: string; message: string; }
 
 export type RpcProvider = "codex" | "pi" | "open_code" | "zcode" | "qoder" | "grok" | "dsh";
-export type RpcRuntimeMode = "managed" | "attached";
+export type RpcRuntimeMode = "managed" | "attached" | "codex_daemon";
 export interface RpcRuntimeProfile {
   profile_id: string;
   name: string;
@@ -698,6 +699,7 @@ export interface RpcRuntimeInfo {
     operations: Partial<Record<RpcOperation, { supported: boolean; reason: string | null }>>;
     atomic_model_on_send: boolean;
     per_input_model?: boolean;
+    native_session_history?: boolean;
     image_input?: boolean;
   };
   session_count: number;
@@ -1040,6 +1042,7 @@ export interface ExpandedActivityState {
 }
 
 export type ConversationUpdateLevel = "final" | "messages" | "steps" | "all";
+export type MessageDeliveryMode = "streaming" | "completed";
 export interface SessionUpdateItem {
   item_id: string;
   kind: "user_message" | "assistant_message" | "notification" | "tool_summary" | "detail" | "work_summary" | "event";
@@ -1077,6 +1080,7 @@ export interface SessionOrderEdit {
 }
 export interface SessionUpdateScope {
   history: "latest_turn" | "recent_turns" | "retained";
+  message_delivery?: MessageDeliveryMode;
   turn_key?: string | null;
   window_cursor?: string;
   group_keys: string[];

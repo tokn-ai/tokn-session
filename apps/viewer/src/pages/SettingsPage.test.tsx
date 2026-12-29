@@ -124,6 +124,13 @@ describe("SettingsPage", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Conversation delivery" }), { target: { value: "all" } });
     expect(change.mock.calls.map(([partial]) => partial)).toEqual([{ sidebar_order: "project" }, { show_lifecycle: true }, { background_updates_scope: "sidebar" }, { background_update_level: "final" }, { conversation_update_level: "all" }]);
     expect(screen.getByRole("combobox", { name: "Background delivery" })).toHaveAccessibleDescription("Final assistant replies and attention updates.");
+    const streaming = screen.getByRole("checkbox", { name: "Stream assistant messages" });
+    expect(streaming).toBeChecked();
+    fireEvent.click(streaming);
+    expect(streaming).not.toBeChecked();
+    expect(change).toHaveBeenLastCalledWith({ message_delivery: "completed" });
+    fireEvent.click(streaming);
+    expect(change).toHaveBeenLastCalledWith({ message_delivery: "streaming" });
     expect(apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Reset viewer preferences" }));
     expect(reset).toHaveBeenCalledOnce();

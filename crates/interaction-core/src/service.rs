@@ -309,7 +309,7 @@ impl InteractionService {
 
   /// A history poll only needs evidence for its one bound session. Avoid
   /// cloning every sibling state and pending interaction on each text delta.
-  pub(crate) fn has_managed_session(&self, target: &SessionTarget, provider: Provider) -> bool {
+  pub(crate) fn has_active_session(&self, target: &SessionTarget, provider: Provider) -> bool {
     let runtimes = self.0.runtimes.lock().unwrap_or_else(|error| error.into_inner());
     let Some(entry) = runtimes.get(&target.runtime_id) else {
       return false;
@@ -317,7 +317,6 @@ impl InteractionService {
     if target.session_id.is_none()
       || entry.descriptor.instance_id != target.instance_id
       || entry.descriptor.provider != provider
-      || entry.descriptor.ownership != Ownership::Managed
       || entry.closing.load(Ordering::Acquire)
     {
       return false;

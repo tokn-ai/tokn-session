@@ -35,18 +35,21 @@ for UI measurements. Keep source-specific costs visible. SQLite still scans
 row fingerprints on changes. Long executions, dependent tools, inherited
 histories and compressed sources can require extra decoding or disk space.
 
-For a verified managed Codex binding, the embedded Viewer, SDK, sidebar
+For a verified local Codex binding, the embedded Viewer, SDK, sidebar
 activity and terminal read app-server notifications. A bounded adapter
 buffer covers output before publication. Resume, missed events and older
 pages use private `thread/turns/list` requests with full items. Those pages
 cannot reproduce transient deltas that have left the buffer. A change of
 owner replaces the reader generation. Registration and creation still
-verify the local header, project and path. Unbound threads, externally
-connected runtimes and offline reads use rollouts. Explicit external Relay
+verify the local header, project and path. Unbound threads, explicit
+external endpoints and offline reads use rollouts. Explicit external Relay
 feeds retain their own sources. Terminal reads never start a host or
 resume a thread. The offline SDK fixture
 `managed_history::sdk_follows_native_codex_history_across_ownership_changes`
 covers streaming, CLI export, close, reattachment and paging.
+On Unix, `bun scripts/test-codex-daemon.ts` checks the shared daemon with
+a real CLI, local plugin, MCP server, reviewer role and loopback model.
+It exercises two native clients and both SDK message delivery modes.
 
 ## Current Status
 
@@ -251,6 +254,11 @@ now route through one Rust `SessionSupervisor`. Codex defaults to app-server
 RPC with explicit per-thread Desktop selection; first Send verifies history and
 binds/resumes through host-selected runtime configuration. Inspection does not
 activate sessions and transport failures never cause fallback or prompt replay.
+Unix automatic discovery uses the CLI's shared daemon. Saved profiles keep
+their configured mode. `codex_daemon` uses CLI tools, plugins and subagents,
+and detaches on close. Private managed profiles retain stdio, isolated launch
+settings and optional Tokn tools. Native history requires an active binding
+and `native_session_history`, independently of process ownership.
 `codex-adapter` shares executable discovery between the Viewer and CLI
 create/append, including the ChatGPT-bundled CLI on macOS. Discovered launchers
 keep their invoked name for shim dispatch. CLI `create` preserves piped input

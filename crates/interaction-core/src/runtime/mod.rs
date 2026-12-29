@@ -38,6 +38,15 @@ fn stale_runtime() -> InteractionError {
   )
 }
 
+fn require_managed(handle: Arc<dyn RuntimeHandle>) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+  if handle.adapter().descriptor().ownership != Ownership::Managed {
+    return Err(InteractionError::unsupported(
+      "This operation requires a managed runtime",
+    ));
+  }
+  Ok(handle)
+}
+
 /// Public configuration metadata; executable paths and credentials stay opaque.
 #[derive(Clone, Debug)]
 pub struct ProfileDescriptor {
@@ -175,6 +184,7 @@ pub trait RuntimeHandle: Any + Send + Sync {
     })
   }
   /// Queue through the provider's shared store after a proven writer conflict.
+  /// The handle must verify that this connection can access the local store.
   /// This must never open the thread, retry the write, or claim it was delivered.
   fn queue_after_writer_conflict<'a>(
     &'a self,
@@ -1248,16 +1258,19 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     result
   }
 
-  /// Inspect a published managed session without starting, binding or
-  /// recovering it. The reader must expire with this exact runtime instance.
-  pub fn managed_session_reader<T>(
+  /// Inspect a published local history binding without starting or resuming
+  /// anything. The binding comes from the coordinator, never from a caller.
+  pub fn native_history_reader<T>(
     &self,
     key: &str,
     provider: Provider,
     read: impl FnOnce(&SessionTarget, &dyn RuntimeHandle) -> Option<T>,
   ) -> Option<T> {
     let binding = self.binding(key)?;
-    let handle = self.managed_session_handle(&binding, provider).ok()?;
+    if !binding.capabilities.native_session_history {
+      return None;
+    }
+    let handle = self.active_session_handle(&binding, provider).ok()?;
     read(&binding.target, handle.as_ref())
   }
 
@@ -1266,14 +1279,30 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     binding: &SessionBinding,
     provider: Provider,
   ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
-    self.connected_managed_session(binding, provider).or_else(|error| {
+    require_managed(self.active_session_handle(binding, provider)?)
+  }
+
+  fn active_session_handle(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    self.connected_session(binding, provider).or_else(|error| {
       self
-        .recovered_managed_session_handle(binding, provider)
+        .recovered_session_handle(binding, provider)
         .and_then(|recovered| recovered.ok_or(error))
     })
   }
 
   fn connected_managed_session(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    require_managed(self.connected_session(binding, provider)?)
+  }
+
+  fn connected_session(
     &self,
     binding: &SessionBinding,
     provider: Provider,
@@ -1285,10 +1314,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       provider,
     };
     let handle = self.connected_runtime_handle(&target)?;
-    if !self.0.interactions.has_managed_session(&binding.target, provider) {
-      return Err(InteractionError::unavailable(
-        "The session has no verified managed activation",
-      ));
+    if !self.0.interactions.has_active_session(&binding.target, provider) {
+      return Err(InteractionError::unavailable("The session has no verified activation"));
     }
     self.check_binding(binding, Some(provider))?;
     Ok(handle)
@@ -1322,7 +1349,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
 
   /// Candidates for passive subscriptions. Resolve each key against its
   /// current binding before reading anything from an adapter.
-  pub fn managed_session_keys(&self, provider: Provider) -> Vec<String> {
+  pub fn native_history_keys(&self, provider: Provider) -> Vec<String> {
     let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     state
       .bindings
@@ -1330,7 +1357,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .filter(|binding| {
         state.runtimes.get(&binding.target.runtime_id).is_some_and(|record| {
           record.info.provider == provider
-            && record.info.ownership == Ownership::Managed
+            && record.info.capabilities.native_session_history
             && record.info.instance_id == binding.target.instance_id
         })
       })
@@ -1575,17 +1602,11 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     };
     if let Err(error) = handle.bind_history(&key, &native_id).await {
       let queued = match queue {
-        Some(input)
-          if installed_owner
-            && info.ownership == Ownership::Managed
-            && matches!(error, HistoryActivationError::ExternalWriter(_)) =>
-        {
-          Some(
-            handle
-              .queue_after_writer_conflict(&key, &native_id, &input.request_id, &input.text)
-              .await,
-          )
-        }
+        Some(input) if installed_owner && matches!(error, HistoryActivationError::ExternalWriter(_)) => Some(
+          handle
+            .queue_after_writer_conflict(&key, &native_id, &input.request_id, &input.text)
+            .await,
+        ),
         _ => None,
       };
       if installed_owner

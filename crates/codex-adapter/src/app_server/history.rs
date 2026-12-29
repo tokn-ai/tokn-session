@@ -1,5 +1,5 @@
 //! The ordered receive pump keeps a bounded replay suffix for explicitly
-//! opened managed threads. This also covers the interval between sending the
+//! opened local threads. This also covers the interval between sending the
 //! first prompt and publishing the host's verified session key. Read-only
 //! probes, incoming server requests and unbound children never acquire a log.
 use super::*;
@@ -185,7 +185,7 @@ impl CodexAdapter {
     self.inner.check_target(target).ok()?;
     let id = target.session_id.as_ref()?;
     let snapshot = self.inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-    if self.inner.descriptor.ownership != Ownership::Managed || !snapshot.bound.contains(id) {
+    if !self.inner.descriptor.capabilities.native_session_history || !snapshot.bound.contains(id) {
       return None;
     }
     let stream = snapshot.history.threads.get(id)?;

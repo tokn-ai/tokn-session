@@ -4,8 +4,8 @@ use tokn_session_daemon::DaemonClient;
 use tokn_session_sdk::{HistoryProvider, SessionFeed, SessionQuery, SessionView, UpdateLevel};
 use tokn_session_service::local::{LocalFollow, LocalSession};
 
-const SECOND: &str = "Wait for the local stream gate before finishing.";
-const ANSWER: &str = "working through the stream gate.";
+pub(super) const SECOND: &str = "Wait for the local stream gate before finishing.";
+pub(super) const ANSWER: &str = "working through the stream gate.";
 
 #[tokio::test]
 #[ignore = "requires the pinned Codex CLI package in the network-disabled SDK Docker runner"]
@@ -218,7 +218,7 @@ async fn wait_for_activity(client: &Client, key: &str, running: bool) -> TestRes
   .map_err(|_| format!("Codex list did not reach running={running}"))?
 }
 
-fn source_generation(view: &SessionView) -> Option<&str> {
+pub(super) fn source_generation(view: &SessionView) -> Option<&str> {
   view
     .state()
     .source_revision
@@ -227,17 +227,17 @@ fn source_generation(view: &SessionView) -> Option<&str> {
     .map(|(id, _)| id)
 }
 
-fn has_deltas(view: &SessionView) -> bool {
+pub(super) fn has_deltas(view: &SessionView) -> bool {
   view
     .observations()
     .any(|row| row.event["type"] == "message" && row.event["phase"] == "delta")
 }
 
-fn contains(view: &SessionView, text: &str) -> bool {
+pub(super) fn contains(view: &SessionView, text: &str) -> bool {
   view.timeline().any(|row| row.summary.contains(text))
 }
 
-async fn wait_for(feed: &mut SessionFeed, ready: impl Fn(&SessionView) -> bool) -> TestResult {
+pub(super) async fn wait_for(feed: &mut SessionFeed, ready: impl Fn(&SessionView) -> bool) -> TestResult {
   tokio::time::timeout(Duration::from_secs(15), async {
     while !ready(feed.view()) {
       if let Some(error) = &feed.view().state().follow_error {

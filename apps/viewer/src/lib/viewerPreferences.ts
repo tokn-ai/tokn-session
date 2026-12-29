@@ -33,6 +33,7 @@ export function decodeViewerPreferences(value: unknown): ViewerPreferences | nul
     || (record.background_updates_scope !== "all" && record.background_updates_scope !== "sidebar")
     || (record.background_update_level !== "final" && record.background_update_level !== "messages")
     || !["final", "messages", "steps", "all"].includes(record.conversation_update_level as string)
+    || (record.message_delivery !== undefined && record.message_delivery !== "streaming" && record.message_delivery !== "completed")
     || typeof record.show_lifecycle !== "boolean") return null;
   // Keep only the known display fields: navigation, trust, and host settings
   // belong to their own stores and cannot enter this persisted record.
@@ -42,6 +43,7 @@ export function decodeViewerPreferences(value: unknown): ViewerPreferences | nul
     background_updates_scope: record.background_updates_scope,
     background_update_level: record.background_update_level,
     conversation_update_level: record.conversation_update_level as ViewerPreferences["conversation_update_level"],
+    ...(record.message_delivery === "completed" ? { message_delivery: "completed" } : {}),
     show_lifecycle: record.show_lifecycle,
   };
 }
@@ -51,6 +53,7 @@ function samePreferences(left: ViewerPreferences, right: ViewerPreferences): boo
     && left.background_updates_scope === right.background_updates_scope
     && left.background_update_level === right.background_update_level
     && left.conversation_update_level === right.conversation_update_level
+    && (left.message_delivery ?? "streaming") === (right.message_delivery ?? "streaming")
     && left.show_lifecycle === right.show_lifecycle;
 }
 

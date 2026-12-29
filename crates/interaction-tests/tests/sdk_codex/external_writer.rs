@@ -15,6 +15,17 @@ const QUEUED: &str = "Follow up through the existing writer.";
 #[tokio::test]
 #[ignore = "requires an isolated SDK fixture and Codex with native thread/queue/add support"]
 async fn sdk_queues_once_while_an_external_codex_writer_owns_the_thread() -> TestResult {
+  queue_for_other_writer(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an isolated Codex CLI home with native daemon and thread queue support"]
+async fn cli_daemon_queues_once_for_an_external_writer() -> TestResult {
+  queue_for_other_writer(true).await
+}
+
+async fn queue_for_other_writer(cli_daemon: bool) -> TestResult {
   let root = PathBuf::from(env::var_os("TOKN_SDK_TEST_ROOT").ok_or("Missing fixture home")?);
   let cli = PathBuf::from(env::var_os("TOKN_SDK_TEST_CLI").ok_or("Missing fixture CLI")?);
   let codex_home = PathBuf::from(env::var_os("CODEX_HOME").ok_or("Missing isolated Codex home")?);
@@ -24,10 +35,12 @@ async fn sdk_queues_once_while_an_external_codex_writer_owns_the_thread() -> Tes
   fs::create_dir_all(&codex_home)?;
   let (held, gate) = ModelStep::gated_text("First local result.");
   let model = ModelServer::start(vec![held, ModelStep::text("Queued local result.")]).await?;
-  fs::write(
-    codex_home.join("config.toml"),
-    model_config(&project, &model, MODEL, "disabled"),
-  )?;
+  let mut config = model_config(&project, &model, MODEL, "disabled");
+  if cli_daemon {
+    assert_eq!(codex_home, root.join("codex"));
+    config.push_str("\n[features]\ndaemon_updates = false\n");
+  }
+  fs::write(codex_home.join("config.toml"), config)?;
 
   assert!(Client::connect().await?.is_none());
   let owner = CodexAdapter::spawn(
@@ -65,13 +78,15 @@ async fn sdk_queues_once_while_an_external_codex_writer_owns_the_thread() -> Tes
   model_tools(&model, 1, FIRST).await?;
 
   let client = Client::connect_or_start(&cli).await?;
-  client
-    .save_codex_runtime_profile(
-      client.runtime_profiles().await?.revision,
-      profile_input("Second Codex server", executable, &project, &codex_home, true),
-      CodexWebSearchPolicy::Inherit,
-    )
-    .await?;
+  if !cli_daemon {
+    client
+      .save_codex_runtime_profile(
+        client.runtime_profiles().await?.revision,
+        profile_input("Second Codex server", executable, &project, &codex_home, true),
+        CodexWebSearchPolicy::Inherit,
+      )
+      .await?;
+  }
   let query = SessionQuery {
     providers: vec![HistoryProvider::Codex],
     ..Default::default()

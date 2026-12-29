@@ -38,6 +38,22 @@ fn project(previous: Option<&SessionView>, value: Value) -> Result<SessionView, 
 }
 
 #[test]
+fn completed_delivery_requires_confirmation_on_open_and_on_each_delta() {
+  let request = OpenSessionRequest::window("test".into(), "session".into(), UpdateLevel::All, None)
+    .with_message_delivery(MessageDeliveryMode::Completed);
+  let old_host = serde_json::from_value(update(true)).unwrap();
+  assert!(SessionView::for_request(None, &request, old_host).is_err());
+  let mut confirmed = update(true);
+  confirmed["state"]["scope"] = json!(request.scope);
+  let view = SessionView::for_request(None, &request, serde_json::from_value(confirmed).unwrap()).unwrap();
+  assert_eq!(view.state().message_delivery(), MessageDeliveryMode::Completed);
+  let mut delta = update(false);
+  assert!(project(Some(&view), delta.clone()).is_err());
+  delta["state"]["scope"] = json!(request.scope);
+  assert_eq!(project(Some(&view), delta).unwrap().cursor().revision, "2");
+}
+
+#[test]
 fn a_revision_shares_untouched_rows_and_does_not_mutate_earlier_views() {
   let first = project(None, update(true)).unwrap();
   let mut second = update(false);

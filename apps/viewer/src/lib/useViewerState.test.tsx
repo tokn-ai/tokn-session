@@ -2952,6 +2952,27 @@ describe("semantic session delivery", () => {
     expect(releaseSession).toHaveBeenCalledWith(expect.objectContaining({ subscription_id: vi.mocked(openSession).mock.calls[0][0].subscription_id }), expect.any(Function));
     expect(subscribeBackgroundUpdates).toHaveBeenCalledOnce();
   });
+  it("changes assistant streaming on the open conversation independently of the delivery level", async () => {
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("stream")], next_cursor: null, source_errors: [], pending_providers: [] });
+    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, {
+      ...toolWindow(), scope: request.scope,
+      events: [{ ...toolWindow().events[0], event_key: request.scope?.message_delivery ?? "streaming" }],
+    }));
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "stream");
+    await waitFor(() => expect(result.current.events[0]?.event_key).toBe("streaming"));
+    act(() => updateViewerPreferences({ message_delivery: "completed" }));
+    await waitFor(() => expect(result.current.events[0]?.event_key).toBe("completed"));
+    expect(readViewerPreferences().message_delivery).toBe("completed");
+    act(() => updateViewerPreferences({ message_delivery: "streaming" }));
+    await waitFor(() => expect(result.current.events[0]?.event_key).toBe("streaming"));
+    const requests = vi.mocked(openSession).mock.calls.map(([request]) => request);
+    expect(requests.map((request) => request.level)).toEqual(["steps", "steps", "steps"]);
+    expect(new Set(requests.map((request) => request.subscription_id)).size).toBe(3);
+    expect(requests.every((request) => !request.resume)).toBe(true);
+    expect(result.current.selectedSessionKey).toBe("stream");
+    expect(subscribeBackgroundUpdates).toHaveBeenCalledOnce();
+  });
   it("updates a never-opened sidebar session from compact events without loading history", async () => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });

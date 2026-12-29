@@ -82,13 +82,18 @@ pub(super) fn builtin_profile(
   .ok_or_else(|| {
     format!("{name} is unavailable. Install it, set {key}, or configure an Agent runtimes profile on this machine.")
   })?;
+  let mode = builtin_mode(provider);
   let mut profile = RpcResolvedProfile {
     revision: 0,
     profile: RpcRuntimeProfile {
       profile_id: uuid::Uuid::nil().to_string(),
-      name: format!("Local {name}"),
+      name: if mode == RpcRuntimeMode::CodexDaemon {
+        "Codex CLI daemon".into()
+      } else {
+        format!("Local {name}")
+      },
       provider,
-      mode: RpcRuntimeMode::Managed,
+      mode,
       executable: Some(
         executable
           .to_str()
@@ -122,9 +127,20 @@ pub(super) fn builtin_profile(
   Ok(profile)
 }
 
+fn builtin_mode(provider: Provider) -> RpcRuntimeMode {
+  if cfg!(unix) && provider == Provider::Codex {
+    RpcRuntimeMode::CodexDaemon
+  } else {
+    RpcRuntimeMode::Managed
+  }
+}
+
 /// Discovered profiles are immutable executable/configuration snapshots. A
 /// replaced binary must not silently take over an already verified catalog.
 pub(super) fn validate_builtin(profile: &RpcResolvedProfile) -> Result<(), String> {
+  if profile.profile.mode != builtin_mode(profile.profile.provider) {
+    return Err("The discovered runtime mode changed; refresh the runtime selection".into());
+  }
   if !profile.profile.grok_web_policy.is_inherited() {
     return Err("The Grok web policy requires a saved managed Grok runtime profile".into());
   }
@@ -136,6 +152,9 @@ pub(super) fn validate_builtin(profile: &RpcResolvedProfile) -> Result<(), Strin
   }
   if !profile.profile.codex_mcp_servers.is_empty() || !profile.codex_mcp_servers.is_empty() {
     return Err("Codex MCP servers require a saved managed Codex runtime profile".into());
+  }
+  if !profile.profile.codex_subagent_names.is_empty() || !profile.codex_subagents.is_empty() {
+    return Err("Codex subagent overrides require a saved managed Codex runtime profile".into());
   }
   profile.validate_launch_ready()?;
   if configuration_id(profile)? != profile.profile.profile_id {
@@ -187,7 +206,20 @@ fn configuration_digest(
     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
     .map(|time| time.as_nanos());
   let mut digest = Sha256::new();
-  digest.update(b"tokn:local-managed-runtime:v2\0");
+  if builtin_mode(provider) == RpcRuntimeMode::CodexDaemon {
+    digest.update(b"tokn:codex-cli-daemon:v1\0");
+    for key in ["CODEX_HOME", "HOME"] {
+      if let Some(home) = std::env::var_os(key) {
+        digest.update(key.as_bytes());
+        digest.update(b"\0");
+        digest.update(home.as_encoded_bytes());
+        digest.update(b"\0");
+        break;
+      }
+    }
+  } else {
+    digest.update(b"tokn:local-managed-runtime:v2\0");
+  }
   digest.update(
     serde_json::to_vec(&(
       provider,

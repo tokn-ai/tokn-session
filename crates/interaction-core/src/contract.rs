@@ -88,6 +88,10 @@ pub struct Capabilities {
   /// server in an exact bound session.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub named_mcp_server_status: bool,
+  /// An explicitly activated local thread can supply history over this connection.
+  /// Independent of who launched the server. This grants no configuration rights.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub native_session_history: bool,
   /// The runtime negotiated support for image prompt content independently of
   /// a model catalog. This does not assert a particular model's vision support.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -125,6 +125,16 @@ async fn peer_with_user_agent(ownership: Ownership, user_agent: &str) -> (CodexA
 }
 
 async fn peer_with_child(ownership: Ownership, user_agent: &str, child: Option<OwnedChild>) -> (CodexAdapter, Peer) {
+  let (adapter, peer) = peer_with_connection(ownership.into(), user_agent, child).await;
+  assert_eq!(adapter.descriptor().ownership, ownership);
+  (adapter, peer)
+}
+
+async fn peer_with_connection(
+  connection: Connection,
+  user_agent: &str,
+  child: Option<OwnedChild>,
+) -> (CodexAdapter, Peer) {
   let (adapter, native) = tokio::io::duplex(1024 * 1024);
   let (reader, writer) = tokio::io::split(adapter);
   let (native_reader, native_writer) = tokio::io::split(native);
@@ -134,11 +144,11 @@ async fn peer_with_child(ownership: Ownership, user_agent: &str, child: Option<O
   };
   let initialize = tokio::spawn(async move {
     let options = EndpointOptions::new("test-codex");
-    if ownership == Ownership::Attached {
+    if connection == Connection::External {
       CodexAdapter::attach(options, reader, writer).await
     } else {
       let (transport, incoming) = Transport::stdio(reader, writer, child, options.request_timeout);
-      CodexAdapter::initialize(options, ownership, transport, incoming, None).await
+      CodexAdapter::initialize(options, connection, transport, incoming, None).await
     }
   });
   let request = peer.next().await;
@@ -153,7 +163,6 @@ async fn peer_with_child(ownership: Ownership, user_agent: &str, child: Option<O
   assert!(initialized.get("id").is_none());
   let adapter = initialize.await.unwrap().unwrap();
   assert_eq!(adapter.descriptor().provider, Provider::Codex);
-  assert_eq!(adapter.descriptor().ownership, ownership);
   (adapter, peer)
 }
 

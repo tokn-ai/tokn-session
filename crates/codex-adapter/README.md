@@ -9,8 +9,15 @@ Rust adapter for Codex's public `app-server` RPC. It uses wire types from
 `tokn-interaction-core` contract. The viewer also has a Codex Desktop IPC input
 path.
 
-`managed_history` returns a read-only handle for an already bound managed
-thread. Each adapter retains up to 8,192 notifications or 16 MiB across
+On Unix, `CodexAdapter::connect_cli_daemon` runs the CLI's idempotent
+`codex app-server daemon start` and connects by WebSocket to the returned
+Unix socket. The CLI owns the daemon, its tools, plugins, subagent roles and
+policies. Closing the adapter detaches just this client. Pass the executable
+and working directory without extra launcher arguments or thread overrides.
+
+`managed_history` returns a read-only handle for a thread bound on the
+CLI daemon or a private child. Explicit external endpoints lack this
+capability. Each adapter retains up to 8,192 notifications or 16 MiB across
 its threads. The handle signals gaps and reads native turn pages without
 changing runtime control state. Closing the thread expires the handle.
 Server requests, approval callbacks and private launch settings are excluded.

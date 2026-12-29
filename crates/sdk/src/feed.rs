@@ -3,7 +3,7 @@
 use crate::{Client, Error, Event, Events, Session, Uuid};
 use std::time::Duration;
 use tokio::time::Instant;
-pub use tokn_session_service::delivery::UpdateLevel;
+pub use tokn_session_service::delivery::{MessageDeliveryMode, UpdateLevel};
 pub use tokn_session_service::replica::{ItemKind, SessionDelta, SessionItem, SessionView, SourceNotice, ViewState};
 use tokn_session_service::{
   delivery::{MAX_EXPANDED_GROUPS, OpenSessionRequest},
@@ -46,18 +46,41 @@ impl Session {
   /// Pass either cursor from the returned state to move in that direction.
   /// The daemon lease is released before this method returns.
   pub async fn read_window(&self, level: UpdateLevel, cursor: Option<&str>) -> Result<SessionView, Error> {
+    self
+      .read_window_with_delivery(level, cursor, MessageDeliveryMode::Streaming)
+      .await
+  }
+
+  /// Choose whether an in-progress assistant message is visible in this window.
+  pub async fn read_window_with_delivery(
+    &self,
+    level: UpdateLevel,
+    cursor: Option<&str>,
+    delivery: MessageDeliveryMode,
+  ) -> Result<SessionView, Error> {
     let request = OpenSessionRequest::window(
       Uuid::new_v4().to_string(),
       self.session_key().await?,
       level,
       cursor.map(str::to_owned),
-    );
+    )
+    .with_message_delivery(delivery);
     self.client.initial_window(&request, false).await
   }
 
   pub async fn follow(&self, level: UpdateLevel) -> Result<SessionFeed, Error> {
+    self.follow_with_delivery(level, MessageDeliveryMode::Streaming).await
+  }
+
+  /// Follow assistant messages as they stream or only after completion.
+  /// Questions, errors and activity stay live under either setting.
+  pub async fn follow_with_delivery(
+    &self,
+    level: UpdateLevel,
+    delivery: MessageDeliveryMode,
+  ) -> Result<SessionFeed, Error> {
     let stream = SessionStream::subscribe(self.client.clone()).await?;
-    let window = stream.open_window(self.session_key().await?, level).await?;
+    let window = stream.open_window(self.session_key().await?, level, delivery).await?;
     Ok(SessionFeed { stream, window })
   }
 }
@@ -100,8 +123,14 @@ impl SessionStream {
     })
   }
 
-  pub(super) async fn open_window(&self, key: String, level: UpdateLevel) -> Result<SessionWindow, Error> {
-    let mut request = OpenSessionRequest::window(self.subscription_id.clone(), key, level, None);
+  pub(super) async fn open_window(
+    &self,
+    key: String,
+    level: UpdateLevel,
+    delivery: MessageDeliveryMode,
+  ) -> Result<SessionWindow, Error> {
+    let mut request =
+      OpenSessionRequest::window(self.subscription_id.clone(), key, level, None).with_message_delivery(delivery);
     let view = self.client.initial_window(&request, true).await?;
     request.scope = view.state().scope.clone();
     Ok(SessionWindow {
@@ -211,7 +240,8 @@ impl SessionFeed {
       self.window.request.session_key.clone(),
       self.window.request.level,
       cursor,
-    );
+    )
+    .with_message_delivery(self.window.request.message_delivery());
     if request.history_cursor.is_some() {
       request.resume = Some(self.window.view.cursor().clone());
     }

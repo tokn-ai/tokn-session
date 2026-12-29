@@ -8,12 +8,12 @@ pub(super) const READ_CONCURRENCY: usize = 8;
 pub(super) const METADATA_QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 impl CodexAdapter {
-  /// Verify a previously bound root is still resident on this managed app-server.
+  /// Verify a previously bound root is still resident on this local app-server.
   /// This reads native metadata only and never starts or resumes a thread.
   pub async fn verify_resident_session(&self, target: &SessionTarget) -> Result<(), InteractionError> {
-    if self.inner.descriptor.ownership != Ownership::Managed {
+    if !self.inner.descriptor.capabilities.native_session_history {
       return Err(InteractionError::unsupported(
-        "Codex residency recovery requires a managed runtime",
+        "Codex residency recovery requires a local thread binding",
       ));
     }
     let id = target

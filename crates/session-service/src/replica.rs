@@ -1,6 +1,6 @@
 //! Immutable replicas of committed reading windows. Apply each update atomically.
 use crate::{
-  delivery::{OpenSessionRequest, OrderEdit, SessionResume, UpdateLevel, UpdateScope},
+  delivery::{MessageDeliveryMode, OpenSessionRequest, OrderEdit, SessionResume, UpdateLevel, UpdateScope},
   model::{EventDetail, HistoryStatus, OutstandingQuestion, TimelineItem},
 };
 use imbl::{HashMap, Vector};
@@ -76,6 +76,16 @@ pub struct ViewState {
   pub error: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub scope: Option<UpdateScope>,
+}
+
+impl ViewState {
+  pub fn message_delivery(&self) -> MessageDeliveryMode {
+    self
+      .scope
+      .as_ref()
+      .map(|scope| scope.message_delivery)
+      .unwrap_or_default()
+  }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -253,6 +263,7 @@ impl SessionView {
     if update.session_key != request.session_key
       || update.level != request.level
       || update.subscription_id != request.subscription_id
+      || update.state.message_delivery() != request.message_delivery()
     {
       return Err(InvalidRevision);
     }
@@ -276,6 +287,7 @@ impl SessionView {
       if base.cursor.subscription_id != update.subscription_id
         || base.session_key != update.session_key
         || base.level != update.level
+        || base.state.message_delivery() != update.state.message_delivery()
         || base.cursor.generation != update.generation
         || Some(&base.cursor.revision) != update.base_revision.as_ref()
         || Some(&base.cursor.state_hash) != update.base_state_hash.as_ref()

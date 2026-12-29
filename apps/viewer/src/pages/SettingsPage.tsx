@@ -77,6 +77,10 @@ function ViewerPreferencesSection({ preferences, on_change, on_reset }: {
       <SelectField id={`${id}-conversation`} label="Conversation delivery" description="The level used for open conversations. Expand groups to load details on demand." value={preferences.conversation_update_level} on_change={(conversation_update_level) => on_change({ conversation_update_level: conversation_update_level as ViewerPreferences["conversation_update_level"] })}>
         <option value="final">Final replies</option><option value="messages">Messages</option><option value="steps">Steps</option><option value="all">All events</option>
       </SelectField>
+      <div className="settings-page__row">
+        <div><label htmlFor={`${id}-stream`}>Stream assistant messages</label><p id={`${id}-stream-description`}>Show text as it arrives in open conversations. Turn this off to wait for each message to finish. Questions and activity stay live.</p></div>
+        <input aria-describedby={`${id}-stream-description`} id={`${id}-stream`} type="checkbox" checked={preferences.message_delivery !== "completed"} onChange={(event) => on_change({ message_delivery: event.currentTarget.checked ? "streaming" : "completed" })} />
+      </div>
     </div>
     <div className="settings-page__reset"><p>Preferences are saved on this device and apply immediately.</p><button type="button" onClick={on_reset}>Reset viewer preferences</button></div>
   </>;

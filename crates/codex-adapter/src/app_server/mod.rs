@@ -1,5 +1,7 @@
 //! Codex app-server interaction through its public bidirectional RPC boundary.
 mod child_interactions;
+#[cfg(unix)]
+mod daemon;
 mod dynamic_tools;
 mod external_queue;
 mod framing;
@@ -42,6 +44,25 @@ use transport::{Incoming, OwnedChild, Transport};
 
 const MAX_SESSIONS: usize = 1024;
 const MAX_INTERACTIONS: usize = 128;
+
+/// Only the CLI's own local daemon and a private child can supply history
+/// for this machine. An arbitrary attached endpoint may serve another home.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Connection {
+  Private,
+  CliDaemon,
+  External,
+}
+
+#[cfg(test)]
+impl From<Ownership> for Connection {
+  fn from(ownership: Ownership) -> Self {
+    match ownership {
+      Ownership::Managed => Self::Private,
+      Ownership::Attached => Self::External,
+    }
+  }
+}
 
 #[derive(Clone, Debug)]
 pub struct EndpointOptions {
@@ -214,6 +235,7 @@ pub struct CodexAdapter {
 }
 
 struct Inner {
+  connection: Connection,
   descriptor: RuntimeDescriptor,
   transport: Arc<Transport>,
   events: broadcast::Sender<RuntimeEvent>,
@@ -276,7 +298,7 @@ impl CodexAdapter {
   {
     validate_options(&options)?;
     let (transport, incoming) = Transport::stdio(reader, writer, None, options.request_timeout);
-    Self::initialize(options, Ownership::Attached, transport, incoming, None).await
+    Self::initialize(options, Connection::External, transport, incoming, None).await
   }
 
   /// Attach to an app-server over WS(S) with optional bearer auth, or an explicit Unix socket.
@@ -287,7 +309,7 @@ impl CodexAdapter {
   ) -> Result<Self, InteractionError> {
     validate_options(&options)?;
     let (transport, incoming) = Transport::websocket(endpoint, bearer, options.request_timeout).await?;
-    Self::initialize(options, Ownership::Attached, transport, incoming, None).await
+    Self::initialize(options, Connection::External, transport, incoming, None).await
   }
 
   pub async fn spawn(options: EndpointOptions, launch: LaunchOptions) -> Result<Self, InteractionError> {
@@ -358,35 +380,44 @@ impl CodexAdapter {
       });
     };
     let (transport, incoming) = Transport::stdio(reader, writer, Some(child), options.request_timeout);
-    Self::initialize_with_cleanup(options, Ownership::Managed, transport, incoming, reviewer).await
+    Self::initialize_with_cleanup(options, Connection::Private, transport, incoming, reviewer).await
   }
 
   async fn initialize(
     options: EndpointOptions,
-    ownership: Ownership,
+    connection: Connection,
     transport: Arc<Transport>,
     incoming: mpsc::Receiver<Incoming>,
     reviewer: Option<HumanCommandReviewer>,
   ) -> Result<Self, InteractionError> {
-    Self::initialize_with_cleanup(options, ownership, transport, incoming, reviewer)
+    Self::initialize_with_cleanup(options, connection, transport, incoming, reviewer)
       .await
       .map_err(|error| error.error)
   }
 
   async fn initialize_with_cleanup(
     options: EndpointOptions,
-    ownership: Ownership,
+    connection: Connection,
     transport: Arc<Transport>,
     mut incoming: mpsc::Receiver<Incoming>,
     reviewer: Option<HumanCommandReviewer>,
   ) -> Result<Self, CodexLaunchError> {
+    let ownership = if connection == Connection::Private {
+      Ownership::Managed
+    } else {
+      Ownership::Attached
+    };
     let inner = Arc::new(Inner {
+      connection,
       descriptor: RuntimeDescriptor {
         runtime_id: options.runtime_id,
         instance_id: options.instance_id,
         provider: Provider::Codex,
         ownership,
-        capabilities: capabilities(),
+        capabilities: Capabilities {
+          native_session_history: connection != Connection::External,
+          ..capabilities()
+        },
       },
       transport,
       events: broadcast::channel(256).0,
@@ -461,6 +492,12 @@ impl CodexAdapter {
 
   pub fn stderr_tail(&self) -> String {
     self.inner.transport.stderr_tail()
+  }
+
+  /// The private child and the CLI's own daemon use a local Codex home.
+  /// An arbitrary endpoint cannot establish that by reporting a local path.
+  pub fn is_local_app_server(&self) -> bool {
+    self.inner.connection != Connection::External
   }
 
   pub async fn create_thread(&self, options: ThreadOptions) -> Result<SessionTarget, InteractionError> {
@@ -560,6 +597,13 @@ impl CodexAdapter {
     self.inner.ensure_open()?;
     if options.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
       return Err(InteractionError::invalid("Codex thread cwd must be absolute"));
+    }
+    if self.inner.connection == Connection::CliDaemon
+      && (!options.config.is_empty() || options.approval_policy.is_some() || options.sandbox.is_some())
+    {
+      return Err(InteractionError::unsupported(
+        "The shared daemon inherits thread settings and policies from the Codex CLI",
+      ));
     }
     self.apply_web_search_policy(&mut options.config, managed.web_search_policy)?;
     self.apply_view_image_policy(&mut options.config, managed.view_image_policy)?;
