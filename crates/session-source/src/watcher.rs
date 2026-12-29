@@ -18,6 +18,9 @@ use notify as directory;
 use notify_fsevent as directory;
 
 pub enum SourceWatch {
+  Native {
+    _task: tokio_util::task::AbortOnDropHandle<()>,
+  },
   File {
     _watch: RecommendedWatcher,
   },
@@ -30,6 +33,23 @@ pub enum SourceWatch {
 }
 
 impl SourceWatch {
+  /// Coalesced version hints only. The reader drains every record from its
+  /// own cursor and rechecks ownership when the native channel closes.
+  pub fn native(mut revision: watch::Receiver<u64>, wake: watch::Sender<()>) -> Self {
+    let task = tokio::spawn(async move {
+      loop {
+        let closed = revision.changed().await.is_err();
+        wake.send_replace(());
+        if closed {
+          break;
+        }
+      }
+    });
+    Self::Native {
+      _task: tokio_util::task::AbortOnDropHandle::new(task),
+    }
+  }
+
   pub fn start(entry: &SourceEntry, wake: watch::Sender<()>) -> Option<Self> {
     let path = &entry.header.path;
     match entry.provider {

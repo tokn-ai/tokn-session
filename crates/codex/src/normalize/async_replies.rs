@@ -12,7 +12,14 @@ pub(super) fn normalize(line: &RolloutLine, session_id: Option<String>) -> Optio
   if native["type"] != "event_msg" {
     return None;
   }
-  let payload = &native["payload"];
+  from_payload(&native["payload"], session_id, line.timestamp().map(str::to_owned))
+}
+
+pub(super) fn from_payload(
+  payload: &serde_json::Value,
+  session_id: Option<String>,
+  timestamp: Option<String>,
+) -> Option<Vec<AgentEvent>> {
   let replies = parse_payload(payload)?;
   let mut events: Vec<QuestionReplyEvent> = Vec::new();
   for reply in replies {
@@ -28,7 +35,7 @@ pub(super) fn normalize(line: &RolloutLine, session_id: Option<String>) -> Optio
           turn_id: string_field(payload, "turn_id"),
           replies: Vec::new(),
           native: payload.clone(),
-          timestamp: line.timestamp().map(str::to_owned),
+          timestamp: timestamp.clone(),
         });
         events.len() - 1
       });

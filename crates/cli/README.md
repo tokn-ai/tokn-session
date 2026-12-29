@@ -29,6 +29,11 @@ and Page Down move across overlapping windows. Press `G` for the latest turns
 and `r` to refresh. `show` requests a full report through the same source reader.
 Pretty output renders engine items and JSONL emits individual observations.
 
+For Codex, `show` and `resume` check the local daemon for a verified managed
+thread. While it owns the thread, output includes live app-server events.
+Earlier turns come from the app-server's paginated history. Other sessions
+use the rollout. Reading never starts a daemon or takes over a thread.
+
 Press `s` to steer
 an active Codex turn or `e` to edit the last user message in a ZCode session.
 The edit composer starts with the message text. Press Ctrl+S to submit or Esc

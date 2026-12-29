@@ -130,6 +130,7 @@ pub(crate) struct SessionSupervisor {
 }
 
 impl SessionSupervisor {
+  #[cfg(test)]
   pub(crate) fn new(directory: Option<PathBuf>, interactions: InteractionService) -> Result<Self, String> {
     Self::new_with_codex_human_command_reviewer(directory, interactions, None)
   }

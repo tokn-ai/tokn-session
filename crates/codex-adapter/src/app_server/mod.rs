@@ -3,6 +3,7 @@ mod child_interactions;
 mod dynamic_tools;
 mod external_queue;
 mod framing;
+mod history;
 mod human;
 mod mapping;
 mod mcp;
@@ -13,6 +14,7 @@ mod subagents;
 mod transport;
 mod view_image;
 
+pub use history::{ThreadEvents, ThreadHistory};
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
 
 use semver::Version;
@@ -224,6 +226,7 @@ struct Inner {
 }
 struct Snapshot {
   epoch: u64,
+  history: history::Streams,
   bound: BTreeSet<String>,
   staged_threads: BTreeSet<String>,
   unverified_policy_opens: usize,
@@ -236,6 +239,7 @@ impl Default for Snapshot {
   fn default() -> Self {
     Self {
       epoch: 0,
+      history: history::Streams::default(),
       bound: BTreeSet::new(),
       staged_threads: BTreeSet::new(),
       unverified_policy_opens: 0,

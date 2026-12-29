@@ -72,14 +72,17 @@ struct InstalledHandle {
   _lease: Arc<ToolLease>,
 }
 
-pub(super) fn zcode_adapter(handle: &dyn RuntimeHandle) -> Result<&tokn_zcode_adapter::ZCodeAdapter, InteractionError> {
+pub(super) fn concrete_handle(handle: &dyn RuntimeHandle) -> Option<&Handle> {
   let handle = handle as &dyn std::any::Any;
-  let concrete = handle.downcast_ref::<Handle>().or_else(|| {
+  handle.downcast_ref::<Handle>().or_else(|| {
     handle
       .downcast_ref::<InstalledHandle>()
       .map(|installed| &installed.handle)
-  });
-  match concrete {
+  })
+}
+
+pub(super) fn zcode_adapter(handle: &dyn RuntimeHandle) -> Result<&tokn_zcode_adapter::ZCodeAdapter, InteractionError> {
+  match concrete_handle(handle) {
     Some(Handle::ZCode { adapter, .. }) => Ok(adapter),
     _ => Err(InteractionError::unsupported(
       "The runtime cannot manage ZCode subagent settings",

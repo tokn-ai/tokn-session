@@ -549,7 +549,7 @@ pub(super) fn redact_dynamic_items(envelope: &mut Value) {
   }
 }
 
-fn redact_turns(turns: Option<&mut Value>) {
+pub(super) fn redact_turns(turns: Option<&mut Value>) {
   if let Some(turns) = turns.and_then(Value::as_array_mut) {
     turns.iter_mut().for_each(redact_turn);
   }

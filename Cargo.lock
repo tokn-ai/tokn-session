@@ -6764,8 +6764,10 @@ dependencies = [
  "tokn-opencode-protocol",
  "tokn-pi-adapter",
  "tokn-pi-protocol",
+ "tokn-session-core",
  "tokn-session-daemon",
  "tokn-session-sdk",
+ "tokn-session-service",
  "tokn-zcode-adapter",
  "uuid",
 ]

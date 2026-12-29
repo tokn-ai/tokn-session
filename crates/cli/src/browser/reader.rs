@@ -17,7 +17,7 @@ pub(super) struct Reading<'a> {
 
 impl<'a> Reading<'a> {
   pub fn open(runtime: &'a Runtime, selection: LocalSession) -> Result<Self, String> {
-    let mut follow = runtime.block_on(selection.follow())?;
+    let mut follow = runtime.block_on(crate::reading::with_owner(runtime, selection.clone()).follow())?;
     let tail = follow.latest()?;
     ensure_browsable_history(&tail.display)?;
     let window = tail.live_view();

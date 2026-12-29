@@ -11,6 +11,8 @@ mod external_writer;
 mod live_binding_recovery;
 #[path = "sdk_codex/live_subagents.rs"]
 mod live_subagents;
+#[path = "sdk_codex/managed_history.rs"]
+mod managed_history;
 #[path = "sdk_codex/mcp_overlay.rs"]
 mod mcp_overlay;
 #[path = "sdk_codex/restart_receipts.rs"]

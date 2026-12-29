@@ -55,6 +55,15 @@ pub struct SourceEntry {
 }
 
 impl SourceEntry {
+  pub fn locator(&self) -> identity::SessionLocator {
+    identity::SessionLocator {
+      version: 1,
+      provider: self.provider,
+      session_id: self.header.id.clone(),
+      source_path: self.header.path.clone(),
+    }
+  }
+
   /// Resolve storage that belongs to a known session without enumerating
   /// other providers or opening unrelated configuration databases.
   pub fn root(&self) -> Result<std::path::PathBuf, String> {

@@ -159,6 +159,11 @@ impl Activity {
       AgentEvent::Lifecycle(l) if matches!(l.scope, LifecycleScope::Turn) => {
         let identity: [u8; 32] = Sha256::digest(l.turn_id.as_bytes()).into();
         if l.phase == Phase::Started {
+          // Some providers reuse item IDs in different turns. Only suppress
+          // repeated parts of the same answer within its turn.
+          if self.active_turn != Some(identity) {
+            self.last_final_id = None;
+          }
           self.active_turn = Some(identity);
           self.running = true;
         } else if l.phase == Phase::Finished && self.active_turn.is_none_or(|id| id == identity) {

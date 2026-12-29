@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod codex_page;
+pub mod managed_codex;
 use codex_page::{CodexEnvelope, WindowPage};
 pub mod viewport;
 
@@ -90,6 +91,7 @@ pub enum ReadMode {
 /// One decoder per open source. Only the SQLite variant allocates a
 /// normalization cache. Journal publication is shared by all variants.
 enum Input {
+  ManagedCodex(Box<managed_codex::Live>),
   Codex(Box<tokn_session_codex::CodexHistoryReader>),
   Pi(Option<Box<FileState>>),
   Database {
@@ -141,6 +143,7 @@ impl Input {
   /// from the last published snapshot on retry, never from a rejected cursor.
   fn invalidate(&mut self) {
     match self {
+      Self::ManagedCodex(reader) => reader.invalidate(),
       Self::Codex(reader) => reader.invalidate(),
       Self::Pi(file) => *file = None,
       Self::Database { cache, .. } => cache.invalidate(),
@@ -219,10 +222,23 @@ impl SessionReader {
     mode: ReadMode,
     presentation: PresentationSource,
   ) -> Result<Self, String> {
-    check_cancelled(cancel.as_ref())?;
     let native = payloads != NativePayloads::Disabled;
+    let input = Input::new(&entry, native, mode);
+    Self::with_input(entry, payloads, root, cancel, mode, presentation, input)
+  }
+
+  fn with_input(
+    entry: SourceEntry,
+    payloads: NativePayloads,
+    root: PathBuf,
+    cancel: Option<CancellationToken>,
+    mode: ReadMode,
+    presentation: PresentationSource,
+    input: Input,
+  ) -> Result<Self, String> {
+    check_cancelled(cancel.as_ref())?;
     let mut reader = Self {
-      input: Input::new(&entry, native, mode),
+      input,
       #[cfg(test)]
       database_reads: 0,
       presentation,
@@ -263,7 +279,7 @@ impl SessionReader {
     // Codex checks its linked segments against the reader's own lineage
     // guard. Other providers share the dependency version check.
     let entry = &self.snapshot.entry;
-    let version = if matches!(self.input, Input::Codex(_)) {
+    let version = if matches!(self.input, Input::Codex(_) | Input::ManagedCodex(_)) {
       Vec::new()
     } else {
       let version = crate::file_version::session_versions(entry, &self.root)?;
@@ -279,6 +295,7 @@ impl SessionReader {
     let entry = &self.snapshot.entry;
     let native = self.snapshot.native != NativePayloads::Disabled;
     let result = match &mut self.input {
+      Input::ManagedCodex(reader) => reader.poll(&mut self.snapshot, self.cancel.as_ref()),
       Input::Codex(reader) => {
         let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
         let Some(update) = reader.poll(&source)? else {

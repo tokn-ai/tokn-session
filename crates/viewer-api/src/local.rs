@@ -89,6 +89,7 @@ pub(super) async fn command(state: &ApiState, command: &str, payload: &Value) ->
     };
   }
   Some(match command {
+    "read_managed_codex_history" => call!(read_managed_codex_history),
     "get_session_creation_options" => call!(get_session_creation_options),
     "set_opencode_runtime_extensions" => call!(set_opencode_runtime_extensions),
     "compare_opencode_runtime_extensions" => call!(compare_opencode_runtime_extensions),

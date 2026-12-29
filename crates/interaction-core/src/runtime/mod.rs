@@ -1239,20 +1239,38 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   ) -> Result<T, InteractionError> {
     let gate = self.gate(&binding.profile_id);
     let _guard = gate.lock().await;
-    let exact_handle = || {
-      self.connected_managed_session(binding, provider).or_else(|error| {
-        self
-          .recovered_managed_session_handle(binding, provider)
-          .and_then(|recovered| recovered.ok_or(error))
-      })
-    };
-    let handle = exact_handle()?;
+    let handle = self.managed_session_handle(binding, provider)?;
     let result = operation(handle.as_ref());
-    let current = exact_handle()?;
+    let current = self.managed_session_handle(binding, provider)?;
     if !Arc::ptr_eq(&current, &handle) {
       return Err(stale_runtime());
     }
     result
+  }
+
+  /// Inspect a published managed session without starting, binding or
+  /// recovering it. The reader must expire with this exact runtime instance.
+  pub fn managed_session_reader<T>(
+    &self,
+    key: &str,
+    provider: Provider,
+    read: impl FnOnce(&SessionTarget, &dyn RuntimeHandle) -> Option<T>,
+  ) -> Option<T> {
+    let binding = self.binding(key)?;
+    let handle = self.managed_session_handle(&binding, provider).ok()?;
+    read(&binding.target, handle.as_ref())
+  }
+
+  fn managed_session_handle(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    self.connected_managed_session(binding, provider).or_else(|error| {
+      self
+        .recovered_managed_session_handle(binding, provider)
+        .and_then(|recovered| recovered.ok_or(error))
+    })
   }
 
   fn connected_managed_session(
@@ -1261,28 +1279,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     provider: Provider,
   ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
     self.check_binding(binding, Some(provider))?;
-    let native_id = binding.target.session_id.as_deref().ok_or_else(stale_runtime)?;
     let target = RuntimeTarget {
       runtime_id: binding.target.runtime_id.clone(),
       expected_instance_id: binding.target.instance_id.clone(),
       provider,
     };
     let handle = self.connected_runtime_handle(&target)?;
-    let snapshot = self
-      .0
-      .interactions
-      .snapshot(&target.runtime_id)
-      .filter(|snapshot| target.matches(&snapshot.descriptor))
-      .ok_or_else(stale_runtime)?;
-    if snapshot.descriptor.ownership != Ownership::Managed
-      || !snapshot.connected
-      || snapshot.recovery_required
-      || snapshot.reattach_required
-      || !snapshot
-        .states
-        .iter()
-        .any(|state| state.session_id.as_deref() == Some(native_id))
-    {
+    if !self.0.interactions.has_managed_session(&binding.target, provider) {
       return Err(InteractionError::unavailable(
         "The session has no verified managed activation",
       ));
@@ -1315,6 +1318,24 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .bindings
       .get(key)
       .cloned()
+  }
+
+  /// Candidates for passive subscriptions. Resolve each key against its
+  /// current binding before reading anything from an adapter.
+  pub fn managed_session_keys(&self, provider: Provider) -> Vec<String> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    state
+      .bindings
+      .values()
+      .filter(|binding| {
+        state.runtimes.get(&binding.target.runtime_id).is_some_and(|record| {
+          record.info.provider == provider
+            && record.info.ownership == Ownership::Managed
+            && record.info.instance_id == binding.target.instance_id
+        })
+      })
+      .map(|binding| binding.session_key.clone())
+      .collect()
   }
 
   /// Whether this key still belongs to a runtime whose event delivery needs recovery.

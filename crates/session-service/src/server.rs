@@ -21,7 +21,7 @@ use crate::{
 use tokn_session_source::{
   journal::SizedRecord,
   metadata::PresentationCache,
-  reader::{NativePayloads, PresentationSource, ReadMode, SessionReader, Snapshot},
+  reader::{NativePayloads, PresentationSource, ReadMode, SessionReader, Snapshot, managed_codex},
   watcher::SourceWatch,
   window::WindowSource,
 };
@@ -81,6 +81,7 @@ struct DiscoveredSessions {
 pub struct Service {
   selected: Option<SourceEntry>,
   index: Option<Arc<tokn_session_index::SessionIndex>>,
+  managed_codex: Option<managed_codex::Lookup>,
   config: FeedConfig,
   // Share the reader only with subscribers that need the same native rows.
   sessions: Mutex<HashMap<(String, NativePayloads), Weak<FollowedSession>>>,
@@ -136,24 +137,41 @@ pub async fn serve_listener(listener: TcpListener, config: FeedConfig) -> Result
 
 impl Service {
   pub fn new(config: FeedConfig) -> Result<Arc<Self>, String> {
-    Self::create(config, None, None)
+    Self::create(config, None, None, None)
   }
 
   pub fn from_index(config: FeedConfig, index: Arc<tokn_session_index::SessionIndex>) -> Result<Arc<Self>, String> {
-    Self::create(config, Some(index), None)
+    Self::from_index_with_codex(config, index, None)
+  }
+
+  /// Only an embedded host can resolve an indexed session to its live owner.
+  pub fn from_index_with_codex(
+    config: FeedConfig,
+    index: Arc<tokn_session_index::SessionIndex>,
+    lookup: Option<managed_codex::Lookup>,
+  ) -> Result<Arc<Self>, String> {
+    Self::create(config, Some(index), None, lookup)
   }
 
   /// A caller-selected local file or database row. This is never populated
   /// from an incoming request. No discovery pass runs for a single selection.
-  pub(crate) fn selected(entry: SourceEntry, root: std::path::PathBuf) -> Result<Arc<Self>, String> {
-    let config = FeedConfig::new(vec![tokn_session_source::ProviderRoot::new(entry.provider, root)]);
-    Self::create(config, None, Some(entry))
+  pub(crate) fn selected(
+    entry: SourceEntry,
+    root: std::path::PathBuf,
+    lookup: Option<managed_codex::Lookup>,
+  ) -> Result<Arc<Self>, String> {
+    let mut config = FeedConfig::new(vec![tokn_session_source::ProviderRoot::new(entry.provider, root)]);
+    if lookup.is_some() {
+      config.poll_interval = Duration::from_millis(250);
+    }
+    Self::create(config, None, Some(entry), lookup)
   }
 
   fn create(
     config: FeedConfig,
     index: Option<Arc<tokn_session_index::SessionIndex>>,
     selected: Option<SourceEntry>,
+    managed_codex: Option<managed_codex::Lookup>,
   ) -> Result<Arc<Self>, String> {
     if config.poll_interval.is_zero() {
       return Err("Poll interval must be positive".into());
@@ -161,6 +179,7 @@ impl Service {
     let service = Arc::new(Self {
       index,
       selected,
+      managed_codex,
       config,
       sessions: Mutex::new(HashMap::new()),
       discovery: Mutex::new(None),
@@ -389,21 +408,27 @@ impl Service {
       None => return Err("Relay provider is no longer configured".into()),
     };
     let cancel = cancel.clone();
-    let watch_source = self.index.is_some() || self.selected.is_some();
-    let presentation = if self.index.is_some() {
-      PresentationSource::Index
-    } else {
-      PresentationSource::Provider
-    };
+    let indexed = self.index.is_some();
+    let watch_source = self.selected.is_some();
+    let lookup = self.managed_codex.clone();
     tokio::task::spawn_blocking(move || {
-      // Arm before the first read so an append during loading stays pending.
-      let watcher = if watch_source {
-        SourceWatch::start(&entry, notify)
-      } else {
-        None
-      };
-      let reader = SessionReader::open(entry, native, root, Some(cancel), ReadMode::Window, presentation)?;
-      Ok((reader, watcher))
+      if indexed || watch_source {
+        let presentation = if indexed {
+          PresentationSource::Index
+        } else {
+          PresentationSource::Provider
+        };
+        return SessionReader::open_watched(entry, native, root, cancel, notify, presentation, lookup.as_ref());
+      }
+      let reader = SessionReader::open(
+        entry,
+        native,
+        root,
+        Some(cancel),
+        ReadMode::Window,
+        PresentationSource::Provider,
+      )?;
+      Ok((reader, None))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -414,13 +439,13 @@ impl Service {
     worker: Weak<FollowedSession>,
     cancel: CancellationToken,
     mut wake: watch::Receiver<()>,
-    watcher: Option<SourceWatch>,
+    mut watcher: Option<SourceWatch>,
   ) {
     let interval = self.config.poll_interval;
     let metadata = self.metadata.clone();
     let index = self.index.clone();
+    let lookup = self.managed_codex.clone();
     tokio::spawn(async move {
-      let _watcher = watcher;
       loop {
         if !wait_for_reader_poll(&mut wake, &cancel, interval).await {
           break;
@@ -433,14 +458,30 @@ impl Service {
           break;
         };
         let reader = session.reader.get().unwrap().clone();
+        let notify = session.wake.clone();
         drop(session);
+        let lookup = lookup.clone();
         let metadata = metadata.clone();
         let index = index.clone();
         let publisher = worker.clone();
         let result = tokio::task::spawn_blocking(move || {
           let mut reader = reader.lock().map_err(|_| "Session reader lock poisoned".to_string())?;
           let reader = &mut *reader;
-          let result = poll_reader(reader, index.as_deref(), &metadata);
+          let result = (|| {
+            if let Some(lookup) = &lookup {
+              if reader.reselect_codex(lookup, notify.clone(), &mut watcher)? {
+                return Ok(true);
+              }
+              let polled = poll_reader(reader, index.as_deref(), &metadata);
+              // A close can race an in-flight read. Recover only if the
+              // exact owner changed, never by ignoring a native read error.
+              if polled.is_err() && reader.reselect_codex(lookup, notify, &mut watcher)? {
+                return Ok(true);
+              }
+              return polled;
+            }
+            poll_reader(reader, index.as_deref(), &metadata)
+          })();
           if let Err(error) = &result {
             reader.snapshot.error = Some(error.clone());
           }
@@ -450,14 +491,14 @@ impl Service {
             // Publish in journal commit order.
             publisher.snapshots().send_replace(Arc::new(reader.snapshot.clone()));
           }
-          result.map(|_| ())
+          result.map(|_| watcher)
         })
         .await;
         let Some(worker) = worker.upgrade() else {
           break;
         };
         match result {
-          Ok(Ok(())) => {}
+          Ok(Ok(next)) => watcher = next,
           Ok(Err(_)) => break,
           Err(error) => {
             let mut failed = worker.snapshots().borrow().as_ref().clone();
@@ -744,6 +785,9 @@ fn poll_reader(
       reader.snapshot.revision += 1;
       return Ok(true);
     }
+    return Ok(changed);
+  }
+  if reader.uses_managed_codex() {
     return Ok(changed);
   }
   // Refresh even when a metadata-only source row produced no events.

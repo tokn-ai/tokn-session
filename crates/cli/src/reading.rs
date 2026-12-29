@@ -19,6 +19,23 @@ pub fn runtime() -> Result<tokio::runtime::Runtime, String> {
     .map_err(|e| e.to_string())
 }
 
+pub fn with_owner(runtime: &tokio::runtime::Runtime, selection: LocalSession) -> LocalSession {
+  if selection.provider() == Source::Codex {
+    return selection.with_codex_reader(tokn_session_daemon::DaemonClient::codex_reader(
+      runtime.handle().clone(),
+    ));
+  }
+  selection
+}
+
+fn report(selection: LocalSession) -> Result<SessionReport, String> {
+  if selection.provider() != Source::Codex {
+    return selection.report();
+  }
+  let runtime = runtime()?;
+  with_owner(&runtime, selection).report()
+}
+
 pub fn show(
   provider: Source,
   root: Option<PathBuf>,
@@ -29,7 +46,7 @@ pub fn show(
   let mut output = BufWriter::new(io::stdout().lock());
   match scope {
     ShowScope::SelfOnly => {
-      let report = LocalSession::resolve(provider, root, selector)?.report()?;
+      let report = report(LocalSession::resolve(provider, root, selector)?)?;
       match format {
         Format::Jsonl => report.observations(|event| write_observation(&mut output, event))?,
         Format::Pretty => pretty(&mut output, report)?,
@@ -51,7 +68,7 @@ fn write_tree(
   tree: SessionTree,
   depth: usize,
 ) -> Result<(), String> {
-  let report = LocalSession::selected(provider, root.clone(), tree.header)?.report()?;
+  let report = report(LocalSession::selected(provider, root.clone(), tree.header)?)?;
   write_text(output, render_section(&report.header, report.history_status, depth))?;
   pretty(output, report)?;
   for child in tree.children {

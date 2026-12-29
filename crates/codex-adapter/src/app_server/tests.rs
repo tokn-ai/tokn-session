@@ -3,6 +3,8 @@ use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 
 #[path = "tests_dynamic_tools.rs"]
 mod dynamic_tool_tests;
+#[path = "tests_history.rs"]
+mod history_tests;
 
 struct Peer {
   reader: framing::RpcReader<ReadHalf<DuplexStream>>,

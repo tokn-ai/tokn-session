@@ -316,7 +316,7 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
     yield Ok::<_, Infallible>(event(json!({"type":"response.created","response":{"id":response_id}})));
     match step {
       ModelStep::Text { text, delay, gate } => {
-        yield Ok(event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[]}})));
+        yield Ok(event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","phase":"final_answer","id":item_id,"content":[]}})));
         let mut output = String::new();
         if let Some(gate) = gate {
           output.push_str("working ");
@@ -326,7 +326,7 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
         tokio::time::sleep(delay).await;
         output.push_str(&text);
         yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":text})));
-        yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[{"type":"output_text","text":output}]}})));
+        yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","phase":"final_answer","id":item_id,"content":[{"type":"output_text","text":output}]}})));
       }
       ModelStep::ToolCalls(calls) => {
         for (index, call) in calls.into_iter().enumerate() {
