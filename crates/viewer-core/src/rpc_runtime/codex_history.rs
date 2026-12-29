@@ -10,7 +10,7 @@ impl RpcRuntimeManager {
     self
       .0
       .runtimes
-      .managed_session_keys(Provider::Codex)
+      .native_history_keys(Provider::Codex)
       .into_iter()
       .filter_map(|key| {
         let locator = decode_session_key(&key).ok()?;
@@ -51,7 +51,7 @@ impl RpcRuntimeManager {
     self
       .0
       .runtimes
-      .managed_session_reader(&key, Provider::Codex, |target, handle| {
+      .native_history_reader(&key, Provider::Codex, |target, handle| {
         if target.session_id.as_ref() != Some(&locator.session_id) {
           return None;
         }

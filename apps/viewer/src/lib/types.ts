@@ -648,7 +648,7 @@ export interface RuntimeRestartRequest { request_id: string; runtime_id: string;
 export interface RuntimeRestartResponse { request_id: string; runtime_id: string; message: string; }
 
 export type RpcProvider = "codex" | "pi" | "open_code" | "zcode" | "qoder" | "grok" | "dsh";
-export type RpcRuntimeMode = "managed" | "attached";
+export type RpcRuntimeMode = "managed" | "attached" | "codex_daemon";
 export interface RpcRuntimeProfile {
   profile_id: string;
   name: string;
@@ -699,6 +699,7 @@ export interface RpcRuntimeInfo {
     operations: Partial<Record<RpcOperation, { supported: boolean; reason: string | null }>>;
     atomic_model_on_send: boolean;
     per_input_model?: boolean;
+    native_session_history?: boolean;
     image_input?: boolean;
   };
   session_count: number;

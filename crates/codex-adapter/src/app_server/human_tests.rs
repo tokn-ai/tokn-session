@@ -59,7 +59,7 @@ async fn managed(reviewer: Option<HumanCommandReviewer>, ownership: Ownership) -
   let initialize = tokio::spawn(async move {
     let options = EndpointOptions::new("human-fixture");
     let (transport, incoming) = Transport::stdio(reader, writer, None, options.request_timeout);
-    CodexAdapter::initialize(options, ownership, transport, incoming, reviewer).await
+    CodexAdapter::initialize(options, ownership.into(), transport, incoming, reviewer).await
   });
   let request = peer.next().await;
   assert_eq!(

@@ -32,20 +32,28 @@ enum RuntimeAction {
 pub(crate) enum RuntimeMode {
   Managed,
   Attached,
+  CodexDaemon,
 }
 
 impl RuntimeMode {
+  fn ownership(self) -> Self {
+    match self {
+      Self::Managed => Self::Managed,
+      Self::Attached | Self::CodexDaemon => Self::Attached,
+    }
+  }
+
   fn open_command(self) -> &'static str {
     match self {
       Self::Managed => "start",
-      Self::Attached => "connect",
+      Self::Attached | Self::CodexDaemon => "connect",
     }
   }
 
   fn close_command(self) -> &'static str {
     match self {
       Self::Managed => "stop",
-      Self::Attached => "detach",
+      Self::Attached | Self::CodexDaemon => "detach",
     }
   }
 
@@ -53,6 +61,7 @@ impl RuntimeMode {
     match self {
       Self::Managed => "Managed",
       Self::Attached => "Attached",
+      Self::CodexDaemon => "Codex daemon",
     }
   }
 }
@@ -173,7 +182,7 @@ impl RuntimeAction {
       Self::Open { mode, profile } => {
         let profiles: Profiles = client.call("get_rpc_runtime_profiles", json!({})).await?;
         let profile = select_profile(&profiles.profiles, &profile, client)?;
-        if profile.mode != mode {
+        if profile.mode.ownership() != mode {
           return Err(format!(
             "The {} profile uses {} mode. Use `{} {} <profile-id>`.",
             profile.name,

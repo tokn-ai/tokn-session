@@ -1,11 +1,60 @@
 use super::*;
 
 #[tokio::test]
+async fn cli_daemon_uses_native_thread_defaults_and_reads_only_bound_history() {
+  let (adapter, mut peer) = peer_with_connection(Connection::CliDaemon, NAMED_MCP_USER_AGENT, None).await;
+  assert_eq!(adapter.descriptor().ownership, Ownership::Attached);
+  assert!(adapter.is_local_app_server());
+  assert!(adapter.descriptor().capabilities.native_session_history);
+  for options in [
+    ThreadOptions {
+      config: BTreeMap::from([("mcp_servers".into(), json!({}))]),
+      ..Default::default()
+    },
+    ThreadOptions {
+      sandbox: Some("read-only".into()),
+      ..Default::default()
+    },
+    ThreadOptions {
+      approval_policy: Some("never".into()),
+      ..Default::default()
+    },
+  ] {
+    let error = adapter.create_thread(options).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+  }
+  let copy = adapter.clone();
+  let create = tokio::spawn(async move {
+    copy
+      .create_thread(ThreadOptions {
+        model: Some("native-model".into()),
+        ephemeral: Some(false),
+        ..Default::default()
+      })
+      .await
+  });
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(request["params"], json!({"model":"native-model", "ephemeral":false}));
+  peer
+    .answer(&request, json!({"thread":thread("new-thread","idle")}))
+    .await;
+  let created = create.await.unwrap().unwrap();
+  assert!(adapter.managed_history(&created).is_some());
+  let mut resumed = bind_test_thread(&adapter, &mut peer).await;
+  assert!(adapter.managed_history(&resumed).is_some());
+  resumed.session_id = Some("other-client".into());
+  assert!(adapter.managed_history(&resumed).is_none());
+}
+
+#[tokio::test]
 async fn attached_threads_and_unverified_targets_have_no_history_reader() {
   let (adapter, mut peer) = attach().await;
+  assert!(!adapter.is_local_app_server());
   let target = bind_test_thread(&adapter, &mut peer).await;
   assert!(adapter.managed_history(&target).is_none());
   let (adapter, mut peer) = peer_with_ownership(Ownership::Managed).await;
+  assert!(adapter.is_local_app_server());
   assert!(adapter.managed_history(&target).is_none());
   let mut bound = bind_test_thread(&adapter, &mut peer).await;
   assert!(adapter.managed_history(&bound).is_some());

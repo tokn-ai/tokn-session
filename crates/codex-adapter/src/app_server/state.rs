@@ -239,7 +239,7 @@ impl Inner {
           })
           .map(str::to_owned);
         dynamic_tools::redact_dynamic_items(&mut native);
-        if self.descriptor.ownership == Ownership::Managed
+        if self.descriptor.capabilities.native_session_history
           && let Some(id) = id.as_deref()
           && let Some(frame) = history::Frame::capture(&method, &native)
         {
@@ -414,7 +414,7 @@ impl Inner {
             "Codex returned an already controlled or unverified thread",
           ));
         }
-        if self.descriptor.ownership == Ownership::Managed {
+        if self.descriptor.capabilities.native_session_history {
           snapshot.history.open(&id, method == "thread/start", &thread);
         }
         if stage_thread_open {

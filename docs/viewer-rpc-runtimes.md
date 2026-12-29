@@ -38,7 +38,7 @@ Automatic resolution prefers a suitable saved default or sole suitable profile.
 An explicit profile must match its revision/provider and launch requirements;
 invalid or ambiguous saved configuration does not silently fall back. OpenCode
 and ZCode, Qoder, and Grok Build profiles must match the native session or draft project folder. If no suitable
-profile exists, the host can discover managed local runtimes without saving a
+profile exists, the host can discover local runtimes without saving a
 profile:
 
 | Provider | Executable override | PATH command |
@@ -65,6 +65,37 @@ resolution. The bounded transient inventory is not a saved-profile registry.
 When macOS launches the app without a shell `PATH` containing `codex`,
 automatic discovery can use the Codex CLI in the system or user's
 Applications folder inside ChatGPT.
+
+## Codex CLI daemon
+
+On Unix, Automatic uses the shared CLI daemon when it discovers Codex.
+To select a specific CLI, choose **Share the Codex CLI daemon** and enter
+its absolute executable path and working directory. Existing profiles keep
+their selected mode. Other platforms retain private automatic launch.
+
+```text
+   codex CLI ---------+
+                      |  Unix socket       Codex tools, plugins,
+   Tokn host ---------+-- WebSocket -----> CLI daemon + MCP + subagents
+       |                                      |
+       +-- bound thread <---- events + turns -+
+       +-- unbound or offline <---- local rollouts
+```
+
+Tokn invokes `codex app-server daemon start` to start or reuse the daemon
+and reads its reported socket. With the same Codex home and a CLI using
+the default daemon, plain `codex` connects to that server. Use
+`codex resume <thread-id>` to open the same conversation. Detaching Tokn
+leaves the CLI daemon running. A historical read never starts or resumes it.
+
+Codex supplies tools, MCP servers, plugins, subagent roles and policies from
+its own configuration. Tokn passes the project and optional model selection.
+To use Tokn tool callbacks, custom launch arguments, environment overrides
+or private thread settings, choose **Launch a private process**. This also
+works for older CLIs without daemon support. A connection failure never
+switches modes or retries the prompt.
+
+## Private Codex command review
 
 For a daemon-managed Codex app-server, a managed `prompt-user` rule can open
 a native command review dialog in the focused local Desktop window. The dialog
@@ -211,7 +242,7 @@ parent. OpenCode V1 history cannot bind to a V2 runtime.
 
 First Send can start/connect the selected runtime and resume/bind an existing
 session. Codex defaults to RPC; Desktop control must be explicitly selected.
-If a locally managed Codex app-server confirms another writer owns the exact
+If the CLI daemon or a private Codex app-server confirms another writer owns the exact
 thread, a plain-text Send can use Codex's native queue. The app-server verifies
 the same history before enqueuing, and the writer sharing that Codex queue can
 pick up the message when ready. It uses the writer's thread settings. Viewer

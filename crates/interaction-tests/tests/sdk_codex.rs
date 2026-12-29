@@ -1,8 +1,11 @@
-//! Exercise the public SDK against pinned Codex in the offline Linux runner.
+//! Exercise the public SDK against Codex in isolated local and offline Linux fixtures.
 #[path = "sdk_codex/app_dynamic_tools.rs"]
 mod app_dynamic_tools;
 #[path = "sdk_codex/child_attention.rs"]
 mod child_attention;
+#[cfg(unix)]
+#[path = "sdk_codex/cli_daemon.rs"]
+mod cli_daemon;
 #[path = "sdk_codex/delayed_history.rs"]
 mod delayed_history;
 #[path = "sdk_codex/external_writer.rs"]

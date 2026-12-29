@@ -95,10 +95,7 @@ impl RuntimeResolver {
         id: profile.profile.profile_id,
         revision: profile.revision,
       },
-      ownership: match profile.profile.mode {
-        RpcRuntimeMode::Managed => Ownership::Managed,
-        RpcRuntimeMode::Attached => Ownership::Attached,
-      },
+      ownership: profile.profile.mode.ownership(),
       reuse_scope: if project_scoped {
         RuntimeReuseScope::Project
       } else {
