@@ -107,7 +107,6 @@ impl ViewerService {
     // already pending or uncertain message/control on this exact session.
     let _transition = self
       .input_broker
-      .0
       .begin_transition(&target.input.identity())
       .map_err(|_| {
         InteractionError::new(

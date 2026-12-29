@@ -4,7 +4,7 @@ import { createUuid } from "./id";
 import { getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
 import { captureTransport, viewerStorageScope } from "./transport";
 import { errorMessage } from "./state";
-import type { SessionControlStatus, SessionSummary, SessionTransport } from "./types";
+import type { SessionControlStatus, SessionSummary, SessionTransport, TurnTarget } from "./types";
 
 interface ControlView {
   owner: string;
@@ -28,6 +28,11 @@ interface ControlRead {
 const emptyView = (owner: string): ControlView => ({ owner, status: null, checking: true,
   changing: false, stopping: false, error: null, notice: null, revision: 0, binding_key: null });
 const bindingKey = (status: SessionControlStatus) => JSON.stringify([status.transport, status.runtime_id, status.instance_id]);
+
+function sameTurn(a: TurnTarget, b: TurnTarget) {
+  if (a.type !== b.type || a.instance_id !== b.instance_id) return false;
+  return a.type === "managed" || (b.type === "rpc" && a.runtime_id === b.runtime_id && a.execution_id === b.execution_id);
+}
 
 export const SessionControlContext = createContext<{ session_key: string | null; revision: string; blocked: boolean } | null>(null);
 
@@ -190,14 +195,16 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     }
   }
   async function cancel() {
+    const target = confirmed?.cancel_target;
     const status = actionStatus();
-    if (!session_key || !status?.can_cancel || status.transport !== "rpc" || !status.available) return;
+    if (!session_key || !target || !status?.cancel_target || status.transport !== "rpc"
+      || !status.available || !sameTurn(target, status.cancel_target)) return;
     busy.current = true;
     const request = ++generation.current;
     update(owner, (old) => ({ ...old, stopping: true, error: null, stop_error: null, notice: null }));
     try {
       const request_id = createUuid();
-      const result = await cancelSessionTurn({ session_key, request_id }, transport.invoke);
+      const result = await cancelSessionTurn({ session_key, request_id, target }, transport.invoke);
       if (generation.current !== request) return;
       if (result.request_id !== request_id || result.status !== "accepted") throw new Error(result.message || "Cancellation was not confirmed. Check the session before retrying.");
       update(owner, (old) => ({ ...old, stopping: false, notice: result.message || "Stop requested." }));

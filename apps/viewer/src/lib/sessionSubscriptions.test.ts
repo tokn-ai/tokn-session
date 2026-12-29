@@ -15,7 +15,7 @@ function snapshot(cache: SessionSubscriptions, key: string, ids = ["a"]): Sessio
   const request = cache.request(key);
   return { ...request, generation: "source", revision: "1", base_revision: null, base_state_hash: null, state_hash: "1".padStart(64, "0"), snapshot: true,
     items: ids.map((id) => ({ item_id: id, kind: "assistant_message", level: "final", summary: summary(id) })), groups: [], item_order: ids, semantic_order: ids, event_order: [],
-    removed_items: [], state: { total_events: ids.length, history_status: "complete", previous_cursor: null, next_cursor: null, outstanding_questions: [] } };
+    removed_items: [], state: { total_events: ids.length, history_source: "storage", history_status: "complete", previous_cursor: null, next_cursor: null, outstanding_questions: [] } };
 }
 
 describe("reading windows", () => {

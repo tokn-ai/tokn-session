@@ -546,7 +546,7 @@ async fn form_answers_wait_through_successful_or_uncertain_stop() {
     assert!(pending.iter().any(|item| item.interaction_id == form_id));
     assert!(pending.iter().any(|item| item.interaction_id == "permission"));
     let stop_adapter = adapter.clone();
-    let stop_request = request("stop-form", Command::CancelTurn);
+    let stop_request = request("stop-form", Command::CancelTurn { execution_id: None });
     let stop = tokio::spawn(async move { stop_adapter.execute(stop_request).await });
     tokio::time::timeout(Duration::from_secs(5), async {
       while !fixture.0.join("trace.jsonl.stop").is_file() {

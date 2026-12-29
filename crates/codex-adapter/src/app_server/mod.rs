@@ -416,6 +416,7 @@ impl CodexAdapter {
         ownership,
         capabilities: Capabilities {
           native_session_history: connection != Connection::External,
+          turn_scoped_cancel: true,
           ..capabilities()
         },
       },
@@ -1267,10 +1268,16 @@ impl CodexAdapter {
       Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
         "This adapter does not expose native Codex subagent cancellation",
       )),
-      Command::CancelTurn => {
+      Command::CancelTurn { execution_id } => {
         let id =
           session.ok_or_else(|| InteractionError::invalid("Codex cancellation requires an explicit thread ID"))?;
         let turn = self.active_turn(id).await?;
+        if execution_id.as_ref().is_some_and(|expected| expected != &turn) {
+          return Err(InteractionError::new(
+            ErrorKind::StaleTarget,
+            "The active Codex turn changed",
+          ));
+        }
         self
           .inner
           .transport

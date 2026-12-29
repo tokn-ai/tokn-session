@@ -201,8 +201,10 @@ receipts recovered after a daemon restart. Subscribe before reading the retained
 receipt after reconnecting so you can observe future updates and recover a key
 that was already published. `Event::SessionNotification` carries the
 opaque session key and latest indexed message preview. Use
-`Session::control_status` for the current runtime, cancellation availability,
-and bounded live output. `Session::input_status` reports live input
+`Session::control_status` for the current runtime, cancellation target
+and bounded live output. The read window exposes `view.state().history_source`
+as `HistorySource::Storage`, `Native` or `Relay`. Reading opens no agent.
+Other clients can change a conversation while the feed remains open. `Session::input_status` reports live input
 availability. `Session::send` accepts a `Message` with a caller-generated
 UUID and optional provider delivery mode. `Session::input_receipt` reads the
 exact message admission using the original message, including that UUID.
@@ -250,7 +252,11 @@ completion. The journal retains the request identity, fingerprint and
 delivery status. Model result details are available from the live receipt
 cache. Durable receipts remain available across restarts as long as the
 daemon's private journal is retained.
-`cancel_turn` requests cancellation through a verified native session key.
+
+To interrupt the observed turn, keep the status that enabled the action.
+When `status.cancel_target.is_some()`, call
+`session.cancel_turn(request_id, &status).await`. A replacement runtime
+invalidates the target. Codex also checks the exact active turn.
 `stop` uses the managed session identity and can cancel a pending creation.
 
 ## Image attachments
@@ -350,9 +356,11 @@ note accompanying selected options. Use `InteractionResponse::Reject` to
 decline the question batch.
 
 Providers that surface a question in history expose its normalized request ID.
-Use `recorded_question` to check the current answer availability for that
-exact ID and `answer_recorded_question` to submit it. Keep prompts, credentials,
-question replies and serialized handles in private application state.
+Read `let status = session.recorded_question(id).await?;`. If the question is
+available, use `session.answer_recorded_question(id, &status, request_id, answers).await`.
+The status identifies the native callback for this observation. A replacement
+connection requires a fresh status. Keep prompts, credentials, question
+replies and serialized handles in private application state.
 
 ### Requests from direct children
 

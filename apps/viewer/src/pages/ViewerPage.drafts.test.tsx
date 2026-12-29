@@ -145,7 +145,7 @@ describe("draft selection in the viewer", () => {
     let response_sent = false;
     vi.mocked(invoke).mockImplementation(async (command, payload) => {
       if (command === "get_session_control") return { session_key: native.session_key, provider: "qoder", transport: "rpc",
-        can_select: false, can_cancel: true, available: true, is_running: true, message: "", runtime_id: "runtime", instance_id: "instance",
+        can_select: false, cancel_target: { type: "rpc", runtime_id: "runtime", instance_id: "instance" }, available: true, is_running: true, message: "", runtime_id: "runtime", instance_id: "instance",
         live_output: { prompt_id: "managed-window", truncated: false, parts: [{ kind: "text", text: "Checking the fixture" }] } };
       if (command === "list_session_interactions") return { session_key: native.session_key, runtime_id: "runtime", instance_id: "instance", interactions: [{
         interaction_id: "native-permission", kind: "permission", title: "Read fixture?", details: "cat fixture.txt", questions: [],

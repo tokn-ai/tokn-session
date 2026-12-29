@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokn_session_core::{AgentEvent, NormalizedRecord, Role};
-use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionSource};
+use tokn_session_core::{AgentEvent, NormalizedRecord, Role, SnapshotRecord};
+use tokn_session_opencode::{OpenCodeCompactCache, OpenCodeSessionSource};
 use tokn_session_zcode::ZCodeSessionSource;
 
 fn database() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -14,10 +14,10 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
   (root, path)
 }
 
-fn initial_record(record: &CompactRecord) -> &NormalizedRecord {
+fn initial_record(record: &SnapshotRecord) -> &NormalizedRecord {
   match record {
-    CompactRecord::Changed(row) => row,
-    CompactRecord::Reused(_) => panic!("a first read must supply every record"),
+    SnapshotRecord::Changed(row) => row,
+    SnapshotRecord::Reused(_) => panic!("a first read must supply every record"),
   }
 }
 
@@ -119,8 +119,8 @@ fn sequence_only_reordering_is_observed_by_the_incremental_reader() {
     .records
     .iter()
     .map(|record| match record {
-      CompactRecord::Changed(record) => record.as_ref(),
-      CompactRecord::Reused(position) => initial_record(&first.records[*position]),
+      SnapshotRecord::Changed(record) => record.as_ref(),
+      SnapshotRecord::Reused(position) => initial_record(&first.records[*position]),
     })
     .collect();
   assert_eq!(records_json(materialized), records_json(&direct.records));
@@ -207,8 +207,8 @@ fn append_only_edits_replace_the_visible_branch_on_all_read_paths() {
       .load_session_records_compact_exact("sess_current", true, &mut compact)
       .unwrap();
     let materialized = next.records.iter().map(|record| match record {
-      CompactRecord::Changed(record) => record.as_ref(),
-      CompactRecord::Reused(position) => &previous[*position],
+      SnapshotRecord::Changed(record) => record.as_ref(),
+      SnapshotRecord::Reused(position) => &previous[*position],
     });
     assert_eq!(records_json(materialized), records_json(&direct.records));
     previous = direct.records;
@@ -295,8 +295,8 @@ fn incomplete_block_indexes_preserve_physical_order_and_part_sequence_edits_are_
     .unwrap();
   assert_eq!(
     records_json(next.records.iter().map(|record| match record {
-      CompactRecord::Changed(row) => row.as_ref(),
-      CompactRecord::Reused(position) => initial_record(&first.records[*position]),
+      SnapshotRecord::Changed(row) => row.as_ref(),
+      SnapshotRecord::Reused(position) => initial_record(&first.records[*position]),
     })),
     records_json(&direct.records)
   );
@@ -304,7 +304,7 @@ fn incomplete_block_indexes_preserve_physical_order_and_part_sequence_edits_are_
     .records
     .iter()
     .filter_map(|record| {
-      if let CompactRecord::Changed(row) = record {
+      if let SnapshotRecord::Changed(row) = record {
         Some(row)
       } else {
         None

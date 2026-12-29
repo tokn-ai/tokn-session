@@ -7,13 +7,13 @@ use std::{
   sync::Mutex,
 };
 
-use tokn_session_client::AgentClient;
+use crate::catalog::SessionCatalog;
 use tokn_session_core::{Provider, SessionHeader};
 use tokn_session_pi::session_source::PiSessionSummary;
 
 use crate::{
   SourceEntry,
-  reader::{FileVersion, versions},
+  file_version::{FileVersion, versions},
 };
 
 #[cfg(test)]
@@ -254,7 +254,7 @@ impl PresentationCache {
           ))
         } else {
           let source = provider;
-          let hydrated = AgentClient::hydrate_session_header(source, header.clone())?;
+          let hydrated = SessionCatalog::hydrate_session_header(source, header.clone())?;
           Ok((
             Presentation {
               title: bounded(hydrated.title),

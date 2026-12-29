@@ -11,9 +11,10 @@ pub use tokn_session_core::model::{
   ModelIdentity as ResponseModelIdentity, ModelObservation, ModelOrigin, ResponseFastMode, ResponseMetadata,
 };
 pub use tokn_session_service::model::{
-  EventDetail, HistoryStatus, ListSessionChildrenResponse as SessionChildrenPage, ListSessionsResponse as SessionPage,
-  OutstandingQuestion, Provider as HistoryProvider, QuestionAttention, SessionActivityFilter, SessionOrder,
-  SessionQuery, SessionSummary, SourceError, TimelineItem, ToolOutputPreview, ToolOutputSection,
+  EventDetail, HistorySource, HistoryStatus, ListSessionChildrenResponse as SessionChildrenPage,
+  ListSessionsResponse as SessionPage, OutstandingQuestion, Provider as HistoryProvider, QuestionAttention,
+  SessionActivityFilter, SessionOrder, SessionQuery, SessionSummary, SourceError, TimelineItem, ToolOutputPreview,
+  ToolOutputSection,
 };
 pub use tokn_viewer_core::workspace::{
   ProjectDiscoveryState, ProjectOrigin, ProjectWorkspaceSnapshot as ProjectCatalog,

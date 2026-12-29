@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tokn_interaction_core::app_tools::validate_roster;
-use tokn_viewer_core::{
-  service::{RespondSessionAppToolCallRequest, SessionAppToolCalls},
-  session_supervisor::SessionControlRequest,
-};
+use tokn_session_service::interaction::SessionControlRequest;
+use tokn_viewer_core::service::{RespondSessionAppToolCallRequest, SessionAppToolCalls};
 
 use crate::{Error, InteractionError, Session, Uuid};
 

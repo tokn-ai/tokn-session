@@ -2822,6 +2822,41 @@ async fn duplicate_server_requests_preserve_pending_identity_and_conflicting_reu
 }
 
 #[tokio::test]
+async fn interrupt_checks_the_observed_turn_again_at_dispatch() {
+  let (adapter, mut peer) = attach_bound().await;
+  let mut events = adapter.subscribe();
+  peer.send(json!({"method":"turn/started","params":{"threadId":"thread-one","turn":{"id":"new-turn","status":"inProgress"}}})).await;
+  tokio::time::timeout(Duration::from_secs(3), async {
+    while !matches!(events.recv().await.unwrap().kind, RuntimeEventKind::Native(native) if native["method"] == "turn/started") {}
+  }).await.unwrap();
+  let cancel = |id: &str| {
+    execute(
+      &adapter,
+      request(
+        &adapter,
+        id,
+        Some("thread-one"),
+        Command::CancelTurn {
+          execution_id: Some(id.into()),
+        },
+      ),
+    )
+  };
+  let stale = tokio::time::timeout(Duration::from_secs(3), cancel("old-turn"))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(stale.unwrap_err().kind, ErrorKind::StaleTarget);
+  let current = cancel("new-turn");
+  let rpc = peer.next().await;
+  assert_eq!(rpc["method"], "turn/interrupt");
+  assert_eq!(rpc["params"], json!({"threadId":"thread-one","turnId":"new-turn"}));
+  peer.answer(&rpc, json!({})).await;
+  assert!(matches!(current.await.unwrap(), Ok(Reply::Acknowledged)));
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn completion_of_an_older_turn_does_not_clear_current_running_state() {
   let (adapter, mut peer) = attach_bound().await;
   let mut events = adapter.subscribe();

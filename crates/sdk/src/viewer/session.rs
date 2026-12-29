@@ -1,20 +1,16 @@
 use super::ViewerClient;
 use crate::{Error, InputReceipt};
 
+pub use tokn_session_service::interaction::{
+  CancelSessionTurnRequest, QuestionTarget, RespondSessionInteractionRequest, SessionControlRequest,
+  SessionControlStatus, SessionInputStatus, SessionInputStatusRequest, SessionInteraction, SessionInteractions,
+  SessionInteractionsRequest, SessionQuestionAnswer, SessionQuestionStatus, SessionQuestionStatusRequest,
+  SessionTransport, SetSessionControlRequest, SubmitSessionQuestionAnswersRequest, TurnTarget,
+};
 pub use tokn_viewer_core::{
   images::{ImageTarget, ReleaseImageUploadRequest, UploadImageChunkRequest, UploadImageChunkResponse},
-  interactions::{
-    RespondSessionInteractionRequest, SessionInteraction, SessionInteractions, SessionInteractionsRequest,
-  },
-  model::{
-    SessionInputStatus, SessionInputStatusRequest, SessionQuestionAnswer, SessionQuestionStatus,
-    SessionQuestionStatusRequest, SubmitSessionQuestionAnswersRequest,
-  },
   models::{
     ListSessionModelsRequest, ListSessionModelsResponse, ModelInputMode, SessionModelStatus, SessionModelStatusRequest,
-  },
-  session_supervisor::{
-    CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SessionTransport, SetSessionControlRequest,
   },
   workspace::{
     CreateProjectSessionRequest, ListSessionCreationModelsRequest, ManagedSessionDialog, ManagedSessionDialogResponse,

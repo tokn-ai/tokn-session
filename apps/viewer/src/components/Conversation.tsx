@@ -10,6 +10,7 @@ import type {
   ExpandedActivityState,
   TimelineItem,
   OutstandingQuestion,
+  HistorySource,
   SessionHistoryStatus,
   SessionSummary,
   SessionModelState,
@@ -57,6 +58,7 @@ interface ConversationProps {
   has_newer: boolean;
   window_cursor?: string;
   total_events: number | null;
+  history_source: HistorySource | null;
   history_status: SessionHistoryStatus | null;
   inspector_open: boolean;
   on_sidebar_open: () => void;
@@ -131,6 +133,7 @@ export function Conversation({
   has_newer,
   window_cursor,
   total_events,
+  history_source,
   history_status,
   inspector_open,
   on_sidebar_open,
@@ -226,7 +229,7 @@ export function Conversation({
           <PanelIcon />
         </button>
         <div className="conversation__identity">
-          <SessionDetails key={session.session_key} session={session} model={model.state} count_label={countLabel}
+          <SessionDetails key={session.session_key} session={session} model={model.state} history_source={history_source} count_label={countLabel}
             hidden_label={visibleEvents.length ? hiddenLabel : null} show_lifecycle={!hideLifecycle}
             on_lifecycle_change={show_lifecycle => updatePreferences({ show_lifecycle })} />
           {activity.label && <span className="activity-label" data-tone={activity.tone}>{activity.label}</span>}

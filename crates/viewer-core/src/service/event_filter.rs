@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use tokn_session_core::{AgentEvent, LifecycleOutcome, MetadataEvent, MetadataKind, Phase, Provider};
-use tokn_session_source::window::metadata_needs_body;
+use tokn_session_service::reading::metadata_needs_body;
 
 pub(super) fn is_bookkeeping(event: &AgentEvent) -> bool {
   match event {

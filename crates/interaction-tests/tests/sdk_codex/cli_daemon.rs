@@ -161,6 +161,10 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
   );
   let mut feed = session.follow(UpdateLevel::All).await?;
   wait_for(&mut feed, has_deltas).await?;
+  assert_eq!(
+    feed.view().state().history_source,
+    tokn_session_sdk::HistorySource::Native
+  );
   let mut complete = session
     .follow_with_delivery(UpdateLevel::All, MessageDeliveryMode::Completed)
     .await?;

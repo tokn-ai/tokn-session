@@ -967,7 +967,7 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
       | Command::RespondChild { .. }
       | Command::ReplaceMcpServers { .. }
       | Command::CancelSubagent { .. }
-      | Command::CancelTurn,
+      | Command::CancelTurn { .. },
       Reply::Acknowledged,
     ) => true,
     _ => false,

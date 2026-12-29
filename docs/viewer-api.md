@@ -134,7 +134,8 @@ Choose **Change machine** to close requests/subscriptions and clear the viewer
 before connecting elsewhere. Only one machine is selected at a time. The
 browser does not change the server's Relay configuration.
 
-The message composer uses the API host's shared Rust session supervisor. Codex
+The message composer sends explicit actions through the
+[session service](session-architecture.md) and the host's session supervisor. Codex
 defaults to RPC with explicit Desktop selection; Pi retains its owned/bridge
 driver, and configured OpenCode V2/DSH runtimes use their native adapters.
 First Send activates and binds existing work; opening history does not. The
@@ -144,9 +145,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports Viewer protocol `7`. Clients check it
+Hosted `GET /api/v1/health` reports Viewer protocol `8`. Clients check it
 before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
-`39` on both listeners. Deploy matching builds of the host and clients.
+`40` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared service and Viewer models. Supported commands:
@@ -360,20 +361,30 @@ the original session working directory. Clients should group by `project_key`,
 falling back to `cwd` for older servers. Clients keep Recent display positions
 in memory. Cursors belong to the filters and ranking used to select the page.
 
-### Async question answers
+### History and control
 
-`get_session_question_status` accepts `session_key` and `question_request_id`,
-returning `available`, `message`, `question_ids`, and `max_length`.
-`submit_session_question_answers` additionally accepts a UUID `request_id` and
-an `answers` array. Each item contains `question_id` and exactly one of
-`option_index` or `text`. Prompts and option labels come from host-verified
-source records, never client text. Its response uses the existing input delivery
-statuses: `accepted`, `not_sent`, `pending`, or `unknown`.
+An open window reports `history_source` as `storage`, `native` or `relay`.
+Check `get_session_input_status` and `get_session_control` independently.
+A control status can include a `cancel_target`. Echo that object as
+`target` with the same `session_key` and a new UUID `request_id` in
+`cancel_session_turn`. An RPC target carries the runtime and instance IDs
+plus the execution ID when supported. A managed worker target carries its
+instance ID. An outdated target cannot stop a replacement.
 
-Only pending Codex async questions can be answered. The host sends the canonical
-question-reply envelope through active-turn steering. Other providers, historical
-or resolved questions, blocking requests, and session shares stay read-only.
-All remote submission paths require host and grant control permission. A status
-request from a viewing-only connection reports unavailable. Duplicate question
-submissions are guarded in memory while recorded source state catches up;
-clients must not retry uncertain delivery automatically.
+### Question answers
+
+`get_session_question_status` accepts `session_key` and `question_request_id`.
+It returns availability, the pending question IDs, size limits and, for a
+live RPC callback, a `target` containing `runtime_id`, `instance_id` and
+`interaction_id`. Pass that target unchanged to
+`submit_session_question_answers` along with both keys, a UUID `request_id`
+and an `answers` array. Include every question in a native batch once.
+An answer carries `question_id` and an allowed `option_index` or `text`.
+A selected option may include text only when the provider allows a note.
+
+Codex Desktop uses a separate recorded asynchronous question route without
+a native target. The host verifies the pending IDs and canonical options.
+Changing routes invalidates an outstanding native submission. Viewing
+grants and session shares cannot submit responses. A delivery result is
+`accepted`, `not_sent`, `pending` or `unknown`. Avoid automatic retries after
+an uncertain response.

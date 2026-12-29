@@ -46,8 +46,8 @@ impl Fixture {
       .records
       .into_iter()
       .map(|record| match record {
-        CompactRecord::Reused(position) => previous[position].clone(),
-        CompactRecord::Changed(record) => record,
+        SnapshotRecord::Reused(position) => previous[position].clone(),
+        SnapshotRecord::Changed(record) => record,
       })
       .collect();
     let mut full = self.source.load_session_records_exact("one", native).unwrap();

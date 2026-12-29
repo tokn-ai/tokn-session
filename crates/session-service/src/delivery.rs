@@ -1,7 +1,7 @@
 //! Typed subscription contract shared by hosts and clients. Each cursor names one source window.
 pub use crate::publication::{
   DeferredMember, DisplayImage, DisplayRow, LinkRevision, Projection, ProjectionCursor, Projector, Semantic,
-  SessionDelivery, SessionScope, UpdateStore, WorkMember,
+  SessionScope, UpdateStore, WorkMember,
 };
 pub use crate::reading::ReadingWindow;
 use serde::{Deserialize, Serialize};

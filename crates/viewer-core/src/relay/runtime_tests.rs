@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::HistorySource;
 use crate::runtimes::{RuntimeExecutionKind, RuntimeKind, RuntimeOwnership};
 use tokn_session_index::{SessionIndex, SessionKey, SessionMetadata, SourceReplacement, SourceState};
 
@@ -122,21 +123,14 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
   let tail = initial.clone();
   let pinned = tokio::task::spawn_blocking(move || {
     let view = loader.viewport(&target, &tail, &info, Seek::Before(info.event_offset))?;
-    loader.remember_window(
-      &target,
-      &view.display,
-      WindowInfo {
-        event_offset: view.start,
-        has_earlier: view.has_earlier,
-        ..info
-      },
-    )?;
+    loader.remember_window(&target, &view.display, info.for_viewport(&view))?;
     Ok::<_, String>(view.display)
   })
   .await
   .unwrap()
   .unwrap();
   assert_eq!(user_count(&pinned), 6);
+  assert_eq!(pinned.history_source, HistorySource::Storage);
   let expanded_window = relay.window_info(&locator, &pinned).unwrap();
   assert!(expanded_window.event_offset < initial_window.event_offset);
   let native = relay.native(&locator, 0, &mut pinned.inspect()).unwrap().unwrap();
@@ -193,6 +187,7 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
   assert_eq!(pinned.inspect().native(0).unwrap(), Some(native));
   assert_eq!(relay.native(&locator, 0, &mut pinned.inspect()).unwrap(), None);
   let latest = relay.advance(&locator).unwrap();
+  assert_eq!(latest.history_source, HistorySource::Storage);
   assert!((3..=4).contains(&user_count(&latest)));
   assert!(relay.window_info(&locator, &latest).unwrap().event_offset > expanded_window.event_offset);
   let events = serde_json::to_string(&latest.events).unwrap();
@@ -394,6 +389,7 @@ async fn external_reconnection_resumes_cached_sessions_without_mixing_native_sna
     .await
     .unwrap()
     .unwrap();
+  assert_eq!(pinned.history_source, HistorySource::Relay);
   server.abort();
   let _ = server.await;
   assert!(manager.covers(ViewerProvider::Pi));
@@ -429,6 +425,7 @@ async fn external_reconnection_resumes_cached_sessions_without_mixing_native_sna
   .unwrap();
   assert!(Arc::ptr_eq(&pinned, &manager.load(&locator).unwrap()));
   let latest = manager.advance(&locator).unwrap();
+  assert_eq!(latest.history_source, HistorySource::Relay);
   assert_eq!(latest.events.len(), pinned.events.len() + 1);
   assert!(manager.native(&locator, 0, &mut pinned.inspect()).unwrap().is_none());
   assert!(manager.native(&locator, 0, &mut latest.inspect()).unwrap().is_some());

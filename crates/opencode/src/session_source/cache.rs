@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use super::*;
 
 mod compact;
-pub use compact::{CompactRecord, CompactSessionRecords, OpenCodeCompactCache};
+pub use compact::{CompactSessionRecords, OpenCodeCompactCache};
 
 pub(super) struct SourceBudget {
   pub(super) bytes: usize,

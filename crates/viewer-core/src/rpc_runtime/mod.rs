@@ -96,20 +96,14 @@ pub struct RpcBindSessionRequest {
 pub struct RpcSessionBindingRequest {
   pub session_key: String,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct RpcSessionBinding {
-  pub session_key: String,
-  pub profile_id: String,
-  pub target: SessionTarget,
-  pub capabilities: Capabilities,
-}
+pub use tokn_interaction_core::runtime::SessionBinding as RpcSessionBinding;
 
 #[derive(Clone)]
 pub(crate) struct RpcRuntimeManager(Arc<Inner>);
 struct Inner {
   resolver: resolver::RuntimeResolver,
   runtimes: core_runtime::RuntimeCoordinator<Host>,
-  live_output: Mutex<crate::live_output::LiveOutputProjection>,
+  live_output: Mutex<tokn_session_service::live_output::LiveOutputProjection>,
   #[cfg(test)]
   interactions: InteractionService,
 }
@@ -240,7 +234,7 @@ impl RpcRuntimeManager {
     created: &core_runtime::CreatedNativeSession,
     key: String,
   ) -> Result<RpcSessionBinding, InteractionError> {
-    self.0.runtimes.adopt_created(created, key).await.map(Into::into)
+    self.0.runtimes.adopt_created(created, key).await
   }
   pub(crate) async fn adopt_verified_creation(
     &self,
@@ -305,7 +299,7 @@ impl RpcRuntimeManager {
     };
     Self(Arc::new(Inner {
       resolver,
-      live_output: Mutex::new(crate::live_output::LiveOutputProjection::default()),
+      live_output: Mutex::new(tokn_session_service::live_output::LiveOutputProjection::default()),
       #[cfg(test)]
       interactions: interactions.clone(),
       runtimes: core_runtime::RuntimeCoordinator::new(host, interactions, lease_directory, ownership),
@@ -391,7 +385,10 @@ impl RpcRuntimeManager {
       .clear();
   }
 
-  pub(crate) fn live_output(&self, binding: &RpcSessionBinding) -> Option<crate::live_output::SessionLiveOutput> {
+  pub(crate) fn live_output(
+    &self,
+    binding: &RpcSessionBinding,
+  ) -> Option<tokn_session_service::live_output::SessionLiveOutput> {
     self
       .0
       .live_output
@@ -503,7 +500,7 @@ impl RpcRuntimeManager {
   }
 
   pub(crate) fn binding(&self, key: &str) -> Option<RpcSessionBinding> {
-    self.0.runtimes.binding(key).map(Into::into)
+    self.0.runtimes.binding(key)
   }
 
   pub(crate) fn binding_needs_recovery(&self, key: &str) -> bool {
@@ -511,15 +508,7 @@ impl RpcRuntimeManager {
   }
 
   pub(crate) fn native_bindings(&self, provider: Provider, id: &str) -> Result<Vec<RpcSessionBinding>, String> {
-    Ok(
-      self
-        .0
-        .runtimes
-        .native_bindings(provider, id)?
-        .into_iter()
-        .map(Into::into)
-        .collect(),
-    )
+    self.0.runtimes.native_bindings(provider, id)
   }
 
   /// Called only with a historical identity verified by the host.
@@ -537,7 +526,6 @@ impl RpcRuntimeManager {
       .runtimes
       .bind(request_id, key, profile_id, instance, native_id, provider)
       .await
-      .map(Into::into)
   }
 
   pub(crate) async fn shutdown(&self) {
@@ -559,28 +547,6 @@ impl From<core_runtime::RuntimeInfo> for RpcRuntimeInfo {
       capabilities: info.capabilities,
       session_count: info.session_count,
       last_error: info.last_error,
-    }
-  }
-}
-
-impl From<core_runtime::SessionBinding> for RpcSessionBinding {
-  fn from(binding: core_runtime::SessionBinding) -> Self {
-    Self {
-      session_key: binding.session_key,
-      profile_id: binding.profile_id,
-      target: binding.target,
-      capabilities: binding.capabilities,
-    }
-  }
-}
-
-impl From<&RpcSessionBinding> for core_runtime::SessionBinding {
-  fn from(binding: &RpcSessionBinding) -> Self {
-    Self {
-      session_key: binding.session_key.clone(),
-      profile_id: binding.profile_id.clone(),
-      target: binding.target.clone(),
-      capabilities: binding.capabilities.clone(),
     }
   }
 }

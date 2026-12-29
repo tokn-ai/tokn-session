@@ -2,9 +2,12 @@
 
 The [session engine](../crates/session-engine/README.md) owns normalized
 observations, logical items, user turns, tool correlation and activity.
-[Source readers](../crates/session-source/README.md) follow provider files
-and databases. The [session service](../crates/session-service/README.md)
-owns window selection, subscription leases, revision checks and delivery.
+[Source readers](../crates/session-source/README.md) follow provider files,
+databases and existing native streams. The
+[session service](../crates/session-service/README.md) manages journals,
+window selection, subscription leases, revision checks and delivery.
+The committed state identifies `history_source` as `storage`, `native` or `relay`.
+Action permissions are evaluated separately.
 Viewer-core supplies the timeline projection, attention and resource links.
 React and the Rust SDK apply changes to a single replica per subscription.
 The terminal reader uses the same committed windows and cursor checks.
@@ -212,7 +215,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 7 uses the same open, release, resource and renewal
+Viewer protocol revision 8 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.

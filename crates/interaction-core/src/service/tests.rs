@@ -402,7 +402,9 @@ async fn mcp_replacement_receipt_distinguishes_uncertain_failed_and_evicted_outc
   assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
 
   assert!(matches!(
-    service.execute(request("stop", Command::CancelTurn)).await,
+    service
+      .execute(request("stop", Command::CancelTurn { execution_id: None }))
+      .await,
     Ok(Reply::Acknowledged)
   ));
   assert_eq!(read("stop").unwrap_err().kind, ErrorKind::Conflict);
@@ -656,7 +658,10 @@ async fn caller_cancellation_keeps_admission_and_identity_bound_receipts_alive()
     ErrorKind::Conflict
   );
   assert!(matches!(
-    service.execute(request("stop", Command::CancelTurn)).await.unwrap(),
+    service
+      .execute(request("stop", Command::CancelTurn { execution_id: None }))
+      .await
+      .unwrap(),
     Reply::Acknowledged
   ));
   assert_eq!(
@@ -737,7 +742,10 @@ async fn grok_queue_admission_can_overlap_one_prompt_and_retains_exact_receipts(
     ErrorKind::Conflict
   );
   assert!(matches!(
-    service.execute(request("stop", Command::CancelTurn)).await.unwrap(),
+    service
+      .execute(request("stop", Command::CancelTurn { execution_id: None }))
+      .await
+      .unwrap(),
     Reply::Acknowledged
   ));
   assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);

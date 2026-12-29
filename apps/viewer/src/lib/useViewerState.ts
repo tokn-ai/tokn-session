@@ -2488,6 +2488,7 @@ export function useViewerState(visible = true) {
     windowCursor,
     totalEvents,
     historyStatus,
+    historySource: replica?.history_source ?? null,
     retryEvents: () => setEventsAttempt((attempt) => attempt + 1),
     pendingLiveActivity,
     showLiveActivity,

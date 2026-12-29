@@ -276,19 +276,52 @@ impl ManagedSessions {
     Ok(Some(record.receipt.snapshot()))
   }
 
+  pub fn active_instance(&self, key: &str) -> Option<String> {
+    let records = self.inner.records.lock().unwrap();
+    records
+      .values()
+      .find(|record| record.sender.is_some() && owns_key(&record.receipt, key, self.inner.host.as_ref()))
+      .map(|record| record.instance_id.clone())
+  }
+
   pub async fn stop(&self, request: ManagedSessionRequest) -> Result<ManagedSessionSnapshot, String> {
-    self.available()?;
-    let (id, sender) = self.runtime(&request)?;
+    self.stop_inner(request, None).await.map_err(|error| error.message)
+  }
+
+  pub async fn stop_instance(&self, key: &str, expected: &str) -> Result<ManagedSessionSnapshot, DeliveryError> {
+    self
+      .stop_inner(
+        ManagedSessionRequest {
+          session_key: Some(key.to_owned()),
+          request_id: None,
+        },
+        Some(expected),
+      )
+      .await
+  }
+
+  async fn stop_inner(
+    &self,
+    request: ManagedSessionRequest,
+    expected: Option<&str>,
+  ) -> Result<ManagedSessionSnapshot, DeliveryError> {
+    self.available().map_err(DeliveryError::not_sent)?;
+    let (id, sender, _) = self
+      .checked_runtime_state(&request, expected)
+      .map_err(DeliveryError::not_sent)?;
     let (reply, receive) = oneshot::channel();
     tokio::time::timeout(QUEUE_DEADLINE, sender.send(Command::Abort(reply)))
       .await
-      .map_err(|_| "Agent command queue is busy".to_string())?
-      .map_err(|_| "Agent runtime has stopped".to_string())?;
+      .map_err(|_| DeliveryError::not_sent("Agent command queue is busy"))?
+      .map_err(|_| DeliveryError::not_sent("Agent runtime has stopped"))?;
     tokio::time::timeout(std::time::Duration::from_secs(20), receive)
       .await
-      .map_err(|_| "Agent did not acknowledge Stop before its deadline".to_string())?
-      .map_err(|_| "Agent runtime stopped before acknowledging Stop".to_string())??;
-    self.get_by_id(&id).ok_or_else(|| "Managed session disappeared".into())
+      .map_err(|_| DeliveryError::uncertain("Agent did not acknowledge Stop before its deadline"))?
+      .map_err(|_| DeliveryError::uncertain("Agent runtime stopped before acknowledging Stop"))?
+      .map_err(DeliveryError::uncertain)?;
+    self
+      .get_by_id(&id)
+      .ok_or_else(|| DeliveryError::uncertain("Managed session disappeared"))
   }
 
   pub async fn resume(&self, request: ManagedSessionRequest) -> Result<ManagedSessionSnapshot, String> {
@@ -541,9 +574,20 @@ impl ManagedSessions {
     &self,
     request: &ManagedSessionRequest,
   ) -> Result<(String, mpsc::Sender<Command>, watch::Receiver<WorkerState>), String> {
+    self.checked_runtime_state(request, None)
+  }
+
+  fn checked_runtime_state(
+    &self,
+    request: &ManagedSessionRequest,
+    expected: Option<&str>,
+  ) -> Result<(String, mpsc::Sender<Command>, watch::Receiver<WorkerState>), String> {
     let records = self.inner.records.lock().unwrap();
     let id =
       resolve(&records, request, self.inner.host.as_ref())?.ok_or("This session was not managed by this host")?;
+    if expected.is_some_and(|expected| expected != records[&id].instance_id) {
+      return Err("Managed session runtime changed before Stop".into());
+    }
     let sender = records[&id]
       .sender
       .clone()

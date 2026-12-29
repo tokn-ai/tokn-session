@@ -5,7 +5,7 @@ use tokn_session_core::{NormalizedRecord, Provider};
 use tokn_session_engine::{Events, RecordEdit, SessionState, Transaction};
 
 use crate::protocol::*;
-use tokn_session_source::window::WindowSource;
+use crate::window::WindowSource;
 
 pub struct RelayCatalog {
   pub entries: Vec<SourceEntry>,
@@ -77,7 +77,7 @@ impl Input {
 #[derive(Clone)]
 pub enum Connection {
   Tcp(String),
-  Embedded(Arc<crate::server::Service>),
+  Embedded(Arc<crate::server::HistoryServer>),
 }
 
 /// Compact rows rely on the embedded journal for inspection. Socket
@@ -209,7 +209,7 @@ async fn append_display_batch(
     if skip != 0 {
       record.events.drain(..skip);
     }
-    let charge = tokn_session_source::window::encoded_size(&record).map_err(|e| e.to_string())?;
+    let charge = crate::window::encoded_size(&record).map_err(|e| e.to_string())?;
     pending = pending.apply(RecordEdit::Append, record, charge)?;
     check_retained_bytes(&pending, limit)?;
   }
@@ -300,7 +300,7 @@ impl SessionSubscription {
       .map(|(snapshot, _)| snapshot)
   }
 
-  pub async fn next_display(&mut self) -> Result<(SessionSnapshot, Option<Box<WindowSource>>), String> {
+  pub(crate) async fn next_display(&mut self) -> Result<(SessionSnapshot, Option<Box<WindowSource>>), String> {
     self.read_snapshot(MAX_RETAINED_WINDOW_BYTES).await
   }
 
@@ -491,7 +491,7 @@ mod tests {
     let mut first = row.clone();
     first.events.extend(row.events.clone());
     let batch = |start| vec![(first.clone(), 8), (row.clone(), start)];
-    let charge = tokn_session_source::window::encoded_size(&row).unwrap();
+    let charge = crate::window::encoded_size(&row).unwrap();
     let read = |start, limit| append_display_batch(Events::default().transaction(), batch(start), 9, limit);
     let loaded = read(10, 2 * charge).await.unwrap().commit();
     assert_eq!(loaded.len(), 2);
@@ -767,8 +767,8 @@ mod tests {
 
   #[tokio::test]
   async fn embedded_codex_charges_visible_payloads_and_inspects_the_original_after_replacement() {
+    use crate::window::SessionWindow;
     use std::io::Write;
-    use tokn_session_source::window::SessionWindow;
     use tokn_session_source::{FeedConfig, ProviderRoot};
 
     const LIMIT: usize = 4096;
@@ -781,7 +781,7 @@ mod tests {
     std::fs::write(&path, format!("{header}\n{initial}\n")).unwrap();
     let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.include_native = true;
-    let service = crate::server::Service::new(config).unwrap();
+    let service = crate::server::HistoryServer::new(config).unwrap();
     let connection = Connection::Embedded(service.clone());
     let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
     let open = || SessionSubscription::connect_from(&connection, &key);
@@ -827,7 +827,7 @@ mod tests {
     let inherited = json!({"type":"event_msg","payload":{"type":"user_message","message":"inherited text"}});
     std::fs::write(&path, format!("{header}\n{parent}\n{inherited}\n")).unwrap();
     let config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
-    let connection = Connection::Embedded(crate::server::Service::new(config).unwrap());
+    let connection = Connection::Embedded(crate::server::HistoryServer::new(config).unwrap());
     let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
     let mut reader = SessionSubscription::follow(&connection, &key).await.unwrap();
     let window = reader.next_window().await.unwrap();
@@ -862,7 +862,7 @@ mod tests {
     std::fs::write(&path, body).unwrap();
     let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.include_native = true;
-    let service = crate::server::Service::new(config).unwrap();
+    let service = crate::server::HistoryServer::new(config).unwrap();
     let connection = Connection::Embedded(service.clone());
     let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
     let mut live = SessionSubscription::connect_from(&connection, &key).await.unwrap();
@@ -930,7 +930,7 @@ mod tests {
     let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(10);
-    let service = crate::server::Service::new(config).unwrap();
+    let service = crate::server::HistoryServer::new(config).unwrap();
     let connection = Connection::Embedded(service.clone());
     let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
     let mut client = SessionSubscription::connect_from(&connection, &key).await.unwrap();

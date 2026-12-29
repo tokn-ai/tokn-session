@@ -71,7 +71,7 @@ vi.mock("./tauri", () => ({
   getSessionIndexProgress: vi.fn(() => new Promise(() => undefined)),
   getSessionInputStatus: vi.fn(),
   getSessionControl: vi.fn(async ({ session_key }: { session_key: string }) => ({ session_key, provider: "codex", transport: "rpc",
-    can_select: true, can_cancel: true, available: true, message: "", runtime_id: "runtime", instance_id: "instance" })),
+    can_select: true, cancel_target: { type: "rpc", runtime_id: "runtime", instance_id: "instance" }, available: true, message: "", runtime_id: "runtime", instance_id: "instance" })),
   prepareSessionInputReceipt: vi.fn(async ({ session_key, request_id }: { session_key: string; request_id: string }) => ({
     session_key, request_id, fingerprint: Array(32).fill(0),
   })),
@@ -284,7 +284,7 @@ function toolWindow(): WindowFixture {
     next_cursor: null,
     previous_cursor: null,
     total_events: 1,
-    history_status: "complete",
+    history_source: "storage", history_status: "complete",
   };
 }
 
@@ -348,7 +348,7 @@ function reasoningWindow(overrides: Partial<WindowFixture["events"][number]> = {
     next_cursor: null,
     previous_cursor: null,
     total_events: 1,
-    history_status: "complete",
+    history_source: "storage", history_status: "complete",
   };
 }
 
@@ -385,7 +385,7 @@ function trajectoryWindow(): WindowFixture {
     next_cursor: null,
     previous_cursor: null,
     total_events: 1,
-    history_status: "complete",
+    history_source: "storage", history_status: "complete",
   };
 }
 
@@ -2029,7 +2029,7 @@ describe("useViewerState expanded tool detail", () => {
       next_cursor: null,
       previous_cursor: null,
       total_events: 1,
-      history_status: "complete",
+      history_source: "storage", history_status: "complete",
     });
     itemFixture.mockResolvedValue({
       event_key: "event.v1.1",

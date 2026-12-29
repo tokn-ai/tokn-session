@@ -1,9 +1,7 @@
 //! History cursors and item addresses use absolute positions scoped to the
 //! source generation. The same address works in any overlapping window.
-use tokn_session_source::{
-  WindowSeek,
-  identity::{hex_decode, hex_encode},
-};
+use crate::protocol::WindowSeek;
+use tokn_session_source::identity::{hex_decode, hex_encode};
 
 pub fn encode_event_key(index: usize) -> String {
   format!("event.v1.{index:x}")

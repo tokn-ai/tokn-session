@@ -210,7 +210,7 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
           .rev()
           .filter(|(_, item)| item.starts_prompt())
           .nth(if scope.history == HistoryScope::RecentTurns {
-            tokn_session_source::journal::INITIAL_HISTORY_TURNS - 1
+            crate::journal::INITIAL_HISTORY_TURNS - 1
           } else {
             0
           })

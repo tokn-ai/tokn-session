@@ -474,7 +474,12 @@ async fn exercise_interactions(
   );
   model.wait_for_requests(8).await?;
   wait_for_status(&session, ManagedSessionStatus::Running).await?;
-  assert_admitted(session.cancel_turn(Uuid::new_v4()).await?.status);
+  assert_admitted(
+    session
+      .cancel_turn(Uuid::new_v4(), &session.control_status().await?)
+      .await?
+      .status,
+  );
   assert_eq!(wait_ready(&session).await?.session_id, initial.session_id);
   assert_eq!(model.requests().len(), 8, "an operation unexpectedly replayed a turn");
   client.shutdown().await?;

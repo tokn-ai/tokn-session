@@ -1,16 +1,15 @@
 use super::*;
 use crate::input::{self, InputTarget, MAX_INPUT_LENGTH};
 use crate::model::{
-  InputDeliveryStatus, SessionInputStatus, SessionInputStatusRequest, SubmitSessionInputRequest,
-  SubmitSessionInputResponse,
+  SessionInputStatus, SessionInputStatusRequest, SubmitSessionInputRequest, SubmitSessionInputResponse,
 };
-use tokn_interaction_core::admission::{SessionInputReceiptLookup, input_fingerprint};
+use tokn_interaction_core::admission::SessionInputReceiptLookup;
+#[cfg(test)]
+use tokn_interaction_core::admission::input_fingerprint;
 use tokn_interaction_core::{DeliveryMode, Operation};
 
-enum InputReply {
-  Delivery,
-  Reservation,
-}
+use crate::session_supervisor::VerifiedSession;
+use tokn_session_service::interaction::{InputPlan, InputReply};
 
 pub(super) fn codex_is_directly_controllable(header: &SessionHeader) -> bool {
   header.parent_session_id.as_deref().is_none_or(str::is_empty)
@@ -33,59 +32,42 @@ pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
 }
 
 impl ViewerService {
-  /// Prepare a portable receipt for an exact input without reserving delivery.
   pub async fn prepare_session_input_receipt(
     &self,
-    mut request: SubmitSessionInputRequest,
+    request: SubmitSessionInputRequest,
   ) -> Result<SessionInputReceiptLookup, String> {
-    input::validate_request(&mut request)?;
-    self.control_target(request.session_key.clone()).await?;
-    let fingerprint = input_fingerprint(&request);
-    Ok(SessionInputReceiptLookup {
-      session_key: request.session_key,
-      request_id: request.request_id,
-      fingerprint,
-    })
+    self.session_service().prepare_input_receipt(request).await
   }
 
-  /// Check the exact retained receipt without supplying or resending a prompt.
-  /// The session may no longer have readable history or a live connection.
   pub async fn lookup_session_input_receipt(
     &self,
     request: SessionInputReceiptLookup,
   ) -> Result<SubmitSessionInputResponse, String> {
-    self.check_managed_workspace()?;
-    if uuid::Uuid::parse_str(&request.request_id).is_ok()
-      && let Ok(locator) = decode_session_key(&request.session_key)
-      && let Some(receipt) = self
-        .input_broker
-        .message_receipt_by_fingerprint(&locator.into(), &request.request_id, &request.fingerprint)
-        .await?
-    {
-      return Ok(receipt);
-    }
-    Ok(SubmitSessionInputResponse {
-      model_result: None,
-      request_id: request.request_id,
-      status: InputDeliveryStatus::Unknown,
-      message: "The daemon has no retained receipt for this exact input".into(),
-    })
+    self.session_service().input_receipt(request).await
   }
 
   pub async fn get_session_input_status(
     &self,
     request: SessionInputStatusRequest,
   ) -> Result<SessionInputStatus, String> {
-    let target = match self.control_target(request.session_key).await {
-      Ok(target) => target,
-      Err(error) => {
-        return Ok(input_status_response(
-          Err(input::DeliveryError::not_sent(error)),
-          false,
-          false,
-        ));
-      }
-    };
+    self.session_service().input_status(request.session_key).await
+  }
+
+  pub async fn submit_session_input(
+    &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.session_service().send(request, InputReply::Delivery).await
+  }
+
+  pub async fn begin_sdk_session_input(
+    &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.session_service().send(request, InputReply::Reservation).await
+  }
+
+  pub(super) async fn input_capabilities(&self, target: VerifiedSession) -> Result<SessionInputStatus, String> {
     let resume_required = self
       .sessions
       .managed
@@ -94,7 +76,7 @@ impl ViewerService {
       || (target.input.provider != ViewerProvider::Pi
         && self.sessions.transport(&target).await? == crate::session_supervisor::SessionTransport::Rpc
         && self.sessions.runtimes.binding(&target.session_key).is_none());
-    let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required, true);
+    let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required);
     if response.available {
       match target.input.provider {
         ViewerProvider::ZCode => {
@@ -126,59 +108,11 @@ impl ViewerService {
     Ok(response)
   }
 
-  pub async fn submit_session_input(
+  pub(super) async fn prepare_input(
     &self,
-    request: SubmitSessionInputRequest,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    self
-      .submit_session_input_with_reply(request, InputReply::Delivery)
-      .await
-  }
-
-  /// Start verified delivery and return the broker's current receipt, allowing
-  /// an SDK client to handle interaction requests during native admission.
-  pub async fn begin_sdk_session_input(
-    &self,
-    request: SubmitSessionInputRequest,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    self
-      .submit_session_input_with_reply(request, InputReply::Reservation)
-      .await
-  }
-
-  async fn submit_session_input_with_reply(
-    &self,
-    mut request: SubmitSessionInputRequest,
-    reply: InputReply,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    if let Err(message) = input::validate_request(&mut request) {
-      return Ok(SubmitSessionInputResponse {
-        model_result: None,
-        request_id: request.request_id,
-        status: InputDeliveryStatus::NotSent,
-        message,
-      });
-    }
-    self.check_managed_workspace()?;
-    if let Ok(locator) = decode_session_key(&request.session_key)
-      && let Some(receipt) = self.input_broker.message_receipt(&locator.into(), &request).await?
-    {
-      return Ok(receipt);
-    }
-    let target = match self.control_target(request.session_key.clone()).await {
-      Ok(target) => target,
-      Err(message) => {
-        return Ok(SubmitSessionInputResponse {
-          model_result: None,
-          request_id: request.request_id,
-          status: InputDeliveryStatus::NotSent,
-          message,
-        });
-      }
-    };
-    if let Some(receipt) = self.input_broker.message_receipt(&target.input, &request).await? {
-      return Ok(receipt);
-    }
+    target: VerifiedSession,
+    request: &SubmitSessionInputRequest,
+  ) -> Result<InputPlan, String> {
     if !request.hidden_tools.is_empty()
       && (target.input.provider != ViewerProvider::ZCode
         || self
@@ -187,29 +121,19 @@ impl ViewerService {
           .binding(&target.session_key)
           .is_some_and(|binding| !binding.capabilities.per_input_tool_visibility))
     {
-      return Ok(SubmitSessionInputResponse {
-        model_result: None,
-        request_id: request.request_id,
-        status: InputDeliveryStatus::NotSent,
-        message: if target.input.provider == ViewerProvider::ZCode {
+      return Ok(InputPlan::Rejected(
+        if target.input.provider == ViewerProvider::ZCode {
           input::UNVERIFIED_TOOL_VISIBILITY
         } else {
           "This session does not support per-input tool visibility."
         }
         .into(),
-      });
+      ));
     }
     let grok_queue = if target.input.provider == ViewerProvider::Grok && request.delivery == Some(DeliveryMode::Queue) {
       match self.sessions.grok_queue_binding(&target) {
         Ok(binding) => Some(binding),
-        Err(error) => {
-          return Ok(SubmitSessionInputResponse {
-            model_result: None,
-            request_id: request.request_id,
-            status: InputDeliveryStatus::NotSent,
-            message: error.message,
-          });
-        }
+        Err(error) => return Ok(InputPlan::Rejected(error.message)),
       }
     } else {
       None
@@ -219,17 +143,9 @@ impl ViewerService {
       .await
     {
       Ok(images) => images,
-      Err(message) => {
-        return Ok(SubmitSessionInputResponse {
-          model_result: None,
-          request_id: request.request_id,
-          status: InputDeliveryStatus::NotSent,
-          message,
-        });
-      }
+      Err(message) => return Ok(InputPlan::Rejected(message)),
     };
     let expected_transport = self.sessions.transport(&target).await?;
-    let broker_target = target.input.clone();
     let sessions = self.sessions.clone();
     let delivery_request = request.clone();
     let native_queue = grok_queue.is_some();
@@ -243,21 +159,10 @@ impl ViewerService {
         }
       }
     };
-    Ok(match (reply, native_queue) {
-      (InputReply::Delivery, true) => {
-        self
-          .input_broker
-          .submit_native_queue(&broker_target, request, delivery)
-          .await
-      }
-      (InputReply::Reservation, true) => {
-        self
-          .input_broker
-          .begin_native_queue(&broker_target, request, delivery)
-          .await
-      }
-      (InputReply::Delivery, false) => self.input_broker.submit_custom(&broker_target, request, delivery).await,
-      (InputReply::Reservation, false) => self.input_broker.begin_custom(&broker_target, request, delivery).await,
+    Ok(if native_queue {
+      InputPlan::NativeQueue(Box::pin(delivery))
+    } else {
+      InputPlan::Send(Box::pin(delivery))
     })
   }
 
@@ -349,6 +254,7 @@ impl ViewerService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::model::InputDeliveryStatus;
 
   #[test]
   fn input_status_preserves_image_support_independently_of_worker_resume() {
@@ -359,7 +265,6 @@ mod tests {
           images_available,
         }),
         resume_required,
-        true,
       );
       let wire = serde_json::to_value(status).unwrap();
       assert_eq!(wire["available"], true);
@@ -375,7 +280,7 @@ mod tests {
       }
       assert!(!wire["image_mime_types"].as_array().unwrap().is_empty());
     }
-    let unavailable = input_status_response(Err(input::DeliveryError::not_sent("Worker unavailable")), true, true);
+    let unavailable = input_status_response(Err(input::DeliveryError::not_sent("Worker unavailable")), true);
     assert!(!unavailable.available);
     assert!(!unavailable.images_available);
     assert!(!unavailable.images_stageable);
@@ -890,7 +795,7 @@ done
     };
     service
       .input_broker
-      .submit_custom(&target, request.clone(), async {
+      .submit_custom(&target.identity(), request.clone(), async {
         Err(input::DeliveryError::uncertain("connection ended after writing"))
       })
       .await;
@@ -903,7 +808,7 @@ done
     assert_eq!(
       service
         .input_broker
-        .message_receipt(&target, &request)
+        .message_receipt(&target.identity(), &request)
         .await
         .unwrap()
         .unwrap()
@@ -912,7 +817,7 @@ done
     );
     let result = service
       .input_broker
-      .submit_custom(&target, request, async {
+      .submit_custom(&target.identity(), request, async {
         panic!("uncertain receipt must never replay")
       })
       .await;
@@ -966,10 +871,12 @@ done
         .status,
       InputDeliveryStatus::Unknown
     );
-    let target = locator.into();
+    let target = InputTarget::from(locator);
     let accepted = service
       .input_broker
-      .submit_custom(&target, request.clone(), async { Ok(input::Admission::Accepted) })
+      .submit_custom(&target.identity(), request.clone(), async {
+        Ok(input::Admission::Accepted)
+      })
       .await;
     assert_eq!(accepted.status, InputDeliveryStatus::Accepted);
     let found = service.lookup_session_input_receipt(lookup.clone()).await.unwrap();
@@ -989,7 +896,9 @@ done
     assert_eq!(
       service
         .input_broker
-        .submit_control(&target, command.clone(), async { Ok(input::Admission::Accepted) })
+        .submit_control(&target.identity(), command.clone(), async {
+          Ok(input::Admission::Accepted)
+        })
         .await
         .status,
       InputDeliveryStatus::Accepted,
@@ -1122,7 +1031,6 @@ done
 fn input_status_response(
   status: Result<input::InputCapability, input::DeliveryError>,
   resume_required: bool,
-  image_staging_supported: bool,
 ) -> SessionInputStatus {
   let (available, message, images_available) = match status {
     Ok(capability) => (true, capability.message, capability.images_available),
@@ -1136,7 +1044,7 @@ fn input_status_response(
     per_input_tool_visibility: false,
     resume_required: available && resume_required,
     images_available,
-    images_stageable: available && image_staging_supported,
+    images_stageable: available,
     max_images: crate::images::MAX_IMAGES,
     max_image_bytes: crate::images::MAX_IMAGE_BYTES,
     max_total_image_bytes: crate::images::MAX_TOTAL_IMAGE_BYTES,

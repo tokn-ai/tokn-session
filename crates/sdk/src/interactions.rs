@@ -4,15 +4,13 @@ use super::{
 };
 use serde::Deserialize;
 use tokn_interaction_core::managed_sessions::ManagedSessionDialogResponse;
-use tokn_viewer_core::{
-  interactions::{RespondSessionInteractionRequest, SessionInteractions, SessionInteractionsRequest},
-  model::{SessionQuestionStatusRequest, SubmitSessionQuestionAnswersRequest},
+use tokn_session_service::interaction::{
+  RespondSessionInteractionRequest, SessionInteractions, SessionInteractionsRequest,
 };
+use tokn_session_service::interaction::{SessionQuestionStatusRequest, SubmitSessionQuestionAnswersRequest};
 
-pub use tokn_viewer_core::{
-  interactions::SessionInteraction as NativeInteraction,
-  model::{SessionQuestionAnswer, SessionQuestionStatus},
-};
+pub use tokn_session_service::interaction::SessionInteraction as NativeInteraction;
+pub use tokn_session_service::interaction::{QuestionTarget, SessionQuestionAnswer, SessionQuestionStatus};
 
 /// A request observed from a native session. The SDK retains the private
 /// routing fence and the daemon verifies it before accepting an answer.
@@ -250,6 +248,7 @@ impl Session {
   pub async fn answer_recorded_question(
     &self,
     question_id: impl Into<String>,
+    observed: &SessionQuestionStatus,
     request_id: Uuid,
     answers: Vec<SessionQuestionAnswer>,
   ) -> Result<InputReceipt, Error> {
@@ -258,6 +257,7 @@ impl Session {
       .request(
         "submit_session_question_answers",
         SubmitSessionQuestionAnswersRequest {
+          target: observed.target.clone(),
           session_key: self.session_key().await?,
           question_request_id: question_id.into(),
           request_id: request_id.to_string(),

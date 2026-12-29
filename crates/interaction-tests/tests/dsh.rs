@@ -337,7 +337,9 @@ async fn scenario(adapter: &DshAdapter, endpoint: &str, model: Option<(&ModelSer
     model.wait_for_requests(7).await?;
   }
   assert!(matches!(
-    driver.execute(Some(session), Command::CancelTurn).await?,
+    driver
+      .execute(Some(session), Command::CancelTurn { execution_id: None })
+      .await?,
     Reply::Acknowledged
   ));
   turn_ended(&mut events, session).await?;

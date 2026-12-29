@@ -27,7 +27,7 @@ export function props(overrides: Partial<ComponentProps<typeof Conversation>> = 
     expanded_detail: null, expanded_detail_error: null, expanded_detail_loading: false,
     initial_page_loaded: true, is_loading: false, is_loading_older: false,
     is_loading_newer: false, error: null, has_older: false, has_newer: false,
-    total_events: 10, history_status: null, inspector_open: false,
+    total_events: 10, history_status: null, history_source: null, inspector_open: false,
     on_sidebar_open: vi.fn(), on_inspector_toggle: vi.fn(), on_event_select: vi.fn(),
     on_event_toggle: vi.fn(), work_groups: new Map(), trajectory_expanded_key: null,
     trajectory_expanded_event_key: null, trajectory_expanded_detail: null,

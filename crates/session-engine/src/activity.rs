@@ -140,6 +140,20 @@ impl Activity {
     self.observe_at(event, 0);
   }
 
+  /// Streaming sources can derive a fallback from the first visible prompt.
+  /// Callers with authoritative catalog fields use `observe` even when the
+  /// provider explicitly clears a preview.
+  pub fn observe_with_prompt_preview(&mut self, event: &AgentEvent) {
+    if self.presentation.preview.is_none()
+      && let AgentEvent::Message(message) = event
+      && message.role == Role::User
+      && !event.is_hidden()
+    {
+      self.presentation.preview = Some(message.text.chars().take(240).collect());
+    }
+    self.observe(event);
+  }
+
   pub fn observe_at(&mut self, event: &AgentEvent, position: usize) {
     // Keep the last preview, but never join text across an intervening
     // observation. In particular, a hidden record can end an open fragment.

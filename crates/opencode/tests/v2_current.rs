@@ -1,9 +1,7 @@
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokn_session_core::{AgentEvent, CompactionState, Phase, RecordedImageSource, Role};
-use tokn_session_opencode::{
-  CompactRecord, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionSource, media_reference_hash,
-};
+use tokn_session_core::{AgentEvent, CompactionState, Phase, RecordedImageSource, Role, SnapshotRecord};
+use tokn_session_opencode::{OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionSource, media_reference_hash};
 
 const HASH: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
 fn fixture() -> (tempfile::TempDir, Connection, OpenCodeSessionSource) {
@@ -101,12 +99,12 @@ fn incremental_reader_detects_part_edits_and_type_changes_without_message_timest
   let position = first
     .records
     .iter()
-    .position(|record| matches!(record, CompactRecord::Changed(row) if row.record_id == "v2:msg_assistant"))
+    .position(|record| matches!(record, SnapshotRecord::Changed(row) if row.record_id == "v2:msg_assistant"))
     .unwrap();
-  let CompactRecord::Changed(answer) = &second.records[position] else {
+  let SnapshotRecord::Changed(answer) = &second.records[position] else {
     panic!("expected the edited answer");
   };
-  assert!(matches!(second.records[1], CompactRecord::Reused(1)));
+  assert!(matches!(second.records[1], SnapshotRecord::Reused(1)));
   assert_eq!(assistant_text(&answer.events), ["Edited", " inline tail"]);
   connection
     .execute(
@@ -117,7 +115,7 @@ fn incremental_reader_detects_part_edits_and_type_changes_without_message_timest
   let changed = source
     .load_session_records_compact_exact("ses_current", true, &mut cache)
     .unwrap();
-  let CompactRecord::Changed(answer) = &changed.records[position] else {
+  let SnapshotRecord::Changed(answer) = &changed.records[position] else {
     panic!("part type is part of the snapshot fingerprint")
   };
   assert!(

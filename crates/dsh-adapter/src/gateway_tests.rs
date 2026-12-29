@@ -324,7 +324,9 @@ async fn timed_questions_require_native_claim_readiness_and_claim_end_retires_th
   // This business stream naturally ends when the answer settles; it must not
   // invalidate the physical Gateway generation or other Session controls.
   assert!(matches!(
-    execute(&adapter, Command::CancelTurn).await.unwrap(),
+    execute(&adapter, Command::CancelTurn { execution_id: None })
+      .await
+      .unwrap(),
     Reply::Acknowledged
   ));
   adapter.close().await.unwrap();
@@ -432,7 +434,9 @@ async fn timed_question_expiry_sends_native_timeout_once_and_retires_without_dis
   .await
   .unwrap();
   assert!(matches!(
-    execute(&adapter, Command::CancelTurn).await.unwrap(),
+    execute(&adapter, Command::CancelTurn { execution_id: None })
+      .await
+      .unwrap(),
     Reply::Acknowledged
   ));
   assert!(adapter.inner.state.lock().await.responding.is_empty());

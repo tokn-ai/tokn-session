@@ -7,11 +7,12 @@ use ratatui::{
   widgets::{Block, Borders, Paragraph},
 };
 
-use crate::session_control::{ControlKind, ControlTarget};
+use crate::session_control::ControlKind;
+use tokn_session_service::interaction::BoundAction;
 
 pub(super) struct Composer {
   kind: ControlKind,
-  target: ControlTarget,
+  target: BoundAction,
   text: String,
   cursor: usize,
 }
@@ -23,7 +24,7 @@ pub(super) enum ComposerAction {
 }
 
 impl Composer {
-  pub(super) fn new(kind: ControlKind, target: ControlTarget, text: String) -> Self {
+  pub(super) fn new(kind: ControlKind, target: BoundAction, text: String) -> Self {
     let cursor = text.len();
     Self {
       kind,
@@ -109,7 +110,7 @@ impl Composer {
     self.cursor + self.text[self.cursor..].chars().next().map_or(0, char::len_utf8)
   }
 
-  pub(super) fn submission(&self) -> (ControlTarget, String) {
+  pub(super) fn submission(&self) -> (BoundAction, String) {
     (self.target.clone(), self.text.clone())
   }
 
@@ -183,7 +184,9 @@ mod tests {
   fn editor_changes_multiline_unicode_without_changing_the_fence() {
     let mut composer = Composer::new(
       ControlKind::Edit,
-      ControlTarget::LastMessage("initial-user".into()),
+      BoundAction::Edit {
+        expected_message_id: "initial-user".into(),
+      },
       "original\né".into(),
     );
     assert!(matches!(
@@ -208,7 +211,7 @@ mod tests {
     ));
     let (target, text) = composer.submission();
     assert_eq!(text, "original\n🌱\nline");
-    assert!(matches!(target, ControlTarget::LastMessage(id) if id == "initial-user"));
+    assert!(matches!(target, BoundAction::Edit { expected_message_id: id } if id == "initial-user"));
     assert!(matches!(
       composer.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
       ComposerAction::Cancel

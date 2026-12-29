@@ -1,7 +1,9 @@
 # Shared session supervisor
 
-`interaction-core` owns live session orchestration. The per-user daemon composes it with `viewer-core`
-and the native adapters. Desktop and CLI clients can disconnect while runtimes,
+The [session service](session-architecture.md) routes explicit actions to
+`interaction-core`, which owns live session orchestration. The per-user
+daemon supplies host policy through `viewer-core` and native connections
+through the provider adapters. Desktop and CLI clients can disconnect while runtimes,
 session bindings, callbacks and turn state stay with the daemon. A foreground
 `tokn-viewer-api` can also compose an independent host. Historical readers and
 timeline delivery remain separate. Opening a session, checking control

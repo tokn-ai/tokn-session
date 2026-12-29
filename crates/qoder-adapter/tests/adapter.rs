@@ -275,7 +275,10 @@ async fn stop_cancels_pending_permission_and_waits_for_native_terminal_state() {
     !send.is_finished(),
     "Permission request cannot complete prompt admission"
   );
-  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   send.await.unwrap().unwrap();
   event(
     &mut events,
@@ -302,7 +305,10 @@ async fn stop_on_first_running_is_ordered_after_prompt_dispatch() {
     |kind| matches!(kind,RuntimeEventKind::State(state) if state.status==ExecutionState::Running),
   )
   .await;
-  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   send.await.unwrap().unwrap();
   event(
     &mut events,

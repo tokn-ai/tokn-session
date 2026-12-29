@@ -1,25 +1,23 @@
 //! A trusted local selection. The CLI opens the same reader and transaction
 //! stream as an indexed host, without starting an index or a background scan.
+use crate::{HistoryResolver, journal::History, reader::SessionReader};
 use crate::{
   reading::CommittedWindow,
-  server::Service,
+  server::HistoryServer,
   subscription::{Connection, SessionSubscription},
 };
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
-use tokn_session_client::AgentClient;
 use tokn_session_core::{AgentEvent, Provider, SessionHeader, SessionHistoryStatus};
 use tokn_session_engine::{Events, RecordEdit};
 use tokn_session_source::SourceEntry;
-pub use tokn_session_source::reader::managed_codex;
-pub mod codex;
-use tokn_session_source::{journal::History, reader::SessionReader};
+use tokn_session_source::catalog::SessionCatalog;
 
 #[derive(Clone)]
 pub struct LocalSession {
   entry: SourceEntry,
   root: PathBuf,
-  lookup: Option<managed_codex::Lookup>,
+  lookup: Option<HistoryResolver>,
 }
 
 impl LocalSession {
@@ -28,7 +26,7 @@ impl LocalSession {
   }
 
   pub fn resolve(provider: Provider, root: Option<PathBuf>, selector: &str) -> Result<Self, String> {
-    let header = AgentClient::resolve_session(provider, root.clone(), selector)?;
+    let header = SessionCatalog::resolve_session(provider, root.clone(), selector)?;
     Self::selected(provider, root, header)
   }
 
@@ -45,7 +43,7 @@ impl LocalSession {
     })
   }
 
-  pub fn with_codex_reader(mut self, lookup: managed_codex::Lookup) -> Self {
+  pub fn with_history_resolver(mut self, lookup: HistoryResolver) -> Self {
     self.lookup = Some(lookup);
     self
   }
@@ -56,6 +54,7 @@ impl LocalSession {
     let snapshot = SessionReader::open_report(self.entry, self.root, self.lookup.as_ref())?.snapshot;
     Ok(SessionReport {
       header: snapshot.entry.header,
+      history_source: snapshot.history_source,
       history_status: snapshot.history_status,
       history: snapshot.records,
     })
@@ -64,7 +63,7 @@ impl LocalSession {
   /// A single task owns the frame decoder through every commit. Slow
   /// terminals only retain the latest revision and the view being read.
   pub async fn follow(&self) -> Result<LocalFollow, String> {
-    let service = Service::selected(self.entry.clone(), self.root.clone(), self.lookup.clone())?;
+    let service = HistoryServer::selected(self.entry.clone(), self.root.clone(), self.lookup.clone())?;
     let mut subscription = SessionSubscription::follow(&Connection::Embedded(service.clone()), &self.entry.key).await?;
     let initial = subscription.next_window().await?;
     let (send, updates) = watch::channel(Ok(initial));
@@ -85,7 +84,7 @@ impl LocalSession {
 }
 
 pub struct LocalFollow {
-  service: Arc<Service>,
+  service: Arc<HistoryServer>,
   updates: watch::Receiver<Result<CommittedWindow, String>>,
 }
 
@@ -115,6 +114,7 @@ impl LocalFollow {
 /// views of the same journal and can be streamed without retaining the past.
 pub struct SessionReport {
   pub header: SessionHeader,
+  pub history_source: crate::model::HistorySource,
   pub history_status: SessionHistoryStatus,
   history: History,
 }
@@ -150,7 +150,7 @@ impl SessionReport {
         position += rows.len();
         for (row, _, bytes) in rows {
           transaction = transaction.apply(RecordEdit::Append, row.record, bytes)?;
-          if transaction.retained_bytes() > tokn_session_source::MAX_RETAINED_WINDOW_BYTES {
+          if transaction.retained_bytes() > crate::protocol::MAX_RETAINED_WINDOW_BYTES {
             return Err("A single report window exceeds the session memory budget".into());
           }
         }

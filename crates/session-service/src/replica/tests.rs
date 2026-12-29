@@ -16,7 +16,7 @@ fn update(snapshot: bool) -> Value {
     "subscription_id":"test", "session_key":"session", "level":"all", "generation":"g1",
     "revision":"1", "state_hash":"a".repeat(64),"snapshot":snapshot,
     "items":[], "groups":[], "removed_items":[],
-    "state":{"current_model":SessionModelState::unknown(),"history_status":"complete","total_events":2,
+    "state":{"current_model":SessionModelState::unknown(),"history_source":"storage","history_status":"complete","total_events":2,
       "is_running":false,"outstanding_questions":[]}
   });
   if snapshot {

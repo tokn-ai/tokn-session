@@ -5,11 +5,19 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokn_session_core::{Provider, SessionHeader};
-pub use tokn_session_source::{
-  MAX_CATALOG_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_NORMALIZED_RECORD_BYTES, MAX_RETAINED_WINDOW_BYTES, SourceEntry,
-  WindowSeek,
-};
+pub use tokn_session_source::{MAX_NORMALIZED_RECORD_BYTES, SourceEntry};
+pub const MAX_FRAME_BYTES: usize = MAX_NORMALIZED_RECORD_BYTES;
+/// Catalog clients currently retain the entire decoded response.
+pub const MAX_CATALOG_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Clients retain the selected window, including live appends.
+pub const MAX_RETAINED_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSeek {
+  Before(usize),
+  At(usize),
+}
 use crate::SourceRecord;
 
 pub const PROTOCOL_VERSION: u32 = 4;

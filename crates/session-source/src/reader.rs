@@ -1,97 +1,125 @@
-use std::{
-  path::PathBuf,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-  },
-  time::SystemTime,
-};
-
-use tokio_util::sync::CancellationToken;
-use tokn_session_core::{NormalizedRecord, Provider, SessionHeader, SessionHistoryStatus, SessionRef};
-use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionSource};
-
-use crate::{JsonlReader as FileState, RecordOperation, SessionContext, SourceRecord};
+//! A cursor decodes one physical source. It owns the checkpoint, never a
+//! journal, an engine revision or a client window. The caller stages each
+//! change and invalidates the checkpoint if committing it fails.
 use crate::{
-  SourceEntry,
-  journal::{CODEX_PAGE, History, SizedRecord, check_cancelled},
+  JsonlReader as FileState, SourceEntry, SourceRecord,
+  file_version::FileVersion,
+  native::{Change, HistoryHandle, NativeReader, RecordVisitor},
 };
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc};
+use tokio_util::sync::CancellationToken;
+use tokn_session_core::{NormalizedRecord, Provider, SessionHeader, SessionHistoryStatus, SessionRef, SnapshotRecord};
+use tokn_session_opencode::{OpenCodeCompactCache, OpenCodeSessionSource};
 
-mod codex_page;
-pub mod managed_codex;
-use codex_page::{CodexEnvelope, WindowPage};
-pub mod viewport;
-
-#[cfg(test)]
-mod tests;
-
-#[derive(Clone)]
-pub struct Snapshot {
-  native: NativePayloads,
-  pub generation: String,
-  pub revision: u64,
-  pub records: History,
-  pub entry: SourceEntry,
-  pub history_status: SessionHistoryStatus,
-  pub error: Option<String>,
-  /// Opaque generation-scoped anchor, not a count of omitted events.
-  pub event_base: usize,
-  pub has_earlier: bool,
+/// Requested suffix and soft limits for a long execution without prompts.
+/// The decoder may widen the range to preserve complete dependencies.
+#[derive(Clone, Copy)]
+pub struct PageTarget {
+  pub turns: usize,
+  pub decoded_bytes: u64,
+  pub records: u64,
 }
 
-/// The opening transaction moves its compact records directly to one local reader.
-pub type OpeningRows = Vec<(NormalizedRecord, usize)>;
-
-fn generation() -> String {
-  static COUNTER: AtomicU64 = AtomicU64::new(0);
-  format!(
-    "{}-{}-{}",
-    std::process::id(),
-    SystemTime::now()
-      .duration_since(SystemTime::UNIX_EPOCH)
-      .unwrap_or_default()
-      .as_nanos(),
-    COUNTER.fetch_add(1, Ordering::Relaxed)
-  )
+pub fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<(), String> {
+  if cancel.is_some_and(CancellationToken::is_cancelled) {
+    Err("Session snapshot read cancelled".into())
+  } else {
+    Ok(())
+  }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PresentationSource {
-  Provider,
-  Index,
+/// Physical bookmarks stay private to the source. The service stores and
+/// compares them without interpreting provider paths, positions or cursors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Boundary(Position);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Position {
+  File(tokn_session_codex::CodexHistoryBoundary),
+  Native(Option<String>, Option<[u8; 32]>),
 }
 
-/// Inspector can only address a native payload through a displayed event.
-/// A raw subscriber can also address the records with no events.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NativePayloads {
-  Disabled,
-  Records,
-  Inspector,
-}
-
-impl NativePayloads {
-  pub fn for_reader(enabled: bool, display_only: bool) -> Self {
-    match (enabled, display_only) {
-      (false, _) => Self::Disabled,
-      (true, false) => Self::Records,
-      (true, true) => Self::Inspector,
+impl Boundary {
+  pub fn is_start(&self) -> bool {
+    match &self.0 {
+      Position::File(position) => position.is_start(),
+      Position::Native(cursor, _) => cursor.is_none(),
+    }
+  }
+  pub fn page_limited(&self) -> bool {
+    match &self.0 {
+      Position::File(position) => position.page_limited(),
+      Position::Native(..) => true,
     }
   }
 }
 
-/// A normal open builds the live edge and backwards seek points. Reports
-/// spool the entire sequence so they can visit it once in source order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReadMode {
-  Window,
-  Report,
+/// A source may restart a page when it discovers an earlier dependency.
+/// Only publish the last successful begin and its complete sequence of rows.
+pub trait RecordSink {
+  fn needs_empty_native(&self) -> bool;
+  fn begin(&mut self, reference: &SessionRef, reset: bool) -> Result<(), String>;
+  fn push(&mut self, record: NormalizedRecord, source_bytes: usize) -> Result<(), String>;
+}
+
+struct FilePage<'a>(&'a mut dyn RecordSink);
+impl tokn_session_codex::CodexHistoryPage for FilePage<'_> {
+  fn needs_empty_native(&self) -> bool {
+    self.0.needs_empty_native()
+  }
+  fn begin(&mut self, reference: &SessionRef) -> Result<(), String> {
+    self.0.begin(reference, true)
+  }
+  fn push_record(&mut self, row: NormalizedRecord, bytes: usize) -> Result<(), String> {
+    self.0.push(row, bytes)
+  }
+}
+struct NativePage<'a> {
+  sink: &'a mut dyn RecordSink,
+  reference: &'a SessionRef,
+}
+impl RecordVisitor for NativePage<'_> {
+  fn begin(&mut self, reset: bool) -> Result<(), String> {
+    self.sink.begin(self.reference, reset)
+  }
+  fn record(&mut self, row: NormalizedRecord) -> Result<(), String> {
+    self.sink.push(row, 0)
+  }
+}
+
+/// Records before `first` are unchanged. Reused positions refer to the
+/// previous committed image. A replaced file requires a new generation.
+pub struct SnapshotUpdate {
+  pub reference: SessionRef,
+  pub header: SessionHeader,
+  pub records: Vec<SnapshotRecord>,
+  pub first: usize,
+  pub status: SessionHistoryStatus,
+  pub replaced: bool,
+}
+
+pub enum Update {
+  Unchanged,
+  /// The sink has received the complete range. An absent origin denotes
+  /// an opaque native cursor with an unknown preceding observation count.
+  Streamed {
+    reference: Box<SessionRef>,
+    status: SessionHistoryStatus,
+    reset: bool,
+    origin: Option<usize>,
+  },
+  Append {
+    records: Vec<SourceRecord>,
+    reset: bool,
+  },
+  Reconcile(Box<SnapshotUpdate>),
 }
 
 /// One decoder per open source. Only the SQLite variant allocates a
-/// normalization cache. Journal publication is shared by all variants.
+/// normalization cache. All variants produce normalized observations.
 enum Input {
-  ManagedCodex(Box<managed_codex::Live>),
+  Native(NativeReader),
   Codex(Box<tokn_session_codex::CodexHistoryReader>),
   Pi(Option<Box<FileState>>),
   Database {
@@ -102,9 +130,9 @@ enum Input {
 }
 
 impl Input {
-  fn new(entry: &SourceEntry, native: bool, mode: ReadMode) -> Self {
+  fn new(entry: &SourceEntry, native: bool, page: Option<PageTarget>) -> Self {
     match entry.provider {
-      Provider::Codex => Self::Codex(Box::new(if mode == ReadMode::Window {
+      Provider::Codex => Self::Codex(Box::new(if let Some(page) = page {
         tokn_session_codex::CodexHistoryReader::new_window_with_limits(
           entry.header.path.clone(),
           native,
@@ -115,9 +143,12 @@ impl Input {
             max_checkpoint_bytes: 32 * 1024 * 1024,
             ..Default::default()
           },
-          crate::journal::INITIAL_HISTORY_TURNS,
+          page.turns,
         )
-        .with_prompt_boundaries(CODEX_PAGE)
+        .with_prompt_boundaries(tokn_session_codex::CodexPageTarget {
+          decoded_bytes: page.decoded_bytes,
+          records: page.records,
+        })
         .with_scratch_reuse()
       } else {
         tokn_session_codex::CodexHistoryReader::new(
@@ -139,11 +170,9 @@ impl Input {
     }
   }
 
-  /// A decode can succeed before the journal rejects a transaction. Replay
-  /// from the last published snapshot on retry, never from a rejected cursor.
   fn invalidate(&mut self) {
     match self {
-      Self::ManagedCodex(reader) => reader.invalidate(),
+      Self::Native(reader) => reader.invalidate(),
       Self::Codex(reader) => reader.invalidate(),
       Self::Pi(file) => *file = None,
       Self::Database { cache, .. } => cache.invalidate(),
@@ -186,147 +215,154 @@ fn read_pi(
   Ok((update.records, reset || replaced))
 }
 
-pub struct SessionReader {
+pub struct SourceReader {
   input: Input,
-  #[cfg(test)]
-  database_reads: usize,
-  presentation: PresentationSource,
   root: PathBuf,
   version: Vec<Option<FileVersion>>,
-  paging: viewport::Bookmarks,
-  // Single-use transfer, never part of a snapshot. A subsequent publish
-  // invalidates the page before any subscriber can take stale rows.
-  opening_rows: OpeningRows,
-  cancel: Option<CancellationToken>,
-  pub snapshot: Snapshot,
+  native: bool,
+  opening: bool,
 }
 
-impl SessionReader {
-  #[cfg(test)]
-  pub fn new(entry: SourceEntry, native: bool, root: PathBuf) -> Result<Self, String> {
-    Self::open(
-      entry,
-      NativePayloads::for_reader(native, false),
-      root,
-      None,
-      ReadMode::Report,
-      PresentationSource::Provider,
-    )
-  }
-
-  pub fn open(
-    entry: SourceEntry,
-    payloads: NativePayloads,
+impl SourceReader {
+  pub fn new(
+    entry: &SourceEntry,
     root: PathBuf,
-    cancel: Option<CancellationToken>,
-    mode: ReadMode,
-    presentation: PresentationSource,
+    native: bool,
+    page: Option<PageTarget>,
+    handle: Option<HistoryHandle>,
   ) -> Result<Self, String> {
-    let native = payloads != NativePayloads::Disabled;
-    let input = Input::new(&entry, native, mode);
-    Self::with_input(entry, payloads, root, cancel, mode, presentation, input)
-  }
-
-  fn with_input(
-    entry: SourceEntry,
-    payloads: NativePayloads,
-    root: PathBuf,
-    cancel: Option<CancellationToken>,
-    mode: ReadMode,
-    presentation: PresentationSource,
-    input: Input,
-  ) -> Result<Self, String> {
-    check_cancelled(cancel.as_ref())?;
-    let mut reader = Self {
+    let recent_turns = page.map(|target| target.turns);
+    let input = if let Some(handle) = handle {
+      if handle.locator() != &entry.locator() {
+        return Err("Native history does not match the selected session".into());
+      }
+      Input::Native(NativeReader::new(handle, native, recent_turns))
+    } else {
+      Input::new(entry, native, page)
+    };
+    Ok(Self {
       input,
-      #[cfg(test)]
-      database_reads: 0,
-      presentation,
       root,
       version: Vec::new(),
-      paging: Default::default(),
-      opening_rows: OpeningRows::default(),
-      cancel,
-      snapshot: Snapshot {
-        native: payloads,
-        generation: generation(),
-        revision: 0,
-        records: History::new()?,
-        entry,
-        history_status: SessionHistoryStatus::Complete,
-        error: None,
-        event_base: 0,
-        has_earlier: false,
-      },
-    };
-    let _stage = crate::timing::stage("initial_read");
-    reader.initialize(mode)?;
-    Ok(reader)
+      native,
+      opening: true,
+    })
   }
 
-  pub fn poll(&mut self) -> Result<bool, String> {
-    check_cancelled(self.cancel.as_ref())?;
-    let result = self.poll_source();
-    check_cancelled(self.cancel.as_ref())?;
+  pub fn handle(&self) -> Option<&HistoryHandle> {
+    match &self.input {
+      Input::Native(reader) => Some(reader.handle()),
+      _ => None,
+    }
+  }
+
+  pub fn invalidate(&mut self) {
+    self.input.invalidate();
+    self.opening = true;
+  }
+
+  pub fn poll(
+    &mut self,
+    entry: &SourceEntry,
+    force: bool,
+    cancel: Option<&CancellationToken>,
+    sink: &mut dyn RecordSink,
+  ) -> Result<Update, String> {
+    check_cancelled(cancel)?;
+    let result = self.read(entry, force, cancel, sink);
+    if result.is_err() {
+      self.invalidate()
+    } else {
+      self.opening = false;
+    }
     result
   }
 
-  pub fn take_opening_rows(&mut self) -> OpeningRows {
-    std::mem::take(&mut self.opening_rows)
-  }
-
-  fn poll_source(&mut self) -> Result<bool, String> {
-    // Codex checks its linked segments against the reader's own lineage
-    // guard. Other providers share the dependency version check.
-    let entry = &self.snapshot.entry;
-    let version = if matches!(self.input, Input::Codex(_) | Input::ManagedCodex(_)) {
-      Vec::new()
-    } else {
-      let version = crate::file_version::session_versions(entry, &self.root)?;
-      if version == self.version && self.snapshot.error.is_none() {
-        return Ok(false);
+  fn read(
+    &mut self,
+    entry: &SourceEntry,
+    force: bool,
+    cancel: Option<&CancellationToken>,
+    sink: &mut dyn RecordSink,
+  ) -> Result<Update, String> {
+    match &mut self.input {
+      Input::Native(reader) => {
+        let reference = entry.header.clone().into_reference(None, 0);
+        let mut page = NativePage {
+          reference: &reference,
+          sink,
+        };
+        let reset = match reader.poll(cancel, &mut page)? {
+          Change::Unchanged => return Ok(Update::Unchanged),
+          Change::Append => false,
+          Change::Reset => true,
+        };
+        return Ok(Update::Streamed {
+          reference: Box::new(reference),
+          status: SessionHistoryStatus::Complete,
+          reset,
+          origin: reader
+            .cursor()
+            .and_then(|cursor| cursor.earlier())
+            .is_none()
+            .then_some(0),
+        });
       }
-      version
-    };
-    self.read_version(version)
-  }
-
-  fn read_version(&mut self, version: Vec<Option<FileVersion>>) -> Result<bool, String> {
-    let entry = &self.snapshot.entry;
-    let native = self.snapshot.native != NativePayloads::Disabled;
-    let result = match &mut self.input {
-      Input::ManagedCodex(reader) => reader.poll(&mut self.snapshot, self.cancel.as_ref()),
       Input::Codex(reader) => {
         let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
-        let Some(update) = reader.poll(&source)? else {
-          return Ok(false);
+        let mut update = if self.opening {
+          reader.open_into(&source, &mut FilePage(sink))?
+        } else {
+          let Some(mut update) = reader.poll(&source)? else {
+            return Ok(Update::Unchanged);
+          };
+          sink.begin(&update.reference, update.reset)?;
+          for record in std::mem::take(&mut update.records) {
+            sink.push(record, 0)?;
+          }
+          update
         };
-        self.commit_codex_history(update)
+        // Compressed siblings share the selected logical identity.
+        update.reference.path = entry.header.path.clone();
+        let origin =
+          usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?;
+        return Ok(Update::Streamed {
+          reference: Box::new(update.reference),
+          status: update.history_status,
+          reset: update.reset,
+          origin: Some(origin),
+        });
       }
+      _ => {}
+    }
+    let version = crate::file_version::session_versions(entry, &self.root)?;
+    if !force && !self.opening && version == self.version {
+      return Ok(Update::Unchanged);
+    }
+    #[cfg(unix)]
+    let replaced = self.version.first().and_then(Option::as_ref).map(|v| v.identity)
+      != version.first().and_then(Option::as_ref).map(|v| v.identity);
+    #[cfg(not(unix))]
+    let replaced = false;
+    let result = match &mut self.input {
       Input::Pi(file) => {
-        let (records, reset) = read_pi(file, entry, &self.root, native, &self.version, &version)?;
-        self.commit_pi(records, reset, version)
+        let (records, reset) = read_pi(file, entry, &self.root, self.native, &self.version, &version)?;
+        Update::Append { records, reset }
       }
       Input::Database { source, cache } => {
-        #[cfg(test)]
-        {
-          self.database_reads += 1;
-        }
-        let loaded = {
-          let _read = crate::timing::stage("database_read");
-          source.load_session_records_compact_exact(&entry.header.id, native, cache)?
-        };
-        self.reconcile(
-          loaded.reference,
-          loaded.header,
-          loaded.records,
-          version,
-          0,
-          SessionHistoryStatus::Complete,
-        )
+        let _stage = crate::timing::stage("database_read");
+        let loaded = source.load_session_records_compact_exact(&entry.header.id, self.native, cache)?;
+        Update::Reconcile(Box::new(SnapshotUpdate {
+          reference: loaded.reference,
+          header: loaded.header,
+          records: loaded.records,
+          first: 0,
+          status: SessionHistoryStatus::Complete,
+          replaced,
+        }))
       }
       Input::Transcript(cursor) => {
-        let update = crate::transcript::Transcript::read(entry, &self.root, native, &version, cursor.take())?;
+        let update = crate::transcript::Transcript::read(entry, &self.root, self.native, &version, cursor.take())?;
         *cursor = update.next;
         let loaded = update.batch;
         let mut header = entry.header.clone();
@@ -334,240 +370,70 @@ impl SessionReader {
         header.preview = loaded.reference.preview.clone();
         header.cwd = loaded.reference.cwd.clone();
         header.parent_session_id = loaded.reference.parent_session_id.clone();
-        self.reconcile(
-          loaded.reference,
+        Update::Reconcile(Box::new(SnapshotUpdate {
+          reference: loaded.reference,
           header,
-          loaded
+          records: loaded
             .records
             .into_iter()
-            .map(|record| CompactRecord::Changed(Arc::new(record)))
+            .map(|record| SnapshotRecord::Changed(Arc::new(record)))
             .collect(),
-          version,
-          update.first,
-          loaded.history_status,
-        )
+          first: update.first,
+          status: loaded.history_status,
+          replaced,
+        }))
       }
+      _ => unreachable!(),
     };
-    if result.is_err() {
-      self.input.invalidate();
-    }
-    result
-  }
-
-  fn commit_pi(
-    &mut self,
-    records: Vec<SourceRecord>,
-    reset: bool,
-    version: Vec<Option<FileVersion>>,
-  ) -> Result<bool, String> {
-    if records
-      .iter()
-      .any(|record| record.session.session_id != self.snapshot.entry.header.id)
-    {
-      return Err("Session identity changed. Refresh the session list.".into());
-    }
-    if records.is_empty() && !reset {
-      self.version = version;
-      return Ok(false);
-    }
-    self.commit_records(&records, reset)?;
-    if self.presentation == PresentationSource::Provider
-      && let Some(last) = records.last()
-    {
-      self.snapshot.entry.header.title.clone_from(&last.session.title);
-    }
     self.version = version;
-    self.snapshot.revision += 1;
-    self.snapshot.error = None;
-    Ok(true)
+    Ok(result)
   }
 
-  fn commit_records(&mut self, records: &[SourceRecord], reset: bool) -> Result<(), String> {
-    let mut history = if reset {
-      History::new()?
-    } else {
-      self.snapshot.records.clone()
-    };
-    history.append_cancellable(records, self.cancel.as_ref())?;
-    self.snapshot.records = history;
-    if reset {
-      self.snapshot.generation = generation();
+  pub fn boundary(&self) -> Option<Boundary> {
+    match &self.input {
+      Input::Native(reader) => reader
+        .cursor()
+        .map(|cursor| Boundary(Position::Native(cursor.earlier().map(str::to_owned), None))),
+      Input::Codex(reader) => reader.window_boundary().map(|p| Boundary(Position::File(p))),
+      _ => None,
     }
-    Ok(())
   }
 
-  /// The reader is still private. A failed decode, journal write or final
-  /// validation drops the whole reader, including the unpublished page.
-  fn initialize(&mut self, mode: ReadMode) -> Result<(), String> {
-    let Input::Codex(reader) = &mut self.input else {
-      self.poll()?;
-      return Ok(());
-    };
-    let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
-    let (update, history) = if mode == ReadMode::Window {
-      let mut page = WindowPage::new(&self.snapshot, self.cancel.as_ref(), OpeningRows::new());
-      let update = reader.open_into(&source, &mut page)?;
-      let (history, rows) = page.commit()?;
-      self.opening_rows = rows;
-      (update, history)
-    } else {
-      let mut page = WindowPage::new(&self.snapshot, self.cancel.as_ref(), ());
-      let update = reader.open_into(&source, &mut page)?;
-      (update, page.commit()?.0)
-    };
-    let base = usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?;
-    self.snapshot.records = history;
-    self.snapshot.event_base = base;
-    self.snapshot.has_earlier = base > 0;
-    self.snapshot.history_status = update.history_status;
-    self.publish_codex(update.reference);
-    Ok(())
-  }
-
-  fn commit_codex_history(&mut self, mut update: tokn_session_codex::CodexHistoryUpdate) -> Result<bool, String> {
-    if update.reference.id != self.snapshot.entry.header.id {
-      return Err("Session identity changed. Refresh the session list.".into());
-    }
-    // The provider may resolve a selected plain path to a compressed sibling.
-    // Keep the selected source identity on the wire across that transition.
-    update.reference.path = self.snapshot.entry.header.path.clone();
-    let envelope = CodexEnvelope::new(&update.reference, self.snapshot.native);
-    let records = update
-      .records
-      .into_iter()
-      .map(|row| envelope.wrap(row))
-      .collect::<Vec<_>>();
-    let base = if update.reset {
-      usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?
-    } else {
-      self.snapshot.event_base
-    };
-    self.commit_records(&records, update.reset)?;
-    self.opening_rows = OpeningRows::default();
-    self.snapshot.event_base = base;
-    self.snapshot.has_earlier = update.source_start.is_some_and(|start| start > 0);
-    if update.reset {
-      self
-        .snapshot
-        .records
-        .model_baseline
-        .clone_from(&update.reference.model_baseline);
-    }
-    self.snapshot.history_status = update.history_status;
-    self.publish_codex(update.reference);
-    Ok(true)
-  }
-
-  fn publish_codex(&mut self, reference: SessionRef) {
-    if self.presentation == PresentationSource::Provider {
-      self.snapshot.entry.header.title = reference.title;
-      self.snapshot.entry.header.preview = reference.preview;
-    }
-    self.snapshot.entry.header.cwd = reference.cwd;
-    self.snapshot.entry.header.parent_session_id = reference.parent_session_id;
-    self.snapshot.revision += 1;
-    self.snapshot.error = None;
-  }
-
-  fn reconcile(
+  pub fn read_before(
     &mut self,
-    reference: SessionRef,
-    mut header: SessionHeader,
-    records: Vec<CompactRecord>,
-    version: Vec<Option<FileVersion>>,
-    first: usize,
-    status: SessionHistoryStatus,
-  ) -> Result<bool, String> {
-    let _stage = crate::timing::stage("reconcile");
-    let original_len = self.snapshot.records.len();
-    if first > original_len {
-      return Err("Missing committed transcript prefix".into());
-    }
-    let total = first + records.len();
-    let mut prefix = first;
-    for (position, record) in (first..original_len).zip(&records) {
-      let unchanged = match record {
-        CompactRecord::Reused(previous) => *previous == position,
-        CompactRecord::Changed(record) => self.snapshot.records.matches(position, record)?,
-      };
-      if !unchanged {
-        break;
-      }
-      prefix += 1;
-    }
-    #[cfg(unix)]
-    let replaced = self.version.first().and_then(Option::as_ref).map(|v| v.identity)
-      != version.first().and_then(Option::as_ref).map(|v| v.identity);
-    #[cfg(not(unix))]
-    let replaced = false;
-    let edited = prefix < original_len;
-    let mut reset = replaced || total < original_len || status != self.snapshot.history_status;
-    if self.presentation == PresentationSource::Index {
-      header.title.clone_from(&self.snapshot.entry.header.title);
-      header.preview.clone_from(&self.snapshot.entry.header.preview);
-    }
-    let header_changed = header != self.snapshot.entry.header;
-    let changed = reset || edited || total != original_len || header_changed || self.snapshot.error.is_some();
-    if !changed {
-      self.version = version;
-      return Ok(false);
-    }
-    let context = SessionContext::from_session_ref(self.snapshot.entry.provider, &reference);
-    let envelope = |record| SourceRecord {
-      path: reference.path.clone(),
-      topic: format!("{}.{}", context.provider.as_str(), context.session_id),
-      session: context.clone(),
-      operation: RecordOperation::Upsert,
-      record,
-    };
-    let mut staged = self.snapshot.records.clone();
-    if edited && !reset {
-      for (position, record) in (first..original_len).zip(&records).skip(prefix - first) {
-        check_cancelled(self.cancel.as_ref())?;
-        let compatible = match record {
-          CompactRecord::Reused(old) => *old == position,
-          CompactRecord::Changed(row) => {
-            staged.matches(position, row)?
-              || staged.replace(position, &envelope(row.as_ref().clone()), self.snapshot.revision + 1)?
-          }
-        };
-        if !compatible {
-          reset = true;
-          break;
+    entry: &SourceEntry,
+    before: &Boundary,
+    prompts: usize,
+    turns: usize,
+    cancel: Option<&CancellationToken>,
+    sink: &mut dyn RecordSink,
+  ) -> Result<Boundary, String> {
+    check_cancelled(cancel)?;
+    match (&mut self.input, &before.0) {
+      (Input::Native(reader), Position::Native(Some(token), _)) => {
+        let cursor = reader.cursor().ok_or("Native history requires a fresh baseline")?;
+        sink.begin(&entry.header.clone().into_reference(None, 0), true)?;
+        let (next, digest) = cursor.previous(token, prompts, cancel, &mut |row| sink.push(row, 0))?;
+        check_cancelled(cancel)?;
+        if next.as_ref() == Some(token) {
+          return Err("Native history returned the same page cursor".into());
         }
+        Ok(Boundary(Position::Native(next, Some(digest))))
       }
-    }
-    if reset {
-      staged = History::new()?;
-      // Structural edits require a new generation. Stream the sealed prefix
-      // from the committed journal without retaining it or decoding the file.
-      for index in 0..first {
-        check_cancelled(self.cancel.as_ref())?;
-        let record = self.snapshot.records.read(index)?.0;
-        staged.append_cancellable(&[record], self.cancel.as_ref())?;
+      (Input::Codex(reader), Position::File(position)) => {
+        let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
+        let boundary = reader.read_before_into(&source, *position, prompts, turns, &mut FilePage(sink))?;
+        Ok(Boundary(Position::File(boundary)))
       }
+      _ => Err("History source changed while paging".into()),
     }
-    let start = if reset { 0 } else { original_len - first };
-    let mut additions = Vec::with_capacity(records.len() - start);
-    for record in records.into_iter().skip(start) {
-      let normalized = match record {
-        CompactRecord::Reused(previous) => self.snapshot.records.read(previous)?.0.record,
-        CompactRecord::Changed(record) => Arc::unwrap_or_clone(record),
-      };
-      additions.push(envelope(normalized));
+  }
+
+  /// Physical work, independent of the number of logical items rendered.
+  pub fn rows_parsed(&self) -> Option<u64> {
+    match &self.input {
+      Input::Codex(reader) => Some(reader.stats().rows_parsed),
+      _ => None,
     }
-    staged.append_cancellable(&additions, self.cancel.as_ref())?;
-    if reset {
-      self.snapshot.generation = generation();
-    }
-    self.snapshot.records = staged;
-    self.snapshot.entry.header = header;
-    self.snapshot.history_status = status;
-    self.snapshot.revision += 1;
-    self.snapshot.error = None;
-    self.version = version;
-    Ok(true)
   }
 }
-
-pub use crate::file_version::{FileVersion, versions};

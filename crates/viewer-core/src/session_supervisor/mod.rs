@@ -4,20 +4,21 @@ mod controls;
 mod resolution;
 mod rpc;
 
+#[cfg(test)]
+use crate::input::InputTarget;
 use crate::{
   images::ResolvedImage,
-  input::{self, Admission, DeliveryError, InputTarget},
+  input::{self, Admission, DeliveryError},
   managed_sessions::ManagedSessions,
   model::{SubmitSessionInputRequest, ViewerProvider},
   rpc_runtime::RpcRuntimeManager,
   session_ownership::{SessionLease, SessionOwnership},
 };
-use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::OwnedMutexGuard;
-pub use tokn_interaction_core::session_supervisor::SessionTransport;
-use tokn_interaction_core::session_supervisor::{SessionCoordinator, SessionIdentity, SessionRouteHost};
+pub(crate) use tokn_interaction_core::session_supervisor::SessionTransport;
+use tokn_interaction_core::session_supervisor::{SessionCoordinator, SessionRouteHost};
 use tokn_interaction_core::{DeliveryMode, InteractionService, Provider};
 
 pub(crate) type CreationManagerSlot = OnceLock<Result<tokn_interaction_core::creation::CreationManager, String>>;
@@ -30,89 +31,9 @@ pub(crate) fn rpc_message_delivery(provider: Provider) -> DeliveryMode {
   }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionControlRequest {
-  pub session_key: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SetSessionControlRequest {
-  pub request_id: String,
-  pub session_key: String,
-  pub transport: SessionTransport,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CancelSessionTurnRequest {
-  pub request_id: String,
-  pub session_key: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SessionControlStatus {
-  pub session_key: String,
-  pub provider: ViewerProvider,
-  pub transport: SessionTransport,
-  pub can_select: bool,
-  pub can_cancel: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub is_running: Option<bool>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub live_output: Option<crate::live_output::SessionLiveOutput>,
-  pub available: bool,
-  pub message: String,
-  pub runtime_id: Option<String>,
-  pub instance_id: Option<String>,
-}
-
-/// Constructed only from a freshly verified host catalog/header, never client
-/// launch paths or native identities. Inspection does not activate this target.
-pub(crate) struct VerifiedSession {
-  pub session_key: String,
-  pub input: InputTarget,
-  pub cwd: PathBuf,
-}
-
-impl VerifiedSession {
-  pub(crate) fn provider(&self) -> Result<Provider, String> {
-    match self.input.provider {
-      ViewerProvider::Codex => Ok(Provider::Codex),
-      ViewerProvider::Pi => Ok(Provider::Pi),
-      ViewerProvider::OpenCode => Ok(Provider::OpenCode),
-      ViewerProvider::ZCode => Ok(Provider::ZCode),
-      ViewerProvider::Qoder => Ok(Provider::Qoder),
-      ViewerProvider::Grok => Ok(Provider::Grok),
-      ViewerProvider::Dsh => Ok(Provider::Dsh),
-      _ => Err("This provider has no live RPC adapter".into()),
-    }
-  }
-
-  fn core_identity(&self) -> Result<SessionIdentity, String> {
-    Ok(SessionIdentity {
-      scope: self.identity(),
-      provider: self.provider()?,
-      native_id: self.input.session_id.clone(),
-    })
-  }
-
-  fn runtime_descriptor(&self) -> Result<tokn_interaction_core::runtime_plan::VerifiedSessionDescriptor, String> {
-    tokn_interaction_core::runtime_plan::VerifiedSessionDescriptor::from_verified_history(
-      self.provider()?,
-      tokn_interaction_core::runtime::NativeSessionDescriptor {
-        native_id: self.input.session_id.clone(),
-        working_directory: self.cwd.clone(),
-        history_path: Some(self.input.session_file.clone()),
-      },
-    )
-  }
-
-  fn identity(&self) -> String {
-    serde_json::json!([self.input.provider.as_str(), self.input.session_id]).to_string()
-  }
-}
+pub(crate) use tokn_session_service::interaction::{
+  CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SetSessionControlRequest, VerifiedSession,
+};
 
 /// One session entry point for all frontends. Pi's workflow driver is exclusive;
 /// its private actor is not exposed alongside a competing generic adapter.
@@ -207,7 +128,7 @@ impl SessionSupervisor {
         target.core_identity()?,
         request.request_id.clone(),
         request.transport,
-        broker.0.clone(),
+        broker.clone(),
         target.input.identity(),
         Arc::new(ViewerRouteHost {
           controls: self.controls.clone(),
@@ -357,31 +278,6 @@ impl SessionSupervisor {
     self.runtimes.shutdown().await;
     self.managed.shutdown().await;
     self.coordinator.shutdown().await;
-  }
-}
-
-pub(crate) fn input_response(
-  request_id: String,
-  result: Result<Admission, DeliveryError>,
-) -> crate::model::SubmitSessionInputResponse {
-  use crate::model::{InputDeliveryStatus, SubmitSessionInputResponse};
-  match result {
-    Ok(_) => SubmitSessionInputResponse {
-      request_id,
-      status: InputDeliveryStatus::Accepted,
-      message: "Agent accepted the request.".into(),
-      model_result: None,
-    },
-    Err(error) => SubmitSessionInputResponse {
-      request_id,
-      status: if error.may_have_been_sent {
-        InputDeliveryStatus::Unknown
-      } else {
-        InputDeliveryStatus::NotSent
-      },
-      message: error.message,
-      model_result: error.model_result,
-    },
   }
 }
 

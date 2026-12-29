@@ -1,6 +1,6 @@
 //! SQLite-only queries used to admit and locate on-demand snapshots.
 use std::path::{Path, PathBuf};
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 use tokn_session_core::SessionHeader;
 use tokn_session_index::{IndexedSession, SessionIndex, SessionKey, SourceKey};
 use tokn_session_source::{SourceEntry, identity::SessionLocator};

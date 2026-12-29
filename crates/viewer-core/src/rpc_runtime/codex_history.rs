@@ -1,9 +1,13 @@
 //! Bridge the embedded history reader to the exact Codex actor that owns
 //! this indexed session. Neither the reader nor its watches own the actor.
 use super::*;
+use crate::codex_history::{Read, Reply, Request};
 use crate::model::{SessionLocator, ViewerProvider, decode_session_key, encode_session_key};
-use tokn_session_service::local::codex::{Read, Reply, Request};
-use tokn_session_source::reader::managed_codex::{Batch, Lookup, Thread, ThreadTurnsPage};
+use tokn_session_service::HistoryResolver;
+use tokn_session_source::{
+  codex::{self, Batch, Thread, ThreadTurnsPage},
+  native::HistoryHandle,
+};
 
 impl RpcRuntimeManager {
   pub(crate) fn codex_sources(&self) -> Vec<(SessionLocator, tokn_codex_adapter::ThreadHistory)> {
@@ -20,19 +24,19 @@ impl RpcRuntimeManager {
       .collect()
   }
 
-  pub(crate) fn codex_lookup(&self) -> Lookup {
+  pub(crate) fn history_resolver(&self) -> HistoryResolver {
     let host = Arc::downgrade(&self.0);
-    Arc::new(move |entry| {
-      Ok(
-        host
-          .upgrade()
-          .and_then(|inner| Self(inner).managed_codex_source(&entry.locator())),
-      )
+    Arc::new(move |locator| match host.upgrade() {
+      Some(inner) => Self(inner).native_history(locator),
+      None => Ok(None),
     })
   }
 
-  pub(crate) fn managed_codex_source(&self, locator: &SessionLocator) -> Option<Arc<dyn Thread>> {
-    Some(Arc::new(self.native_thread(locator)?))
+  pub(crate) fn native_history(&self, locator: &SessionLocator) -> Result<Option<HistoryHandle>, String> {
+    self
+      .native_thread(locator)
+      .map(|thread| codex::history(locator.clone(), Arc::new(thread)))
+      .transpose()
   }
 
   fn native_thread(&self, locator: &SessionLocator) -> Option<NativeThread> {

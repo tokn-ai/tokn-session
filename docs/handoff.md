@@ -4,33 +4,30 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Viewer and session engine
 
-The [shared daemon design proposal](session-architecture.md) separates
-history access, permitted actions and process ownership. The implementation
-below still requires a verified Codex binding for native history.
+Tokn is a [peer client of shared provider daemons](session-architecture.md).
+Build matching clients and hosts. Viewer protocol 8 and SDK protocol 40
+include `history_source`, observed cancellation targets and native question
+targets. The local snapshot protocol remains at 4.
 
-Build the host and clients together. Snapshot protocol 4, Viewer protocol 7
-and SDK protocol 39 use generation-scoped reading windows. The old row
-page and expanding follow commands have been removed.
-
-1. [Source](../crates/session-source/README.md) owns directory and session
-   watchers, provider checkpoints, temporary journals and bounded page seeks.
+1. [Source](../crates/session-source/README.md) owns `SessionCatalog`, physical
+   reads, normalization, provider checkpoints and watches. A `NativeHistory`
+   handle is passive and scoped to one verified locator and stream.
 2. [Engine](../crates/session-engine/README.md) commits `NormalizedRecord`
-   transactions into immutable `SessionState` revisions. `AgentEvent` remains
-   the individual observation for inspection and export.
-3. [Service](../crates/session-service/README.md) owns selection, window
-   navigation, revision checks, subscription leases and publishing.
-4. `viewer-core` runs the index scheduler, provides timeline projections
-   and handles resources, input and runtime state. The React
-   [replica](../apps/viewer/src/lib/sessionReplica.ts) applies complete
-   revisions. Expanded work resolves its members from the same item map.
-5. The [SDK](../crates/sdk/README.md) uses `Session::read_window` and
-   `Session::follow`. A Steps feed can expand activity groups and fetch
-   display details or inspect source records individually.
-   The CLI uses `LocalSession::follow` for interactive
-   reading and `LocalSession::report` for complete output. `AgentClient`
-   selects headers without materializing conversation bodies. For an
-   isolated cross-client test run `cargo test -p tokn-session-cli --test session_feed`.
-   Set `TOKN_TEST_DESKTOP` to the packaged executable to run its daemon instead.
+   edits to immutable `SessionState` revisions. It derives items, prompt
+   dependencies, activity, question state and transient output without I/O.
+3. [Service](../crates/session-service/README.md) owns generation-scoped
+   journals, windows, inspection, follows and publication. `SessionService`
+   accepts a projector and an interaction host independently. Explicit input,
+   control and callback operations use the verified binding and broker.
+   Admission receipts never add observations.
+4. `viewer-core` supplies presentation, index scheduling, access policy and
+   runtime drivers. The interaction coordinator manages bindings and
+   process lifetime. Provider adapters own native connections.
+5. The [SDK](../crates/sdk/README.md) exposes `Session::read_window` and
+   `Session::follow` alongside actions on the same key. The CLI embeds
+   `LocalSession::follow` or `LocalSession::report`. Run
+   `cargo test -p tokn-session-cli --test session_feed` for a cross-client
+   check. Set `TOKN_TEST_DESKTOP` to test the packaged daemon.
 
 The shared live follower continues while clients read older turns. Only
 retained windows pin records. Use [the local reader probe](viewer-session-updates.md#local-opening-diagnostics)
@@ -53,7 +50,8 @@ resume a thread. The offline SDK fixture
 covers streaming, CLI export, close, reattachment and paging.
 On Unix, `bun scripts/test-codex-daemon.ts` checks the shared daemon with
 a real CLI, local plugin, MCP server, reviewer role and loopback model.
-It exercises two native clients and both SDK message delivery modes.
+It also opens an external writer's active thread with no Tokn runtime,
+retries a queued follow-up and checks the original subscription.
 
 ## Current Status
 

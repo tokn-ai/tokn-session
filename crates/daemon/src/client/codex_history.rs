@@ -3,10 +3,12 @@
 use super::*;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::{runtime::Handle, sync::watch};
-use tokn_session_service::local::{
-  codex::{Read, Reply, Request as HistoryRequest, encode_session_key},
-  managed_codex::{Batch, Lookup, Thread, ThreadTurnsPage},
+use tokn_session_service::HistoryResolver;
+use tokn_session_source::{
+  codex::{self, Batch, Thread, ThreadTurnsPage},
+  identity::encode_session_key,
 };
+use tokn_viewer_core::codex_history::{Read, Reply, Request as HistoryRequest};
 
 struct Host {
   client: DaemonClient,
@@ -36,10 +38,13 @@ struct RemoteThread {
 
 impl DaemonClient {
   /// Install on a single local selection. Polls check ownership even while
-  /// the local file is unchanged. An older daemon has no history route.
-  pub fn codex_reader(runtime: Handle) -> Lookup {
+  /// the local file is unchanged.
+  pub fn history_resolver(runtime: Handle) -> HistoryResolver {
     let previous: Mutex<Weak<RemoteThread>> = Mutex::default();
-    Arc::new(move |entry| {
+    Arc::new(move |locator| {
+      if locator.provider != tokn_viewer_core::model::ViewerProvider::Codex {
+        return Ok(None);
+      }
       // Re-read the private registration when a daemon starts or restarts
       // during a terminal follow. Each connection verifies its own endpoint.
       let Some(endpoint) = read_from(&SessionPaths::discover()?)? else {
@@ -48,10 +53,20 @@ impl DaemonClient {
       let host = Host {
         client: DaemonClient::new(endpoint),
         runtime: runtime.clone(),
-        session_key: encode_session_key(&entry.locator())?,
+        session_key: encode_session_key(locator)?,
       };
       let (stream, revision) = match host.read(Read::Owner) {
-        Ok(Reply::Unowned) | Err(DaemonError::Rejected { status: 404, .. } | DaemonError::Unavailable(_)) => {
+        Ok(Reply::Unowned) => return Ok(None),
+        // Stale registrations must not prevent an offline open. Once this
+        // reader has selected a native stream, a connection error cannot
+        // authorize a switch to a different history generation.
+        Err(DaemonError::Unavailable(_))
+          if previous
+            .lock()
+            .map_err(|_| "Codex reader lock poisoned")?
+            .strong_count()
+            == 0 =>
+        {
           return Ok(None);
         }
         Ok(Reply::Owner { stream, revision }) => (stream, revision),
@@ -68,7 +83,7 @@ impl DaemonClient {
           *last = revision;
           changed
         });
-        return Ok(Some(thread));
+        return codex::history(locator.clone(), thread).map(Some);
       }
       let thread = Arc::new(RemoteThread {
         host,
@@ -76,7 +91,7 @@ impl DaemonClient {
         revision: watch::channel(revision).0,
       });
       *previous = Arc::downgrade(&thread);
-      Ok(Some(thread))
+      codex::history(locator.clone(), thread).map(Some)
     })
   }
 }

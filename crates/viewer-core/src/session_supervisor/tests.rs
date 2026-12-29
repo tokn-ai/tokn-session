@@ -85,14 +85,6 @@ fn newer_transport_storage_is_preserved() {
   assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
 }
 
-#[test]
-fn uncertainty_remains_distinct_from_rejection() {
-  let response = input_response("one".into(), Err(DeliveryError::uncertain("pipe closed after write")));
-  assert_eq!(response.status, crate::model::InputDeliveryStatus::Unknown);
-  let response = input_response("two".into(), Err(DeliveryError::not_sent("owner changed")));
-  assert_eq!(response.status, crate::model::InputDeliveryStatus::NotSent);
-}
-
 #[tokio::test]
 async fn transport_retries_cannot_undo_a_newer_choice_or_bypass_another_owner() {
   let directory = tempfile::tempdir().unwrap();
@@ -152,7 +144,7 @@ async fn transport_transition_excludes_both_message_and_control_admission() {
     session_file: "/history.jsonl".into(),
   };
   let broker = input::InputBroker::default();
-  let transition = broker.begin_transition(&target).unwrap();
+  let transition = broker.begin_transition(&target.identity()).unwrap();
   let request = SubmitSessionInputRequest {
     delivery: None,
     request_id: uuid::Uuid::new_v4().to_string(),
@@ -164,7 +156,7 @@ async fn transport_transition_excludes_both_message_and_control_admission() {
   };
   assert_eq!(
     broker
-      .submit_custom(&target, request.clone(), async {
+      .submit_custom(&target.identity(), request.clone(), async {
         panic!("message entered a switching transport")
       })
       .await
@@ -178,7 +170,7 @@ async fn transport_transition_excludes_both_message_and_control_admission() {
   };
   assert_eq!(
     broker
-      .submit_control(&target, control.clone(), async {
+      .submit_control(&target.identity(), control.clone(), async {
         panic!("control entered after the idle check")
       })
       .await
@@ -188,7 +180,7 @@ async fn transport_transition_excludes_both_message_and_control_admission() {
   drop(transition);
   assert_eq!(
     broker
-      .submit_control(&target, control, async { Ok(Admission::Accepted) })
+      .submit_control(&target.identity(), control, async { Ok(Admission::Accepted) })
       .await
       .status,
     crate::model::InputDeliveryStatus::Accepted

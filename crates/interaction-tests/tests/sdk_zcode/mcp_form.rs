@@ -226,7 +226,10 @@ async fn sdk_answers_zcode_mcp_forms_in_the_exact_session() -> TestResult {
 
   let stopped_form = open_form(&session, &model, &trace, 9, STOP).await?;
   assert_eq!(
-    session.cancel_turn(Uuid::new_v4()).await?.status,
+    session
+      .cancel_turn(Uuid::new_v4(), &session.control_status().await?)
+      .await?
+      .status,
     InputDeliveryStatus::Accepted
   );
   // A pinned native probe observed form callbacks reannounced with new

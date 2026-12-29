@@ -1326,7 +1326,11 @@ async fn zcode_suspended_recovery_requires_confirmed_activation_and_restores_onl
   assert!(runtime.pending_app_tool_calls(selected).await.is_err());
   assert!(
     runtime
-      .execute_binding(selected, uuid::Uuid::new_v4().to_string(), Command::CancelTurn)
+      .execute_binding(
+        selected,
+        uuid::Uuid::new_v4().to_string(),
+        Command::CancelTurn { execution_id: None }
+      )
       .await
       .is_err()
   );
@@ -1405,7 +1409,7 @@ async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
   );
   assert!(matches!(
     runtime
-      .execute_binding(&binding, request_id(), Command::CancelTurn)
+      .execute_binding(&binding, request_id(), Command::CancelTurn { execution_id: None })
       .await
       .unwrap(),
     Reply::Acknowledged

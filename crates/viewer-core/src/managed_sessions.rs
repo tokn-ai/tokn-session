@@ -265,6 +265,14 @@ impl ManagedSessions {
       .map(|snapshot| snapshot.map(Into::into))
   }
 
+  pub(crate) fn active_instance(&self, key: &str) -> Option<String> {
+    self.manager.active_instance(key)
+  }
+
+  pub(crate) async fn stop_instance(&self, key: &str, expected: &str) -> Result<(), DeliveryError> {
+    self.manager.stop_instance(key, expected).await.map(|_| ())
+  }
+
   pub(crate) async fn stop(&self, request: ManagedSessionRequest) -> Result<ManagedSessionSnapshot, String> {
     self.manager.stop(request).await.map(Into::into)
   }

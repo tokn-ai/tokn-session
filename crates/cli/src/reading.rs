@@ -4,12 +4,13 @@ use std::{
   io::{self, BufWriter, Write},
   path::PathBuf,
 };
-use tokn_session_client::{AgentClient, Source};
+use tokn_session_core::Provider as Source;
 use tokn_session_core::SessionTree;
 use tokn_session_render::{
   render_items, render_section, render_session_header, render_tree_outline, write_observation,
 };
 use tokn_session_service::local::{LocalSession, SessionReport};
+use tokn_session_source::catalog::SessionCatalog;
 
 pub fn runtime() -> Result<tokio::runtime::Runtime, String> {
   tokio::runtime::Builder::new_multi_thread()
@@ -19,9 +20,9 @@ pub fn runtime() -> Result<tokio::runtime::Runtime, String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn with_owner(runtime: &tokio::runtime::Runtime, selection: LocalSession) -> LocalSession {
+pub fn with_history(runtime: &tokio::runtime::Runtime, selection: LocalSession) -> LocalSession {
   if selection.provider() == Source::Codex {
-    return selection.with_codex_reader(tokn_session_daemon::DaemonClient::codex_reader(
+    return selection.with_history_resolver(tokn_session_daemon::DaemonClient::history_resolver(
       runtime.handle().clone(),
     ));
   }
@@ -33,7 +34,7 @@ fn report(selection: LocalSession) -> Result<SessionReport, String> {
     return selection.report();
   }
   let runtime = runtime()?;
-  with_owner(&runtime, selection).report()
+  with_history(&runtime, selection).report()
 }
 
 pub fn show(
@@ -53,7 +54,7 @@ pub fn show(
       }
     }
     ShowScope::Tree => {
-      let tree = AgentClient::resolve_tree(provider, root.clone(), selector)?;
+      let tree = SessionCatalog::resolve_tree(provider, root.clone(), selector)?;
       write_text(&mut output, render_tree_outline(&tree))?;
       write_tree(&mut output, provider, &root, tree, 0)?;
     }

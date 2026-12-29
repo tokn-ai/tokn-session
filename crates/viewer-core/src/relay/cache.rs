@@ -381,7 +381,7 @@ mod tests {
     use tokn_session_core::{SessionHistoryStatus, SessionRef};
     use tokn_session_engine::SessionState;
     let mut session = cached(SessionPriority::Background, accessed, 1);
-    session.loaded = Some(Arc::new(tokn_session_source::window::SessionWindow::new(
+    session.loaded = Some(Arc::new(tokn_session_service::reading::SessionWindow::detached(
       SessionState {
         reference: SessionRef {
           model_baseline: None,
@@ -400,7 +400,6 @@ mod tests {
         events: Default::default(),
         history_status: SessionHistoryStatus::Complete,
       },
-      None,
     )));
     session
   }
@@ -630,14 +629,14 @@ mod tests {
 
   async fn embedded_manager(root: &Path) -> Arc<ViewerRelay> {
     use tokn_session_service::{
-      server::Service,
+      server::HistoryServer,
       subscription::{Connection, load_catalog_from},
     };
     use tokn_session_source::{FeedConfig, ProviderRoot};
     let mut config = FeedConfig::new(vec![ProviderRoot::new(tokn_session_core::Provider::Pi, root.into())]);
     config.poll_interval = Duration::from_millis(20);
     config.include_native = true;
-    let connection = Connection::Embedded(Service::new(config).unwrap());
+    let connection = Connection::Embedded(HistoryServer::new(config).unwrap());
     let catalog = load_catalog_from(&connection).await.unwrap();
     let manager = ViewerRelay::new();
     {
@@ -661,7 +660,7 @@ mod tests {
     std::fs::write(path, text).unwrap();
   }
 
-  fn user_count(loaded: &tokn_session_source::window::SessionWindow) -> usize {
+  fn user_count(loaded: &tokn_session_service::reading::SessionWindow) -> usize {
     loaded.events.iter().filter(|event| matches!(event, tokn_session_core::AgentEvent::Message(message) if message.role == tokn_session_core::Role::User)).count()
   }
 
@@ -693,17 +692,9 @@ mod tests {
         &key,
         &tail,
         &info,
-        tokn_session_source::WindowSeek::Before(info.event_offset),
+        tokn_session_service::protocol::WindowSeek::Before(info.event_offset),
       )?;
-      loader.remember_window(
-        &key,
-        &view.display,
-        WindowInfo {
-          event_offset: view.start,
-          has_earlier: view.has_earlier,
-          ..info
-        },
-      )?;
+      loader.remember_window(&key, &view.display, info.for_viewport(&view))?;
       Ok::<_, String>(view.display)
     })
     .await

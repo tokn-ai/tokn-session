@@ -454,7 +454,7 @@ async fn exercise(adapter: &OpenCodeAdapter, model: Option<&ModelServer>, gate: 
   .await?;
   wait_model(model, before + 1).await?;
   assert!(matches!(
-    execute(&adapter, &target, "cancel", Command::CancelTurn).await?,
+    execute(&adapter, &target, "cancel", Command::CancelTurn { execution_id: None }).await?,
     Reply::Acknowledged
   ));
   wait_idle(&adapter, &target).await?;

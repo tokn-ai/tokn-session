@@ -19,12 +19,13 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use tokn_session_client::{AgentClient, Source};
+use tokn_session_core::Provider as Source;
 use tokn_session_core::{SessionHeader, SessionHistoryStatus};
 use tokn_session_engine::SessionState;
 use tokn_session_render::{display_event, event_type, item_summary, render_event_pretty};
 use tokn_session_service::local::LocalSession;
 use tokn_session_service::reading::Viewport;
+use tokn_session_source::catalog::SessionCatalog;
 
 use crate::session_control::{self, ControlKind, ControlOptions};
 use composer::{Composer, ComposerAction};
@@ -44,7 +45,7 @@ pub fn resume(
     terminal.leave()?;
     return result;
   }
-  let sessions = AgentClient::list_session_headers(source, session_dir.clone())?;
+  let sessions = SessionCatalog::list_session_headers(source, session_dir.clone())?;
   let mut terminal = BrowserTerminal::enter()?;
   let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, control, &runtime, session_dir);
   terminal.leave()?;

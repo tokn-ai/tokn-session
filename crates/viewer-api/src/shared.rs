@@ -74,7 +74,7 @@ pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json
       })),
       "get_session_control" => Ok(json!({
         "session_key": share.payload["request"]["session_key"], "provider":"codex",
-        "transport":"rpc", "available":false, "can_select":false, "can_cancel":false,
+        "transport":"rpc", "available":false, "can_select":false,
         "message":"This session share is read-only", "runtime_id":null, "instance_id":null
       })),
       "list_session_interactions" => Ok(json!({

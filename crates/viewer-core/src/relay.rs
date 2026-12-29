@@ -23,13 +23,13 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use tokn_session_core::Provider;
 use tokn_session_core::SessionHeader;
+use tokn_session_service::reading::SessionWindow;
 pub(crate) use tokn_session_service::reading::WindowInfo;
+use tokn_session_service::reading::{Seek, Viewport};
 use tokn_session_service::{
   protocol::SourceEntry,
   subscription::{Connection, SessionSubscription, load_catalog_from},
 };
-use tokn_session_source::reader::viewport::{Seek, Viewport};
-use tokn_session_source::window::SessionWindow;
 
 use crate::model::{SessionLocator, ViewerProvider, encode_session_key};
 
@@ -91,7 +91,7 @@ struct State {
 pub struct ViewerRelay {
   owner: crate::runtimes::RuntimeOwnership,
   index: Arc<tokn_session_index::SessionIndex>,
-  managed_codex: Option<tokn_session_source::reader::managed_codex::Lookup>,
+  history_resolver: Option<tokn_session_service::HistoryResolver>,
   pub(crate) index_scope_changed: Notify,
   pub configure_lock: tokio::sync::Mutex<()>,
   state: Mutex<State>,
@@ -115,12 +115,12 @@ impl ViewerRelay {
   pub(crate) fn with_host(
     index: Arc<tokn_session_index::SessionIndex>,
     owner: crate::runtimes::RuntimeOwnership,
-    managed_codex: Option<tokn_session_source::reader::managed_codex::Lookup>,
+    history_resolver: Option<tokn_session_service::HistoryResolver>,
   ) -> Arc<Self> {
     Arc::new(Self {
       owner,
       index,
-      managed_codex,
+      history_resolver,
       index_scope_changed: Notify::new(),
       configure_lock: tokio::sync::Mutex::new(()),
       state: Mutex::new(State {
@@ -197,10 +197,10 @@ impl ViewerRelay {
     // endpoint explicitly advertises it. Configuration never reads bodies.
     let mut config = tokn_session_source::default_config(settings.include_native)?;
     config.poll_interval = Duration::from_millis(500);
-    let embedded = Connection::Embedded(tokn_session_service::server::Service::from_index_with_codex(
+    let embedded = Connection::Embedded(tokn_session_service::server::HistoryServer::from_index(
       config,
       self.index.clone(),
-      self.managed_codex.clone(),
+      self.history_resolver.clone(),
     )?);
     let (connection, local) = match settings.mode {
       RelayMode::Automatic => (Some(embedded), None),
@@ -620,7 +620,7 @@ impl ViewerRelay {
     info: &WindowInfo,
     seek: Seek,
   ) -> Result<Viewport, String> {
-    if tail.source.is_some() {
+    if info.is_local() {
       return info.viewport(tail, seek);
     }
     let (connection, key) = {
@@ -811,7 +811,7 @@ impl ViewerRelay {
     &self,
     locator: &SessionLocator,
     index: usize,
-    inspection: &mut tokn_session_source::window::Inspection<'_>,
+    inspection: &mut tokn_session_service::reading::Inspection<'_>,
   ) -> Result<Option<serde_json::Value>, String> {
     let state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
     if !state.sessions.get(locator).is_some_and(|session| {

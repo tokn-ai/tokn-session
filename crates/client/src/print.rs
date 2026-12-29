@@ -103,7 +103,7 @@ impl From<AppendAction> for PrintAction {
   }
 }
 
-pub(crate) fn create_session(request: CreateSessionRequest) -> Result<(), String> {
+pub fn create_session(request: CreateSessionRequest) -> Result<(), String> {
   run_print_session(PrintSessionRequest {
     source: request.source,
     executor: request.executor,
@@ -112,7 +112,7 @@ pub(crate) fn create_session(request: CreateSessionRequest) -> Result<(), String
   })
 }
 
-pub(crate) fn append_session(request: AppendSessionRequest) -> Result<(), String> {
+pub fn append_session(request: AppendSessionRequest) -> Result<(), String> {
   run_print_session(PrintSessionRequest {
     source: request.source,
     executor: request.executor,

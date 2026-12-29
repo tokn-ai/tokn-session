@@ -69,7 +69,7 @@ function snapshot(request: OpenSessionRequest, revision = "1"): SessionUpdate {
     items: [{ item_id: event.event_key, kind: "assistant_message", level: "steps", summary: event }],
     groups: [], removed_items: [], item_order: [event.event_key], semantic_order: [event.event_key], event_order: [],
     state: { previous_cursor: "local-earlier", next_cursor: null,
-      total_events: 2, history_status: "complete", scope: request.scope },
+      total_events: 2, history_source: "storage", history_status: "complete", scope: request.scope },
   };
 }
 

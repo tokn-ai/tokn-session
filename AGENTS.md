@@ -6,8 +6,9 @@ This file is the front door for AI agents working in this repo. Read it before e
 
 Tokn is a provider-agnostic session engine built around the Viewer. Users
 discover conversations, read and follow turns, expand work, and inspect the
-source observations behind each item. Creation, input and runtime control
-remain separate from reading history.
+source observations behind each item. Tokn can join a provider daemon as
+one of several clients. Reading history never activates a runtime. Explicit
+session actions go through the [session service](docs/session-architecture.md).
 
 Normalize provider records to `AgentEvent` observations. The session engine
 commits them into immutable `SessionState` revisions. Viewer and CLI render
@@ -27,9 +28,9 @@ and export. See [session engine](crates/session-engine/README.md).
 ## Workspace
 
 - `crates/core`: shared historical/display IR types such as `AgentEvent`, `SessionRef`, and `NormalizedRecord`.
-- `crates/session-source` owns provider readers, watchers, activity folds, journals and history seeks.
-- `crates/session-service` owns local reads, subscriptions, queries, windows, publication and Rust replicas.
-- `crates/session-engine` owns record transactions, logical items, turn boundaries, activity, questions and revision invalidation.
+- `crates/session-source` owns historical discovery, provider normalization, physical reads, passive native cursors and watches.
+- `crates/session-service` owns session access, journals, generations, windows, inspection, queries, subscriptions, publication, Rust replicas and explicit actions through verified host capabilities.
+- `crates/session-engine` owns pure record transactions, logical items, dependencies, turns, activity, questions, transient output and revision invalidation.
 - `crates/interaction-core`: provider-independent live contracts, managed-session and durable multi-provider creation orchestration, runtime lifecycle/bind recovery, native ownership, pending interactions, and bounded admission receipts.
 - `crates/interaction-tests`: private real-agent RPC capture/replay harness and loopback scripted model server.
 - `crates/{codex,pi,opencode,zcode,dsh,qoder,grok,workbuddy}-protocol`: provider wire types. Each `rollout` module describes persisted records. `rpc` describes native live control, `acp` describes provider extensions, and OpenCode also has a `run` module for one-shot command output.
@@ -37,7 +38,7 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/{codex,pi,opencode,zcode,dsh}-adapter`: Rust native transports and runtime implementations of the interaction contract.
 - `crates/dsh`: read-only DSH JSONL/Zstandard session discovery and normalization.
 - `crates/tools`: host executable inventory and private tool installations.
-- `crates/client`: provider discovery, header selection, creation and append requests.
+- `crates/client`: standalone provider creation and append executors.
 - `crates/sdk`: typed downstream client for daemon-owned sessions and human interactions.
 - `crates/cli`: argument parsing and terminal rendering.
 - `crates/pi`: Pi JSONL session source and normalization.
@@ -54,7 +55,7 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/hub-transport`: bounded ordered record interface and native WebRTC carrier.
 - `crates/hub-remote`: native direct-to-Hub client, remembered identities, requests, and live events.
 - `crates/storage`: shared native paths, bounded private configuration files, and conservative offline bundle migration.
-- `crates/viewer-core`: Viewer presentation, index scheduling, resource inspection and runtime integration.
+- `crates/viewer-core`: presentation, index scheduling, resources and host policy connecting the session service to the runtime coordinator and adapters.
 - `crates/daemon`: per-user native runtime owner, private daemon client, Desktop review channel, and independently authenticated hosted listener.
 - `crates/viewer-api`: HTTP/SSE adapter and optional static web UI host for browser clients.
 - `crates/viewer-connection`: native SSH bootstrap and transport for Desktop and CLI clients.

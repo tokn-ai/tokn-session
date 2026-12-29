@@ -194,7 +194,11 @@ async fn recovers_one_live_codex_binding_after_coordinator_overflow() -> TestRes
     .expect_err("Suspended binding accepted an app callback response");
   assert_eq!(error.kind, ErrorKind::StaleTarget);
   let error = runtime
-    .execute_binding(&target, Uuid::new_v4().to_string(), Command::CancelTurn)
+    .execute_binding(
+      &target,
+      Uuid::new_v4().to_string(),
+      Command::CancelTurn { execution_id: None },
+    )
     .await
     .expect_err("Suspended binding accepted a turn cancellation");
   assert_eq!(error.kind, ErrorKind::StaleTarget);
