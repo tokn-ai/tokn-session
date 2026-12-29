@@ -4,6 +4,10 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Viewer and session engine
 
+The [shared daemon design proposal](session-architecture.md) separates
+history access, permitted actions and process ownership. The implementation
+below still requires a verified Codex binding for native history.
+
 Build the host and clients together. Snapshot protocol 4, Viewer protocol 7
 and SDK protocol 39 use generation-scoped reading windows. The old row
 page and expanding follow commands have been removed.
