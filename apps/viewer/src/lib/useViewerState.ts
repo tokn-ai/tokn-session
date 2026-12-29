@@ -231,6 +231,7 @@ export function useViewerState(visible = true) {
   const sessionChildRequests = useRef(new Map<string, number>());
   const nextChildRequest = useRef(0);
   const conversationUpdateLevel = preferences.conversation_update_level;
+  const messageDelivery = preferences.message_delivery ?? "streaming";
   const conversationUpdateLevelRef = useRef(conversationUpdateLevel);
   const projectionEpoch = useRef(0);
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null);
@@ -314,7 +315,7 @@ export function useViewerState(visible = true) {
   const [detailAttempt, setDetailAttempt] = useState(0);
   const detailRequest = useRef(0);
   const detailCache = useRef(new Map<string, EventDetail>());
-  const subscriptions = useRef(new SessionSubscriptions(transport.subscription_prefix));
+  const subscriptions = useRef(new SessionSubscriptions(transport.subscription_prefix, messageDelivery));
   const windows = useMemo(() => new ReadingWindows(subscriptions.current, openSession, releaseSession), [openSession, releaseSession]);
   const pushedPage = useRef<SessionReplica | null>(null);
   const semanticLive = useRef(new Set<string>());
@@ -364,6 +365,9 @@ export function useViewerState(visible = true) {
         const update = await openSession(request);
         ensureReaderCurrent(epoch);
         if (openingSubscriptions.current.get(request.subscription_id) !== opening) throw new SupersededSessionOpen("Session open was superseded");
+        if ((request.scope?.message_delivery ?? "streaming") !== (update.state.scope?.message_delivery ?? "streaming")) {
+          throw new Error("This host does not support the selected message delivery mode. Update the host or enable streaming.");
+        }
         if (subscriptions.current.acceptsSnapshot(update, source_generation)) {
           snapshotSources.current.set(update, source_generation);
           return update;
@@ -1290,7 +1294,12 @@ export function useViewerState(visible = true) {
   }, [applyEventSelection, applyExpandedEventKey, beginWindowRead, clearWork, releaseSession]);
 
   const applyConversationUpdateLevel = useCallback((level: ConversationUpdateLevel) => {
-    if (level === conversationUpdateLevelRef.current) return;
+    const retired = subscriptions.current.setMessageDelivery(messageDelivery);
+    if (!retired && level === conversationUpdateLevelRef.current) return;
+    if (retired) {
+      semanticLive.current.clear();
+      for (const release of retired) void releaseSession(release).catch(() => {});
+    }
     conversationUpdateLevelRef.current = level;
     windows.clear();
     projectionEpoch.current += 1;
@@ -1320,7 +1329,7 @@ export function useViewerState(visible = true) {
       setEventsLoading(!cached);
       setEventsError(null);
     }
-  }, [releaseSession]);
+  }, [messageDelivery, releaseSession, windows]);
 
   // Settings and the quick control share one preference. Retire the old
   // projection before passive history/live effects observe the new level.
@@ -1893,6 +1902,7 @@ export function useViewerState(visible = true) {
     retainWindow,
     selectedSessionKey,
     conversationUpdateLevel,
+    messageDelivery,
   ]);
 
   useEffect(() => {

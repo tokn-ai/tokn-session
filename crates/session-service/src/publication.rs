@@ -94,6 +94,7 @@ pub type SessionScope = Option<Arc<HashSet<String>>>;
 struct Opening {
   session_key: String,
   level: UpdateLevel,
+  message_delivery: MessageDeliveryMode,
   session_scope: SessionScope,
 }
 
@@ -176,17 +177,6 @@ fn weight(value: &Value) -> usize {
   }
 }
 
-fn default_history_scope(request: &mut OpenSessionRequest) {
-  request.scope.get_or_insert_with(|| UpdateScope {
-    history: if request.history_cursor.is_some() {
-      HistoryScope::Retained
-    } else {
-      HistoryScope::RecentTurns
-    },
-    ..Default::default()
-  });
-}
-
 fn source_generation(page: &Value) -> Option<&str> {
   page["source_revision"]
     .as_str()?
@@ -209,6 +199,7 @@ impl UpdateStore {
     let ticket = Arc::new(Opening {
       session_key: request.session_key.clone(),
       level: request.level,
+      message_delivery: request.message_delivery(),
       session_scope: session_scope.clone(),
     });
     self.expire_leases(Instant::now());
@@ -216,9 +207,13 @@ impl UpdateStore {
     if self.subscriptions.get(id).is_some_and(|s| {
       s.request.session_key != ticket.session_key
         || s.request.level != ticket.level
+        || s.request.message_delivery() != ticket.message_delivery
         || s.session_scope != ticket.session_scope
     }) || self.opening.get(id).is_some_and(|s| {
-      s.session_key != ticket.session_key || s.level != ticket.level || s.session_scope != ticket.session_scope
+      s.session_key != ticket.session_key
+        || s.level != ticket.level
+        || s.message_delivery != ticket.message_delivery
+        || s.session_scope != ticket.session_scope
     }) {
       return Err("Subscription identity changed; use a new subscription id".into());
     }
@@ -348,6 +343,7 @@ impl Subscription {
       && self.request.subscription_id == resume.subscription_id
       && self.request.session_key == request.session_key
       && self.request.level == request.level
+      && self.request.message_delivery() == request.message_delivery()
       && self.generation == resume.generation
       && self.revision.to_string() == resume.revision
       && self.state_hash == resume.state_hash
@@ -967,7 +963,7 @@ impl SessionDelivery<'_> {
     {
       return Err("Session is not included in this share".into());
     }
-    default_history_scope(&mut request);
+    request.window_scope();
 
     // Reserve the identity before the cold source read. Release or a newer
     // request can cancel this ticket without waiting for another session's I/O.
@@ -1507,6 +1503,85 @@ mod tests {
     assert!(!messages.items.iter().any(|item| item["item_id"] == "tool"));
     let steps = subscription(UpdateLevel::Steps).update(page(events.clone(), vec![]), events, vec![], true, None);
     assert_eq!(steps.items.len(), 6);
+  }
+
+  #[test]
+  fn completed_messages_keep_live_status_but_exclude_drafts_at_every_level() {
+    for level in [
+      UpdateLevel::Final,
+      UpdateLevel::Messages,
+      UpdateLevel::Steps,
+      UpdateLevel::All,
+    ] {
+      let mut sub = subscription(level);
+      sub.request = sub.request.with_message_delivery(MessageDeliveryMode::Completed);
+      let mut cursor = None;
+      for phase in ["started", "delta", "updated", "finished"] {
+        let done = phase == "finished";
+        let mut reply = message("reply", "assistant", "final", if done { "answer" } else { "partial" });
+        reply["phase"] = json!(phase);
+        let mut step = message("comment", "assistant", "commentary", "partial");
+        step["phase"] = json!("delta");
+        let question = json!({"event_key":"q","type":"question_request"});
+        let events = vec![
+          message("u", "user", "unspecified", "hello"),
+          step,
+          question.clone(),
+          json!({"event_key":"error","type":"error"}),
+          reply.clone(),
+        ];
+        let mut page = page(events.clone(), vec![question]);
+        page["is_running"] = json!(!done);
+        let update = sub.update_with_events(
+          page,
+          events,
+          vec![("reply".into(), reply.clone())],
+          vec![json!({"event_key":"raw","event":reply})],
+          cursor.is_none(),
+          cursor.as_deref(),
+        );
+        let wire = serde_json::to_string(&update).unwrap();
+        assert!(!wire.contains("partial"));
+        assert_eq!(update.state["is_running"], !done);
+        assert_eq!(update.state["outstanding_questions"][0]["event_key"], "q");
+        for live in ["u", "q", "error"] {
+          assert!(sub.items.contains_key(live));
+        }
+        assert_eq!(sub.items.contains_key("reply"), done);
+        assert_eq!(
+          sub.items.contains_key("detail:reply"),
+          done && level == UpdateLevel::All
+        );
+        assert_eq!(sub.items.contains_key("event:raw"), done && level == UpdateLevel::All);
+        cursor = Some(update.revision);
+      }
+    }
+  }
+
+  #[test]
+  fn changing_delivery_requires_a_new_subscription_and_discards_streaming_baselines() {
+    let mut store = UpdateStore::default();
+    let mut sub = subscription(UpdateLevel::Messages);
+    sub.revision = 1;
+    let proof = SessionResume {
+      subscription_id: sub.request.subscription_id.clone(),
+      generation: sub.generation.clone(),
+      revision: sub.revision.to_string(),
+      state_hash: sub.state_hash.clone(),
+    };
+    let mut request = sub
+      .request
+      .clone()
+      .with_message_delivery(MessageDeliveryMode::Completed);
+    assert!(sub.matches_resume(&sub.request, &proof));
+    store.subscriptions.insert("view".into(), sub);
+    assert!(store.begin_open(&request, &None).is_err());
+    store.release("view");
+    request.subscription_id = "new".into();
+    let (baseline, cursor) = store.baseline(&request, &None, Some(&proof));
+    assert!(cursor.is_none());
+    assert_ne!(baseline.generation, proof.generation);
+    assert_eq!(baseline.request.message_delivery(), MessageDeliveryMode::Completed);
   }
 
   #[test]

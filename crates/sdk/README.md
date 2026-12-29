@@ -66,6 +66,12 @@ Pass `next_cursor` to move forward. For details and observations choose
 
 ## Follow a conversation
 
+Assistant text streams by default. To wait for completed messages use
+`session.follow_with_delivery(UpdateLevel::Steps, MessageDeliveryMode::Completed)`.
+This preserves live activity and questions. The mode follows the subscription
+across page moves. Use `read_window_with_delivery` for a single page or
+`SessionObserver::with_message_delivery` for a reconnecting observer.
+
 A local session can subscribe before reading history. `follow` targets the
 latest three turns. A long execution can fill a page on its own. Keep
 calling `next` to receive complete revisions and

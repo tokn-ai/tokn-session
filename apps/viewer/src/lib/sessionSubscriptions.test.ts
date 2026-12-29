@@ -19,6 +19,30 @@ function snapshot(cache: SessionSubscriptions, key: string, ids = ["a"]): Sessio
 }
 
 describe("reading windows", () => {
+  it("retains window positions across delivery changes and rejects stale drafts", () => {
+    const active = new SessionSubscriptions();
+    const first = snapshot(active, "one");
+    first.state.scope = { history: "retained", window_cursor: "at.p2", group_keys: [] };
+    expect(active.apply(first, true)).toBeTruthy();
+    const second = snapshot(active, "two");
+    expect(active.apply(second, true)).toBeTruthy();
+    active.release("two", "all");
+    expect(active.setMessageDelivery("completed")).toEqual([{ session_key: "one", subscription_id: first.subscription_id }]);
+    expect(active.get("one")).toBeNull();
+    expect(active.get("two")).toBeNull();
+    const current = active.request("one");
+    expect(current.subscription_id).not.toBe(first.subscription_id);
+    expect(current.resume).toBeUndefined();
+    expect(current.scope).toEqual({ ...first.state.scope, message_delivery: "completed" });
+    expect(active.apply(first)).toBeNull();
+    expect(active.apply({ ...first, subscription_id: current.subscription_id }, true)).toBeNull();
+    expect(active.apply({ ...first, subscription_id: current.subscription_id,
+      state: { ...first.state, scope: current.scope } }, true)).toBeTruthy();
+    expect(active.createWindow().request("one").scope?.message_delivery).toBe("completed");
+    active.setMessageDelivery("streaming");
+    expect(active.request("one").scope).toEqual(first.state.scope);
+  });
+
   function fixture() {
     const active = new SessionSubscriptions();
     const update = (request: OpenSessionRequest, position: number, source_revision = "rollout:1") => {

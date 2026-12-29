@@ -1,5 +1,6 @@
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
+pub use tokn_session_service::delivery::MessageDeliveryMode;
 pub use tokn_session_service::model::{Provider as ViewerProvider, *};
 pub use tokn_session_source::identity::{SessionLocator, decode_session_key, encode_session_key};
 

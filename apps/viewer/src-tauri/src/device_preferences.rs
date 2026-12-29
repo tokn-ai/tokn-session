@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokn_session_storage::{SessionPaths, read_private_json, update_private_json};
+use tokn_viewer_core::model::MessageDeliveryMode;
 
 const VIEWER_LIMIT: u64 = 4096;
 const MACHINES_LIMIT: u64 = 32_768;
@@ -45,6 +46,8 @@ pub struct ViewerPreferences {
   pub background_updates_scope: BackgroundScope,
   pub background_update_level: BackgroundLevel,
   pub conversation_update_level: ConversationLevel,
+  #[serde(default, skip_serializing_if = "MessageDeliveryMode::is_streaming")]
+  pub message_delivery: MessageDeliveryMode,
   pub show_lifecycle: bool,
 }
 
@@ -56,6 +59,7 @@ impl Default for ViewerPreferences {
       background_updates_scope: BackgroundScope::All,
       background_update_level: BackgroundLevel::Messages,
       conversation_update_level: ConversationLevel::Steps,
+      message_delivery: MessageDeliveryMode::Streaming,
       show_lifecycle: false,
     }
   }
@@ -269,6 +273,18 @@ pub fn save_machines(path: &Path, preferences: MachinePreferences) -> Result<Mac
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn older_preferences_stream_messages_and_completed_delivery_round_trips() {
+    let mut value = serde_json::to_value(ViewerPreferences::default()).unwrap();
+    assert!(value.get("message_delivery").is_none());
+    let original: ViewerPreferences = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(original.message_delivery, MessageDeliveryMode::Streaming);
+    value["message_delivery"] = "completed".into();
+    let saved: ViewerPreferences = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(saved.message_delivery, MessageDeliveryMode::Completed);
+    assert_eq!(serde_json::to_value(saved).unwrap(), value);
+  }
 
   fn request() -> InitializeDevicePreferencesRequest {
     InitializeDevicePreferencesRequest {

@@ -2,7 +2,7 @@
 //! group summaries; complete child membership is delivered only for interests.
 use super::{DeferredMember, WorkMember};
 use super::{DisplayRow, Projection};
-use crate::delivery::{HistoryScope, UpdateScope};
+use crate::delivery::{HistoryScope, MessageDeliveryMode, UpdateScope};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -182,9 +182,21 @@ fn project(
   (projection.page, delivered, projection.events)
 }
 
+fn assistant_draft(item: &Value) -> bool {
+  item["type"] == "message"
+    && item["role"] == "assistant"
+    && matches!(item["phase"].as_str(), Some("started" | "delta" | "updated"))
+}
+
 pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope, include_all: bool) {
   let suffix = projection.suffix;
-  let semantic = std::mem::take(&mut projection.semantic);
+  let mut semantic = std::mem::take(&mut projection.semantic);
+  if scope.message_delivery == MessageDeliveryMode::Completed {
+    // A final-answer item can still be streaming. Suppress drafts before
+    // deriving group membership, details and orders, including on cold open.
+    semantic.retain(|item| !matches!(item, Semantic::Ready(value) if assistant_draft(value)));
+    projection.events.retain(|detail| !assistant_draft(&detail["event"]));
+  }
   let page = &mut projection.page;
   let start = if suffix.is_none() && scope.history != HistoryScope::Retained {
     scope

@@ -20,6 +20,17 @@ Each level has its own revision. Each item's `level` gives its minimum
 delivery level. Both `detail` and `event` items require `all`. An inspector
 can request a detail separately without changing levels.
 
+The optional `scope.message_delivery` controls when assistant text appears.
+`streaming` is the default. `completed` withholds in-progress assistant text
+from the timeline, details and source observations in that subscription.
+Prompts, questions, errors and running state still arrive live. For example,
+`final` with `streaming` shows a final answer as it grows. `messages` with
+`completed` also shows intermediate messages once each one finishes.
+Viewer's **Settings → Live updates → Stream assistant messages** changes
+the open conversation preference for this device. Sidebar delivery is
+independent. Use a fresh subscription ID to change this option. Source history remains
+available to other subscribers and explicit inspection.
+
 ## Loading and live delivery
 
 The viewer opens one event stream per machine connection. Direct browsers,

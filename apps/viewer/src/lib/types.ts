@@ -41,6 +41,7 @@ export interface ViewerPreferences {
   background_updates_scope: BackgroundUpdatesScope;
   background_update_level: BackgroundUpdateLevel;
   conversation_update_level: ConversationUpdateLevel;
+  message_delivery?: MessageDeliveryMode;
   show_lifecycle: boolean;
 }
 
@@ -1040,6 +1041,7 @@ export interface ExpandedActivityState {
 }
 
 export type ConversationUpdateLevel = "final" | "messages" | "steps" | "all";
+export type MessageDeliveryMode = "streaming" | "completed";
 export interface SessionUpdateItem {
   item_id: string;
   kind: "user_message" | "assistant_message" | "notification" | "tool_summary" | "detail" | "work_summary" | "event";
@@ -1077,6 +1079,7 @@ export interface SessionOrderEdit {
 }
 export interface SessionUpdateScope {
   history: "latest_turn" | "recent_turns" | "retained";
+  message_delivery?: MessageDeliveryMode;
   turn_key?: string | null;
   window_cursor?: string;
   group_keys: string[];
