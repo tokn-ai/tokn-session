@@ -1,0 +1,124 @@
+# Local snapshot and follow service
+
+[Session service](../crates/session-service/README.md) owns the local
+protocol. The Viewer embeds the service by default. Browser clients use
+the [Viewer API](viewer-api.md). To run the service independently, use
+
+```sh
+tokn-viewer-api snapshot --bind tcp://127.0.0.1:5557 --native
+```
+
+`--native` is optional. Snapshot roots use provider-owned environment
+overrides, shared with the embedded reader:
+
+| Provider | Default storage | Environment override |
+| --- | --- | --- |
+| Codex | `~/.codex/sessions`, `~/.codex/archived_sessions` | `CODEX_HOME` |
+| Pi | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR` |
+| OpenCode | `~/.local/share/opencode/opencode.db` | `OPENCODE_DB`, `XDG_DATA_HOME` |
+| ZCode | `~/.zcode/cli/db/db.sqlite` | `ZCODE_SESSION_DB_PATH` or `ZCODE_SESSION_DB` |
+| Qoder | `~/.qoder/projects` | `QODER_CONFIG_DIR` (configuration root) |
+| Grok Build | `~/.grok/sessions` | `GROK_HOME` (configuration root) |
+| WorkBuddy | `~/.workbuddy-ai` catalog and `projects` histories | `WORKBUDDY_CONFIG_DIR`, `CODEBUDDY_CONFIG_DIR` |
+| DSH | `~/.dsh/sessions` | `DSH_HOME` |
+
+TCP uses snapshot protocol 4. A big-endian u32 length precedes each JSON
+frame. The embedded connection passes the same transactions through a
+bounded channel. A handshake advertises providers and native availability.
+
+- Request a list of headers, then use a discovered `session_key`.
+- Send `{"version":4,"action":"follow","session_key":"<session-key>"}`
+  to hold the rolling live edge. The initial window targets three visible
+  prompts with enough context to display work crossing a turn boundary.
+- Use `read_window` on a separate connection with the same key, generation
+  and a `seek` value. A `page` frame supplies the anchor and next position.
+  The live follower continues while clients page in either direction.
+  A replaced generation invalidates those positions.
+
+The CLI, SDK and Viewer use the same [reading mechanics](viewer-session-cache.md).
+Applications should keep cursor strings opaque. A full report is a separate
+local operation.
+
+Embedded clients can receive a compact Codex page and a reference
+to its committed journal. Its native data is limited to records Inspector
+can address. The socket protocol and public snapshot readers always deliver
+complete normalized rows. For these readers, a full source record, including
+any requested native payload, must fit the journal record limit.
+
+Catalog discovery returns lightweight headers immediately. A shared background
+cache backfills Pi's latest `session_info` name and first user preview, plus
+first-prompt fallbacks for untitled OpenCode/ZCode/Codex root sessions and
+WorkBuddy/DSH titles and previews. Native titles
+take precedence. Names/previews arrive on subsequent catalog polls, independent
+of `--native`; a cleared Pi name falls back to its first prompt.
+Pi advances a byte cursor through complete appended lines rather than rescanning
+history on each update. Other hydration is cached by file/DB+WAL revision.
+The cache retains at most 512 characters per title/preview, not events or native
+bodies; work runs in bounded batches off the request path. Failed reads preserve
+last-good metadata and retry on source changes. It is in-memory and backfills
+again after service restart. Followed Pi names can update in header-only commits.
+
+A follow connection receives `begin`, `window`, zero or more `record` frames, then
+`commit`. Begin and commit carry matching generation and decimal-string
+revision values; begin also carries the session header, history status and `reset` flag.
+The first transaction has `reset: true`. Subsequent JSONL transactions append
+new records in the same generation. File replacement, truncation and detected
+same-length rewrites start a fresh generation and replace the entire snapshot.
+OpenCode/ZCode DB/WAL changes reconcile raw rows in one read transaction. Unchanged
+message records reuse disk-journal positions and compact normalization checkpoints; changes to
+model state recompute dependent records until the state converges. SQLite rows
+are still scanned because timestamps/counts cannot reliably identify edits.
+Unrelated writes and WAL checkpoints publish nothing when the session is
+unchanged. Header-only changes can commit without record frames.
+
+Each `record` frame carries an `edit`. During a reset every edit is
+`{"type":"append"}`. For an existing window the service sends ordered
+`{"type":"replace","position":n}` edits before appends. Position is the
+zero-based record number in the reader's retained window, independent of the
+number of observations each record produced. The latest replacement per
+position and every new record cover coalesced revisions.
+
+OpenCode and ZCode can replace native payloads and compatible assistant,
+reasoning and tool snapshots without changing generation or detail keys.
+Replacements must keep record identity, event layout and dependencies.
+Reordering, deletion, database replacement, a changed prompt or an incompatible
+edit requires a new image. A bounded overlay holds up to 128 changed records
+and 4 MiB per history. Exceeding it rebuilds the journal and resets readers.
+
+WorkBuddy also invalidates followed snapshots on catalog DB/WAL changes.
+WorkBuddy/DSH share the append/reset reconciliation: an unchanged prefix keeps
+the generation; edited/deleted records reset it. Appending an assembled DSH
+message can suppress earlier stream/usage records, which requires a reset.
+DSH's 128 MiB limit applies to both the stored file and decoded source bytes.
+
+Event histories are loaded on demand into temporary disk journals with compact
+in-memory indexes. Concurrent subscribers share one reader and normalizer per
+session; complete appended JSONL lines decode only once.
+An idle session is released after its last subscriber leaves. Source errors,
+invalid frames and interrupted transactions never commit partial data.
+Slow clients are disconnected and reconnect to a complete snapshot; there is
+no durable event journal or resume-after-restart cursor. Disposable journal
+files close when the last reference to that history leaves. Heartbeats are sent
+every two seconds. Coalesced notifications include every intervening append.
+
+Limits: numeric loopback addresses only (no remote authentication), 64 client
+connections, and 16 active sessions. Resource budgets are separate:
+
+- Wire frames/encoded journal records: 8 MiB each.
+- Buffered catalogs and retained client windows: 128 MiB each; window accounting
+  includes all retained appends.
+- Readers that materialize a complete source or selected range: 128 MiB per
+  operation, including raw OpenCode session-row payloads per scan. Codex appends
+  charge only the newly materialized batch.
+- Codex records: 128 MiB each, with a 120-second read deadline. Sequential
+  plain/compressed projections have no total-source cap. Backward compressed
+  reads share 512 MiB of temporary disk; retained inherited prefixes alone are
+  decoded and reservations release after the read.
+- History journals: process-wide 2 GiB scratch disk, 64 MiB estimated compact
+  indexes, and one million records. Clones share reservations; failed writes
+  roll back before releasing credit.
+
+These are payload/work/storage budgets, not exact process-RAM caps; decoded
+objects and snapshots add overhead. Exceeding an operation's budget fails
+explicitly and preserves committed history rather than returning partial data.
+Any local process can connect; `--native` may expose sensitive provider data.

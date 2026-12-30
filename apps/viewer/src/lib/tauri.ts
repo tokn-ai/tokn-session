@@ -2,7 +2,7 @@ import { invokeHost, listenHost, viewerCapabilities } from "./platform";
 import { invoke, listen, type CommandInvoker, type EventSubscriber, type UnlistenFn } from "./transport";
 import type {
   ListSessionCreationModelsRequest, SessionCreationModels,
-  RelaySettings, RelayStatus, RelayChange,
+  ReaderSettings, ReaderStatus, HistoryChange,
   AcknowledgeSessionAttentionRequest,
   AcknowledgeSessionAttentionResponse,
   ListSessionChildrenRequest,
@@ -233,20 +233,20 @@ async function localTranslation<T>(command: string, payload?: Record<string, unk
   return invoke<T>(command,payload);
 }
 
-export function getRelayStatus(): Promise<RelayStatus> {
-  return invoke<RelayStatus>("get_relay_status");
+export function getReaderStatus(): Promise<ReaderStatus> {
+  return invoke<ReaderStatus>("get_reader_status");
 }
-export function configureRelay(settings: RelaySettings, send: CommandInvoker = invoke): Promise<RelayStatus> {
-  return send<RelayStatus>("configure_relay", { settings });
+export function configureReader(settings: ReaderSettings, send: CommandInvoker = invoke): Promise<ReaderStatus> {
+  return send<ReaderStatus>("configure_reader", { settings });
 }
 export function getMachineSettings(send: CommandInvoker = invoke): Promise<import("./types").MachineSettingsSnapshot> {
   return send("get_machine_settings");
 }
-export function listenForRelayStatus(handler: (status: RelayStatus) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
-  return subscribe<RelayStatus>("relay-status", (event) => handler(event.payload));
+export function listenForReaderStatus(handler: (status: ReaderStatus) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
+  return subscribe<ReaderStatus>("reader-status", (event) => handler(event.payload));
 }
-export function listenForRelayChanges(handler: (change: RelayChange) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
-  return subscribe<RelayChange>("relay-changed", (event) => handler(event.payload));
+export function listenForHistoryChanges(handler: (change: HistoryChange) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
+  return subscribe<HistoryChange>("history-changed", (event) => handler(event.payload));
 }
 
 /** Browser SSE reconnects require fresh state snapshots; desktop events stay live. */

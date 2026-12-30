@@ -79,6 +79,6 @@ reply when its identity, phase, delivery and timestamp stay unchanged. A clock
 change can also affect the preceding work group and needs a wider replay.
 
 See [the reading service](../session-service/README.md),
-[source delivery](../../docs/relay.md#local-snapshotfollow-service),
+[source delivery](../../docs/session-snapshots.md),
 [Viewer subscriptions](../../docs/viewer-session-updates.md) and
 [component benchmarks](../../docs/viewer-performance.md).

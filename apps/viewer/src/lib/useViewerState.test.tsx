@@ -15,7 +15,7 @@ import {
   listSessions,
   listenForSessionIndexChanges,
   listenForSessionIndexProgress,
-  listenForRelayChanges,
+  listenForHistoryChanges,
   listenForTransportReconnect,
   listenForSessionUpdates,
   listenForSessionNotifications,
@@ -40,14 +40,14 @@ import type {
   SessionListUpdate,
   SessionIndexProgress,
   SessionSummary,
-  RelayChange,
+  HistoryChange,
 } from "./types";
 import { useViewerState } from "./useViewerState";
 import { readViewerPreferences, updateViewerPreferences, VIEWER_PREFERENCES_KEY } from "./viewerPreferences";
 import { ViewerPage } from "../pages/ViewerPage";
 import { revisionedSession } from "../../tests/sessionListFixtures";
 
-vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null }));
+vi.mock("../components/ReaderConnection", () => ({ ReaderConnection: () => null }));
 
 vi.mock("./tauri", () => ({
   listViewerRuntimes: vi.fn(async () => ({ version: 1, runtimes: [] })),
@@ -66,7 +66,7 @@ vi.mock("./tauri", () => ({
   listenForSessionUpdates: vi.fn(() => Promise.resolve(vi.fn())),
   listenForSessionNotifications: vi.fn(() => Promise.resolve(vi.fn())),
   listenForSubscriptionLoss: vi.fn(() => Promise.resolve(vi.fn())),
-  listenForRelayChanges: vi.fn(() => Promise.resolve(vi.fn())),
+  listenForHistoryChanges: vi.fn(() => Promise.resolve(vi.fn())),
   acknowledgeSessionAttention: vi.fn(() => Promise.resolve({ changed: false })),
   getSessionIndexProgress: vi.fn(() => new Promise(() => undefined)),
   getSessionInputStatus: vi.fn(),
@@ -154,7 +154,7 @@ beforeEach(() => {
   vi.mocked(listenForSubscriptionLoss).mockReset().mockResolvedValue(vi.fn());
   vi.mocked(renewSessionSubscriptions).mockReset().mockImplementation(async (ids) => ({ renewed_ids: ids, missing_ids: [] }));
   vi.mocked(updateSessionView).mockReset().mockResolvedValue(undefined);
-  vi.mocked(listenForRelayChanges).mockReset().mockResolvedValue(vi.fn());
+  vi.mocked(listenForHistoryChanges).mockReset().mockResolvedValue(vi.fn());
   vi.mocked(acknowledgeSessionAttention).mockReset().mockResolvedValue({ changed: false });
   vi.mocked(getSessionControl).mockClear();
   vi.mocked(getSessionIndexProgress).mockReset().mockImplementation(() => new Promise(() => undefined));
@@ -513,8 +513,8 @@ describe("sidebar view preference", () => {
 
 describe("retained session turns", () => {
   it("does not search history for a removed live row when the window start is unchanged", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
     const recent = { ...toolWindow(), previous_cursor: "same-start" };
     const updated = { ...recent, events: [{ ...recent.events[0], event_key: "replacement" }] };
@@ -530,8 +530,8 @@ describe("retained session turns", () => {
   });
 
   it.each([false, true])("backfills a smaller live replacement before publishing it over loaded earlier turns (reset: %s)", async reset => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
     const row = toolWindow().events[0];
     const prompt = (key: string) => ({ ...row, event_key: key, slot_key: key, type: "message", role: "user" });
@@ -584,8 +584,8 @@ describe("retained session turns", () => {
   });
 
   it("coalesces a scroll during refresh and moves with the refreshed cursor", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
     const initial = { ...toolWindow(), previous_cursor: "stale" };
     const refresh = deferred<WindowFixture>();
@@ -606,8 +606,8 @@ describe("retained session turns", () => {
   });
 
   it("waits for an earlier-window load before refreshing new live activity", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
     const initial = { ...toolWindow(), previous_cursor: "earlier" };
     const expanded = { ...initial, events: [{ ...initial.events[0], event_key: "older" }, ...initial.events], previous_cursor: null };
@@ -644,7 +644,7 @@ describe("retained session turns", () => {
   });
 });
 
-describe("useViewerState Relay updates", () => {
+describe("useViewerState history updates", () => {
   it("keeps the last good page visible while a followed session fails and clears its warning on recovery", async () => {
     let emit!: (update: import("./types").SessionUpdate) => void;
     vi.mocked(listenForSessionUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
@@ -670,8 +670,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("restores disclosure by stable slot on the new generation", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = trajectoryWindow();
     original.events[0] = { ...original.events[0], event_key: "window.v1.old.trajectory.v1.1", slot_key: "trajectory.v1.1" };
@@ -690,8 +690,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("commits a reset and its complete work membership in one render", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = workingTrajectoryWindow();
     const oldKey = original.events[0].event_key;
@@ -729,8 +729,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("keeps the last good revision after a failed reset and retries the whole window", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
@@ -753,8 +753,8 @@ describe("useViewerState Relay updates", () => {
 
   it.each(["switch", "collapse", "stop", "jump"] as const)(
     "honors a reader's %s while a replacement is pending", async (action) => {
-      let emit: ((change: RelayChange) => void) | undefined;
-      vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+      let emit: ((change: HistoryChange) => void) | undefined;
+      vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
       vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live"), session("next")], next_cursor: null, source_errors: [], pending_providers: [] });
       const original = workingTrajectoryWindow();
       const key = original.events[0].event_key;
@@ -787,8 +787,8 @@ describe("useViewerState Relay updates", () => {
   );
 
   it.each([true, false])("preserves a reopened completed turn through replacement while following is %s", async following => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = trajectoryWindow();
     original.events[0].trajectory!.status = "complete";
@@ -812,8 +812,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("keeps a manually collapsed turn closed through live resets", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
@@ -836,8 +836,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it.each(["complete", "absent"] as const)("commits a reset with %s working trajectory without reopening stale work", async (status) => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
@@ -889,8 +889,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it.each(["timeline", "trajectory"])("retains visible %s detail through live refreshes and refresh errors", async (location) => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const isTrajectory = location === "trajectory";
     const timelinePage = isTrajectory ? trajectoryWindow() : toolWindow();
@@ -952,8 +952,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("drops retained detail when the owner or snapshot generation changes", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const page = toolWindow();
     page.events.push({ ...page.events[0], event_key: "event.v1.2" });
@@ -987,8 +987,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("updates visible work while scrolled up and keeps it expanded on completion", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const active = trajectoryWindow();
     active.events[0].trajectory!.status = "working";
@@ -1030,8 +1030,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it.each([true, false])("keeps historical work expanded when newer work starts while following is %s", async (following) => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const history = trajectoryWindow().events[0];
     history.trajectory!.status = "complete";
@@ -1060,8 +1060,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("keeps a completed turn reopened by the reader expanded when the next turn begins", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
@@ -1093,8 +1093,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("auto-expands active work, refreshes its children, respects manual collapse and closes on completion", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const active = trajectoryWindow();
     active.events[0].trajectory!.status = "working";
@@ -1131,8 +1131,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("coalesces events during a pending refresh and still applies the newest batch", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
@@ -1167,8 +1167,8 @@ describe("useViewerState Relay updates", () => {
   });
 
   it("preserves expansion and updates items even when reading older events", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => {
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => {
       emit = handler;
       return Promise.resolve(vi.fn());
     });
@@ -1197,8 +1197,8 @@ describe("useViewerState Relay updates", () => {
 
   it("ignores unrelated session bodies and unregisters its listener", async () => {
     const stop = vi.fn();
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(stop); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(stop); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     windowFixture.mockResolvedValue(toolWindow());
     const { result, unmount } = renderHook(() => useViewerState());
@@ -1242,7 +1242,7 @@ describe("useViewerState refresh after message input", () => {
     expect(input).toHaveValue("Keep this conversation draft");
   });
 
-  it("refreshes after acceptance without a Relay notification and picks up delayed persistence without resending", async () => {
+  it("refreshes after acceptance without a history notification and picks up delayed persistence without resending", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const original = toolWindow();
     windowFixture.mockResolvedValue(original);
@@ -1583,8 +1583,8 @@ describe("useViewerState session-index signalling", () => {
   });
 
   it("keeps final replies unread while scrolled up and acknowledges when following resumes", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "1" });
     const { result } = renderHook(() => useViewerState());
@@ -1603,8 +1603,8 @@ describe("useViewerState session-index signalling", () => {
   });
 
   it("hides the jump button and acknowledges replies after manually scrolling to the end", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    let emit: ((change: HistoryChange) => void) | undefined;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "1" });
     const { container } = await act(async () => render(<ViewerPage />));
@@ -1739,16 +1739,16 @@ describe("useViewerState session-index signalling", () => {
     expect(unlisten).toHaveBeenCalledOnce();
   });
 
-  it("applies a row update after index and Relay hints without rereading the list", async () => {
+  it("applies a row update after index and history hints without rereading the list", async () => {
     const first = deferred<ListSessionsResponse>();
     let emitIndexChange: ((change: SessionIndexChangedEvent) => void) | undefined;
-    let emitRelayChange: ((change: RelayChange) => void) | undefined;
+    let emitHistoryChange: ((change: HistoryChange) => void) | undefined;
     vi.mocked(listenForSessionIndexChanges).mockImplementation((handler) => {
       emitIndexChange = handler;
       return Promise.resolve(vi.fn());
     });
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => {
-      emitRelayChange = handler;
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => {
+      emitHistoryChange = handler;
       return Promise.resolve(vi.fn());
     });
     vi.mocked(listSessions).mockReturnValueOnce(first.promise);
@@ -1757,7 +1757,7 @@ describe("useViewerState session-index signalling", () => {
 
     for (let index = 0; index < 5; index += 1) {
       act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
-      act(() => emitRelayChange?.({ session_key: null, reset: false }));
+      act(() => emitHistoryChange?.({ session_key: null, reset: false }));
     }
     expect(listSessions).toHaveBeenCalledOnce();
     const initial = session("codex:first-result");
@@ -2407,9 +2407,9 @@ describe("useViewerState agent communication detail", () => {
   });
 
   it.each(["question_reply", "message"])("clears question badges from resolved %s pages despite a stale catalog", async (type) => {
-    let emit: ((change: RelayChange) => void) | undefined;
+    let emit: ((change: HistoryChange) => void) | undefined;
     let indexChange: ((change: SessionIndexChangedEvent) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    vi.mocked(listenForHistoryChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listenForSessionIndexChanges).mockImplementation((handler) => { indexChange = handler; return Promise.resolve(vi.fn()); });
     const stale = { ...session("codex:communication"), question_attention: { required_count: 0, available_count: 2 } };
     vi.mocked(listSessions).mockResolvedValue({ sessions: [stale, session("codex:next")], next_cursor: null, source_errors: [], pending_providers: [] });
@@ -2788,9 +2788,9 @@ describe("semantic session delivery", () => {
 
   it("does not reload a timeline for its own initial reader notification", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    let emit: ((change: RelayChange) => void) | undefined;
+    let emit: ((change: HistoryChange) => void) | undefined;
     let indexChange: ((change: SessionIndexChangedEvent) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation(async (handler) => { emit = handler; return () => {}; });
+    vi.mocked(listenForHistoryChanges).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listenForSessionIndexChanges).mockImplementation(async (handler) => { indexChange = handler; return () => {}; });
     const first = deferred<void>();
     vi.mocked(openSession).mockImplementation(async (request) => {

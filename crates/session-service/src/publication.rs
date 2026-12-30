@@ -1076,7 +1076,7 @@ impl<H> SessionService<H, crate::Publication<'_>> {
       if !affected(sub) {
         return true;
       }
-      // Owners receive the relay reset. A grant sees only its exact interests.
+      // Owners receive the reader reset. A grant sees only its exact interests.
       if sub.session_scope.is_some() {
         guest_interests.push(SessionReleaseRequest {
           subscription_id: id.clone(),

@@ -98,9 +98,9 @@ pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json
       })),
       // Operational state is host-wide and must not disclose other sessions,
       // provider roots, errors, counters, or the owner's read markers.
-      "get_relay_status" => Ok(json!({
-        "settings": { "mode": "automatic", "endpoint": "", "include_native": false },
-        "active_endpoint": null, "phase": "live", "native": false, "error": null
+      "get_reader_status" => Ok(json!({
+        "settings": { "include_native": false },
+        "phase": "live", "error": null
       })),
       "get_session_index_progress" => Ok(json!({
         "revision": "0", "is_refreshing": false, "activity": "idle",
@@ -138,7 +138,7 @@ pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json
       Json(value).into_response()
     }
     // An index failure can contain paths/provider details outside this share.
-    // Do not relay raw diagnostics from shared service internals to guests.
+    // Do not forward raw diagnostics from shared service internals to guests.
     Ok(Err((StatusCode::TOO_MANY_REQUESTS, detail))) if detail.0["error"] == SESSION_LIST_CAPACITY_ERROR => {
       error(StatusCode::TOO_MANY_REQUESTS, SESSION_LIST_CAPACITY_ERROR).into_response()
     }
@@ -157,7 +157,7 @@ fn prepare(share: &mut SharedRequest) -> Result<(), &'static str> {
   };
   let request = share.payload.get_mut("request");
   match share.command.as_str() {
-    "health" | "list_sessions" | "get_relay_status" | "get_session_index_progress" => Ok(()),
+    "health" | "list_sessions" | "get_reader_status" | "get_session_index_progress" => Ok(()),
     "open_session_list" | "release_session_list" => {
       let request = request.ok_or("Missing session list request")?;
       if let Some(parent) = request.get("parent_session_key").filter(|value| !value.is_null()) {
@@ -600,7 +600,8 @@ mod tests {
       "upload_image_chunk",
       "release_image_upload",
       "retry_session_index",
-      "configure_relay",
+      "configure_reader",
+      "get_session_context",
       "get_machine_settings",
       "get_rpc_runtime_profiles",
       "validate_rpc_runtime_profile",
@@ -813,7 +814,7 @@ mod tests {
       .unwrap();
     assert!(idle.starts_with(b":"));
     // The broadcaster is filtered before any host-wide data reaches guests.
-    let _ = events.send(ViewerEvent::new("relay-status", json!({"secret":"hidden-path"})));
+    let _ = events.send(ViewerEvent::new("reader-status", json!({"secret":"hidden-path"})));
     assert!(
       tokio::time::timeout(Duration::from_millis(50), stream.frame())
         .await

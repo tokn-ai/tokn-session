@@ -20,7 +20,7 @@ vi.mock("../components/SessionDrawer", () => ({ SessionDrawer: ({ children }: { 
 vi.mock("../components/Inspector", () => ({ Inspector: () => null }));
 vi.mock("../components/StatusBar", () => ({ StatusBar: ({ settings_trigger_ref }: { settings_trigger_ref: RefObject<HTMLButtonElement | null> }) =>
   <button ref={settings_trigger_ref}>Settings</button> }));
-vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null }));
+vi.mock("../components/ReaderConnection", () => ({ ReaderConnection: () => null }));
 vi.mock("../components/Conversation", () => ({ Conversation: () => null }));
 vi.mock("../components/ProjectWorkspace", () => ({ RegisterProjectDialog: () => null, ManagedSessionControls: () => null, ManagedPiDialog: () => null }));
 vi.mock("../components/Sidebar", () => ({ Sidebar: ({ workspace_available, on_new_session }: { workspace_available: boolean; on_new_session: () => void }) =>

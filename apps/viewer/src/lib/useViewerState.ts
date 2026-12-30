@@ -18,7 +18,7 @@ import {
   getSessionIndexProgress as apiGetSessionIndexProgress,
   listenForSessionIndexChanges as apiListenForSessionIndexChanges,
   listenForSessionIndexProgress as apiListenForSessionIndexProgress,
-  listenForRelayChanges as apiListenForRelayChanges,
+  listenForHistoryChanges as apiListenForHistoryChanges,
   listenForTransportReconnect as apiListenForTransportReconnect,
   listenForSessionUpdates as apiListenForSessionUpdates,
   listenForSessionNotifications as apiListenForSessionNotifications,
@@ -181,7 +181,7 @@ export function useViewerState(visible = true) {
     acknowledgeSessionAttention, getSessionIndexProgress,
     openSession, releaseSession, requestSessionIndexRetry,
     loadSessionDetails, inspectSessionEvent, renewSessionSubscriptions,
-    listenForSessionIndexChanges, listenForSessionIndexProgress, listenForRelayChanges,
+    listenForSessionIndexChanges, listenForSessionIndexProgress, listenForHistoryChanges,
     listenForTransportReconnect, listenForSessionUpdates, listenForSessionNotifications, listenForSubscriptionLoss,
   } = useMemo(() => ({
     acknowledgeSessionAttention: (request: Parameters<typeof apiAcknowledgeSessionAttention>[0]) => apiAcknowledgeSessionAttention(request, send),
@@ -194,7 +194,7 @@ export function useViewerState(visible = true) {
     requestSessionIndexRetry: () => apiRequestSessionIndexRetry(send),
     listenForSessionIndexChanges: (handler: Parameters<typeof apiListenForSessionIndexChanges>[0]) => apiListenForSessionIndexChanges(handler, subscribe),
     listenForSessionIndexProgress: (handler: Parameters<typeof apiListenForSessionIndexProgress>[0]) => apiListenForSessionIndexProgress(handler, subscribe),
-    listenForRelayChanges: (handler: Parameters<typeof apiListenForRelayChanges>[0]) => apiListenForRelayChanges(handler, subscribe),
+    listenForHistoryChanges: (handler: Parameters<typeof apiListenForHistoryChanges>[0]) => apiListenForHistoryChanges(handler, subscribe),
     listenForTransportReconnect: (handler: Parameters<typeof apiListenForTransportReconnect>[0]) => apiListenForTransportReconnect(handler, subscribe),
     listenForSessionUpdates: (handler: Parameters<typeof apiListenForSessionUpdates>[0]) => apiListenForSessionUpdates(handler, subscribe),
     listenForSessionNotifications: (handler: Parameters<typeof apiListenForSessionNotifications>[0]) => apiListenForSessionNotifications(handler, subscribe),
@@ -323,7 +323,7 @@ export function useViewerState(visible = true) {
     eventRead.current = null;
     const refresh = queuedRefresh.current;
     queuedRefresh.current = null;
-    // Opening a source can itself produce Relay and index hints. A healthy live
+    // Opening a source can itself produce history and index hints. A healthy live
     // subscription covers that revision and buffers concurrent pushes.
     // A disconnected reader still needs the queued read.
     if (!refresh || (refresh === "hint" && semanticLive.current.has(sessionKey))) return;
@@ -1104,7 +1104,7 @@ export function useViewerState(visible = true) {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenForRelayChanges((change) => {
+    void listenForHistoryChanges((change) => {
       if (disposed) return;
       if (change.reset) {
         if (!change.session_key || change.session_key === selectedSessionKeyRef.current) windows.clear();

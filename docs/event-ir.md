@@ -145,7 +145,7 @@ match; unrelated or malformed records break correlation. Checkpoints without a
 usable window ID receive an adapter key scoped to that checkpoint. Completion
 notices from a different turn remain separate when no explicit operation link exists.
 This projection never deletes earlier transcript rows
-or reconstructs the compacted model context. Relay native data stays an optional
+or reconstructs the compacted model context. Native inspection data stays an optional
 sibling; no `native` field is added to this event.
 
 Provider evidence: pinned `vendor/codex` rollout policy and compaction code,
@@ -268,8 +268,8 @@ records are system-role context messages with extension attribution, original
 native content/details, and the provider's `display` flag in provenance.
 Hidden content remains in JSONL; pretty output and browser rows show only a
 placeholder, including for unsupported hidden custom-message shapes. Discord
-does not publish extension messages. Hidden messages do not count toward the
-relay's recent-message replay window. Recognized branch summaries,
+does not publish extension messages. The pet client also filters hidden observations.
+Recognized branch summaries,
 labels, session names, leaf changes, and active tools are metadata.
 
 Pi assistant `stopReason: error` or a nonempty `errorMessage` produces an error
@@ -286,7 +286,7 @@ content from the same native record. Repeated native failures are not deduplicat
 by message text. Diagnostic metadata and lifecycle/tool native payloads preserve
 provider codes, retry flags, and native correlation fields. Errors also carry
 their own optional `native` payload, so inspecting an error does not depend on
-neighboring diagnostic records or enabling full Relay native snapshots. Older
+neighboring diagnostic records or enabling full native snapshots. Older
 serialized errors without `native` still decode; Rust struct literals must now
 provide `native: None` or the originating provider record. The Inspector separates
 this payload from normalized JSON and applies its existing size bounds. Pi native
@@ -333,4 +333,4 @@ activity/focus and lease handling. Validated response cancellations and turn
 interruption/cancellation lifecycle records clear pending work as neutral
 outcomes. Broader authoritative Pet runtime state remains follow-up work;
 Pi historical logs do not contain the live agent/turn boundaries, so
-those require a separate bridge feature. DSH relay/input remain separate work.
+those require a separate bridge feature.

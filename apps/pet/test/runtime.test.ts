@@ -4,7 +4,7 @@ import {
   WorkerRuntime,
   type PetWorker
 } from "../src/runtime";
-import { relayEvent } from "./fixtures";
+import { petEvent } from "./fixtures";
 
 describe("WorkerRuntime", () => {
   test("serializes a worker lifecycle and event handling", async () => {
@@ -24,8 +24,8 @@ describe("WorkerRuntime", () => {
     const runtime = new WorkerRuntime(worker);
 
     await runtime.start();
-    await runtime.enqueue(relayEvent({ topic: "first" }));
-    await runtime.enqueue(relayEvent({ topic: "second" }));
+    await runtime.enqueue(petEvent({ topic: "first" }));
+    await runtime.enqueue(petEvent({ topic: "second" }));
     await runtime.stop();
 
     expect(calls).toEqual(["start", "first", "second", "stop"]);
@@ -50,8 +50,8 @@ describe("WorkerRuntime", () => {
     });
 
     await runtime.start();
-    await runtime.enqueue(relayEvent({ topic: "bad" }));
-    await runtime.enqueue(relayEvent({ topic: "good" }));
+    await runtime.enqueue(petEvent({ topic: "bad" }));
+    await runtime.enqueue(petEvent({ topic: "good" }));
     await runtime.stop();
 
     expect(errors).toEqual(["boom"]);
@@ -84,11 +84,11 @@ describe("WorkerRuntime", () => {
     );
 
     await runtime.start();
-    await runtime.enqueue(relayEvent({ topic: "first" }));
+    await runtime.enqueue(petEvent({ topic: "first" }));
     await firstStarted;
 
     let secondEnqueued = false;
-    const second = runtime.enqueue(relayEvent({ topic: "second" })).then(() => {
+    const second = runtime.enqueue(petEvent({ topic: "second" })).then(() => {
       secondEnqueued = true;
     });
     await Bun.sleep(1);

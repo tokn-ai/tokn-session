@@ -79,7 +79,7 @@ fn uninitialized_reader() -> RuntimeInfo {
   RuntimeInfo {
     runtime_id: "reader".into(),
     instance_id: "reader:uninitialized".into(),
-    name: "Session reader / Relay".into(),
+    name: "Session reader".into(),
     kind: RuntimeKind::Reader,
     execution_kind: RuntimeExecutionKind::Embedded,
     ownership: RuntimeOwnership::Daemon,

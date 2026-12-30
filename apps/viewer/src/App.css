@@ -3451,7 +3451,7 @@ button:disabled {
   }
 }
 /* Status panels float over the timeline without changing its layout. */
-.relay-connection {
+.connection-menu {
   flex: 0 1 auto;
   min-width: 0;
   max-width: min(420px, 45vw);
@@ -3490,7 +3490,7 @@ button:disabled {
 
 @media (max-width: 860px) {
   .status-bar { gap: 6px; padding-inline: 6px; }
-  .relay-connection { max-width: 42vw; }
+  .connection-menu { max-width: 42vw; }
   .status-bar__connection, .status-bar__index, .status-bar__updates, .status-bar__settings { min-height: 40px; }
   .session-composer textarea { min-height: 64px; padding-right: 18px; }
   .session-composer__send { width: 40px; height: 40px; }

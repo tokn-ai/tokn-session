@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tokn_session_core::Provider;
 use tokn_session_source::{ProviderRoot, providers::provider_roots};
 
-use crate::{ViewerService, model::ViewerProvider, relay::RelayStatus};
+use crate::{ViewerService, model::ViewerProvider, reader::ReaderStatus};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineSettingsSnapshot {
@@ -19,7 +19,7 @@ pub struct MachineSettingsSnapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineReaderSettings {
-  pub status: RelayStatus,
+  pub status: ReaderStatus,
   pub editable: bool,
   pub edit_reason: Option<String>,
 }
@@ -27,8 +27,7 @@ pub struct MachineReaderSettings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineSourceSettings {
   pub provider: ViewerProvider,
-  /// Host-environment discovery locations. An explicitly external reader may
-  /// use a different service; these paths do not claim that service's roots.
+  /// Discovery locations resolved by the host.
   pub locations: Vec<MachineSourceLocation>,
   pub error: Option<String>,
 }
@@ -65,7 +64,7 @@ impl ViewerService {
     Ok(MachineSettingsSnapshot {
       version: 1,
       reader: MachineReaderSettings {
-        status: self.relay.status(),
+        status: self.reader.status(),
         editable: false,
         edit_reason: Some("Reader configuration can be changed in this machine's desktop app.".into()),
       },
@@ -142,7 +141,7 @@ mod tests {
     assert_eq!(value["sources"].as_array().unwrap().len(), ViewerProvider::ALL.len());
     assert_eq!(
       value["reader"]["status"],
-      serde_json::to_value(service.relay.status()).unwrap()
+      serde_json::to_value(service.reader.status()).unwrap()
     );
     assert_eq!(
       service.session_index_progress().body.pending_jobs,

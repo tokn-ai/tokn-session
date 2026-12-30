@@ -6,9 +6,11 @@ authenticator codes locally and browsers unlock sessions with a host-owned
 passkey. See [authenticator pairing](hub-pairing.md) for the encrypted workflow.
 The Hub administrator uses a separate passkey to manage host routes.
 
-The existing `tokn-session-relay` remains the local provider event feed.
-The Hub does not index histories or replicate sessions. Each host owns its
-catalog and validates session keys using the existing viewer API.
+Each host owns its session catalog, history reader and runtime controls.
+The Hub carries encrypted Viewer API requests and events between clients
+and the selected host, which validates session keys and permissions.
+[Local pets](../apps/pet/README.md) observe the daemon directly. The same
+host can serve local and remote clients concurrently.
 
 ## Local setup
 

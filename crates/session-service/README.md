@@ -15,7 +15,7 @@ adapters own native connections.
 | --- | --- |
 | `index`, `local` | Resolve indexed and trusted local selections. |
 | `reader`, `journal` | Stage changes, validate identity and publish a complete generation-scoped journal revision. |
-| `server`, `subscription`, `protocol` | Share followers and commit engine transactions over embedded channels or Relay. |
+| `server`, `subscription`, `protocol` | Share followers and commit engine transactions over embedded channels or the loopback snapshot protocol. |
 | `reading`, `cursor` | Retain windows and dependencies, seek within a generation and inspect exact committed observations. |
 | `activity`, `live_output` | Manage bounded reader caches and transient output per runtime instance. The engine folds the observations. |
 | `delivery`, `model`, `publication` | Define queries and updates, project through `Projector`, manage leases and publish snapshots or deltas. |

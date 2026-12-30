@@ -45,7 +45,7 @@ impl RecordEnvelope {
   }
 }
 
-/// A live follower needs row positions for Relay delivery and reconciliation.
+/// A live follower needs row positions for snapshot delivery and reconciliation.
 /// A detached page can move trimmed rows directly into its immutable batch.
 pub(super) trait PageOutput {
   fn opening_rows(self) -> OpeningRows

@@ -15,26 +15,19 @@ pub mod watcher;
 use serde::{Deserialize, Serialize};
 use tokn_session_core::{Provider, SessionHeader};
 mod context;
-mod feed;
 pub mod file_version;
-mod project;
+mod pi_cursor;
 pub mod providers;
-mod record_index;
-mod snapshot_tailer;
-mod tailer;
 mod transcript;
-pub use context::{ProjectContext, SessionContext};
-pub use feed::{DEFAULT_POLL_INTERVAL, DEFAULT_REPLAY_MESSAGES, FeedConfig, NewFileReplay, SourceFeed};
-pub use providers::{PROVIDERS, provider_roots};
-use tailer::FileState as JsonlReader;
-pub use tailer::{ProviderRoot, RecordOperation, SessionTailer, SourceEvent, SourceRecord, TailUpdate};
+pub use context::{ProjectContext, RecordOperation, SessionContext, SourceRecord};
+pub use providers::{PROVIDERS, ProviderRoot, SourceConfig, provider_roots};
 
-pub fn default_config(native: bool) -> Result<FeedConfig, String> {
+pub fn default_config(native: bool) -> Result<SourceConfig, String> {
   let mut roots = Vec::new();
   for provider in PROVIDERS {
     roots.extend(provider_roots(provider, None)?);
   }
-  let mut config = FeedConfig::new(roots);
+  let mut config = SourceConfig::new(roots);
   config.include_native = native;
   Ok(config)
 }

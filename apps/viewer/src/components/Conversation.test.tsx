@@ -250,8 +250,6 @@ describe("Conversation quick filter", () => {
     rerender(<Conversation {...view} history_source="native" />);
     expect(screen.getByText("Agent connection")).toBeVisible();
     expect(screen.queryByText("Saved records")).toBeNull();
-    rerender(<Conversation {...view} history_source="relay" />);
-    expect(screen.getByText("Relay")).toBeVisible();
   });
   it("keeps session metadata behind a disclosure and closes it when switching sessions", () => {
     const view = props({ session: { ...SESSION, project: "Viewer", cwd: "/work/viewer" } });

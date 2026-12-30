@@ -3,18 +3,20 @@ import { describe, expect, test } from "bun:test";
 import { parseArgs } from "../src/cli";
 
 describe("pet CLI", () => {
-  test("parses routing and Relay options", () => {
+  test("parses routing and daemon client options", () => {
     expect(parseArgs([
       "--config",
       "/tmp/pet.yaml",
-      "--stdin",
+      "--client-bin", "/bin/client",
+      "--session-bin", "/bin/session",
       "--queue-capacity",
       "32"
     ])).toEqual({
       kind: "run",
       options: {
         config: "/tmp/pet.yaml",
-        stdin: true,
+        client_bin: "/bin/client",
+        session_bin: "/bin/session",
         queue_capacity: 32
       }
     });

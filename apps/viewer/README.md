@@ -19,10 +19,10 @@ The [Rust engine](../../crates/session-engine/README.md) assembles messages,
 tools, turns and activity on the host. The Viewer opens recent turns
 and pages automatically in either direction. Adjacent pages overlap to
 keep the current row in place while each tab follows live status. Use a
-matching Viewer protocol 8 host.
+matching Viewer protocol 9 host.
 
-Open **Session details** to see the current history source. Saved records,
-an agent connection and Relay all support reading. The composer checks
+Open **Session details** to see the current history source. The reader uses saved records
+or an existing verified agent connection. The composer checks
 available actions independently. Stop sends the target from the displayed
 control status, and live questions retain the observed callback identity.
 
@@ -33,13 +33,11 @@ snapshot. [sessionSubscriptions.ts](src/lib/sessionSubscriptions.ts) retains
 unchanged cards and clears details when their source changes. See the
 [delivery contract](../../docs/viewer-session-updates.md).
 
-## Reading modes
+## Reading sessions
 
-**Automatic** uses the host's embedded session service and per-source
+The selected host uses its embedded session service and per-source
 watchers. Polling recovers missed writes. Enable native Inspector records
-only when needed. **External** connects to a separately started
-`tokn-viewer-api snapshot` endpoint. The embedded service continues to
-handle providers the endpoint does not offer.
+on that machine only when needed. Choose Machines to change the host.
 
 The host applies the requested detail level and scope before delivery.
 The active session can request work members or details on demand.
@@ -273,7 +271,7 @@ When a runtime supplies a live response, its text and tools appear beneath the
 latest recorded turn. The **Working** indicator clears when the preview ends.
 The same scroll position applies while the response streams.
 
-Relay batches refresh existing timeline and expanded child items without
+History changes refresh existing timeline and expanded child items without
 discarding loaded history. Scrolling follows new work only at the bottom;
 reading older rows preserves the scroll anchor. Local indexing also refreshes
 the selected session after successful body updates, including progress that
@@ -325,7 +323,7 @@ from sessions available. Subsequent launches can use the saved index immediately
 
 ## Architecture
 
-React uses typed requests to the local host or remote Relay. Provider records
+React uses typed requests to the selected local or remote host. Provider records
 normalize to `AgentEvent` before the session engine builds the logical items.
 An unavailable source cannot hide sessions from other providers.
 

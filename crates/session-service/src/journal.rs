@@ -609,7 +609,7 @@ fn sized_records(records: Vec<SourceRecord>, index: &[RecordIndex]) -> Vec<Sized
 
 use tokn_session_source::reader::check_cancelled;
 
-/// Keep the private journal's flattened Relay encoding while serializing its
+/// Keep the private journal's flattened Snapshot encoding while serializing its
 /// large normalized payload only once. The small envelope contains no bodies.
 #[derive(serde::Serialize)]
 struct RecordEnvelope<'a> {

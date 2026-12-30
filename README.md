@@ -17,6 +17,11 @@ and handles explicit actions through verified connections. Read earlier
 turns without losing the live edge. Use `show --format jsonl` to export
 individual source observations.
 
+The [pet supervisor](apps/pet/README.md), [terminal companion](apps/terminal-pet/README.md)
+and [Discord publisher](apps/discord-pet/README.md) use the local daemon
+through the same SDK. For a custom consumer, subscribe with the SDK and
+read committed windows by session key. See the [session architecture](docs/session-architecture.md).
+
 This development branch changes the wire formats. Build the Viewer, host and
 SDK from the same checkout. See [performance measurements](docs/viewer-performance.md)
 for what has been measured and where full reads are still needed.
@@ -35,7 +40,6 @@ The package is named `tokn-session-cli`; its executable is `tokn-session`.
 Optional services are installed separately:
 
 ```sh
-cargo install tokn-session-relay --version 0.1.1 --locked
 cargo install tokn-session-hub --version 0.1.1 --locked
 cargo install tokn-viewer-api --version 0.1.1 --locked
 ```

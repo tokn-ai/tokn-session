@@ -206,9 +206,6 @@ impl ViewerService {
   }
 
   pub(super) fn indexed_input_header(&self, locator: &SessionLocator) -> Result<SessionHeader, String> {
-    if self.relay.status().settings.mode == crate::relay::RelayMode::External {
-      return Err("Message input is unavailable through the external snapshot connection. Connect to that machine's viewer API instead.".into());
-    }
     if !matches!(
       locator.provider,
       ViewerProvider::Codex

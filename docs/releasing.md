@@ -3,7 +3,7 @@
 ## Version 0.1.1
 
 The publishable workspace crates share version `0.1.1`. The desktop viewer,
-Apell guest and native RPC test harness have `publish = false`. Before this release,
+pet client, Apell guest and native RPC test harness have `publish = false`. Before this release,
 only the Codex, Pi, and OpenCode
 protocol crates shipped as `0.1.0`. Use the publish script's `--list` mode below
 to check which current versions are already available on crates.io.
@@ -13,7 +13,8 @@ usage and history metadata are exposed through additive accessors.
 Every crate includes its README, MIT license, and any test fixtures it needs.
 Internal dependencies have both a local path and a `0.1.1` registry requirement.
 The binaries are `tokn-session` (package `tokn-session-cli`),
-`tokn-session-relay`, `tokn-session-hub`, and `tokn-viewer-api`.
+`tokn-session-hub`, and `tokn-viewer-api`. The pet client is a private
+workspace binary and stays out of the registry release.
 Browser assets and desktop bundles are separate distributions.
 
 ## Validate
@@ -31,7 +32,7 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 cargo run -p tokn-session-cli --locked -- list --source codex --session-dir crates/codex/fixtures --limit 1
 cargo +1.95.0 check --workspace --exclude tokn-session-viewer --all-targets --locked
-cargo package --workspace --exclude tokn-session-viewer --exclude tokn-interaction-tests --exclude tokn-session-apell --locked
+cargo package --workspace --exclude tokn-session-viewer --exclude tokn-interaction-tests --exclude tokn-session-apell --exclude tokn-pet-client --locked
 ```
 
 Packaging verifies the publishable crates without uploading. Cargo orders

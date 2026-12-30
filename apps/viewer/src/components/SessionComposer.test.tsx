@@ -310,7 +310,7 @@ describe("SessionComposer", () => {
   it.each([
     "This Pi history is not viewer-owned.",
     "Project session input is unavailable on this remote connection.",
-    "External reader connections are read-only.",
+    "Shared sessions are read-only.",
     "Another viewer owns this Pi session.",
   ])("keeps unavailable Pi input gated: %s", async (message) => {
     // Availability is authoritative even if an incompatible host includes

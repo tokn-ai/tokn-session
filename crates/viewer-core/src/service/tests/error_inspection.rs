@@ -115,8 +115,8 @@ async fn error_inspection_uses_each_provider_record_without_optional_native_load
   ] {
     let (_directory, locator, expected) = error_history(provider);
     let service = indexed_reader(&locator);
-    assert!(!service.relay.status().settings.include_native);
-    assert!(service.relay.covers(provider));
+    assert!(!service.reader.status().settings.include_native);
+    assert!(service.reader.configured());
     let loaded = service.load_verified(&locator).unwrap();
     let indices = loaded
       .events
@@ -143,7 +143,7 @@ async fn error_inspection_uses_each_provider_record_without_optional_native_load
       assert_eq!(detail.native, Some(native), "{provider:?}");
       assert!(!detail.is_hidden);
     }
-    service.relay.shutdown().await;
+    service.reader.shutdown().await;
   }
 }
 
@@ -209,9 +209,8 @@ fn oversized_error_native_keeps_the_existing_inspector_bound() {
 }
 
 #[tokio::test]
-async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
+async fn pi_reader_error_inspection_keeps_native_and_the_displayed_snapshot() {
   use std::{io::Write, time::Duration};
-  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   for include_native in [false, true] {
     let directory = tempfile::tempdir().unwrap();
@@ -225,35 +224,15 @@ async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
         first.clone(),
       ],
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, directory.path().into())]);
-    config.include_native = include_native;
-    config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
-    let mut changes = service.relay.changes.subscribe();
-    service
-      .relay
-      .configure(crate::relay::RelaySettings {
-        mode: crate::relay::RelayMode::External,
-        endpoint,
-        include_native,
-      })
-      .unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-      while !service.relay.has_catalog() {
-        changes.recv().await.unwrap();
-      }
-    })
-    .await
-    .unwrap();
     let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Pi,
       session_id: "fixture".into(),
       source_path: path.clone(),
     };
+    service.reader.configure_fixture(&locator, include_native);
+    let mut changes = service.reader.changes.subscribe();
     let session_key = encode_session_key(&locator).unwrap();
     let load_service = service.clone();
     let load_locator = locator.clone();
@@ -285,7 +264,7 @@ async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
     })
     .await
     .unwrap();
-    assert!(service.relay.follow_error(&locator).is_none());
+    assert!(service.reader.follow_error(&locator).is_none());
     let inspect = |index| {
       let service = service.clone();
       let mut request = inspection_request(&locator, index);
@@ -300,17 +279,15 @@ async fn pi_relay_error_inspection_keeps_native_and_the_displayed_snapshot() {
     assert_eq!(pinned.native, Some(first.clone()));
     assert!(pinned.event.get("native").is_none());
     assert!(inspect(second_index).await.is_err());
-    assert!(Arc::ptr_eq(&initial, &service.relay.load(&locator).unwrap()));
-    let advance_relay = service.relay.clone();
+    assert!(Arc::ptr_eq(&initial, &service.reader.load(&locator).unwrap()));
+    let advance_reader = service.reader.clone();
     let advance_locator = locator.clone();
-    let latest = tokio::task::spawn_blocking(move || advance_relay.advance(&advance_locator))
+    let latest = tokio::task::spawn_blocking(move || advance_reader.advance(&advance_locator))
       .await
       .unwrap()
       .unwrap();
     assert!(!Arc::ptr_eq(&initial, &latest));
     assert_eq!(inspect(second_index).await.unwrap().native, Some(second));
     assert_eq!(inspect(first_index).await.unwrap().native, Some(first));
-    server.abort();
-    let _ = server.await;
   }
 }

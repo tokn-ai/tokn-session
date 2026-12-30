@@ -883,6 +883,10 @@ pub enum Event {
   ManagedSessionChanged(SessionSnapshot),
   SessionNotification(SessionNotification),
   SessionUpdated(Box<crate::SessionDelta>),
+  /// An already observed session committed a new window or a follow error.
+  HistoryChanged {
+    session_key: String,
+  },
   HistoryReset {
     session_key: Option<String>,
   },
@@ -908,6 +912,7 @@ impl Event {
       Self::ManagedSessionChanged(snapshot) => snapshot.session_key.as_deref(),
       Self::SessionNotification(notification) => Some(&notification.session_key),
       Self::SessionUpdated(update) => Some(&update.session_key),
+      Self::HistoryChanged { session_key } => Some(session_key),
       Self::HistoryReset { session_key }
       | Self::LiveOutputChanged { session_key }
       | Self::InteractionsChanged { session_key }
@@ -922,6 +927,9 @@ impl Event {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SessionNotification {
   pub session_key: String,
+  pub updated_at_ms: Option<i64>,
+  #[serde(default)]
+  pub removed: bool,
   pub is_running: bool,
   pub latest_assistant_message: Option<AssistantMessagePreview>,
   pub message_revision: Option<String>,
@@ -958,7 +966,7 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
     "session-updated" => Event::SessionUpdated(
       serde_json::from_value(event.payload).map_err(|_| Error::InvalidResponse("Invalid session update.".into()))?,
     ),
-    "relay-changed" => {
+    "history-changed" => {
       #[derive(Deserialize)]
       struct Change {
         session_key: Option<String>,
@@ -966,11 +974,14 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
       }
       let change: Change =
         serde_json::from_value(event.payload).map_err(|_| Error::InvalidResponse("Invalid history reset.".into()))?;
-      if !change.reset {
+      if change.reset {
+        Event::HistoryReset {
+          session_key: change.session_key,
+        }
+      } else if let Some(session_key) = change.session_key {
+        Event::HistoryChanged { session_key }
+      } else {
         return Ok(None);
-      }
-      Event::HistoryReset {
-        session_key: change.session_key,
       }
     }
     "session-live-output-changed" => {
@@ -1600,17 +1611,16 @@ mod tests {
       decode_event(raw("session-notification", json!({"is_running": false}))),
       Err(Error::InvalidResponse(_))
     ));
-    assert!(
-      decode_event(raw("relay-changed", json!({"session_key":"opaque", "reset":false})))
-        .unwrap()
-        .is_none()
-    );
     assert!(matches!(
-      decode_event(raw("relay-changed", json!({"session_key":null,"reset":true}))).unwrap(),
+      decode_event(raw("history-changed", json!({"session_key":"opaque", "reset":false}))).unwrap(),
+      Some(Event::HistoryChanged { session_key }) if session_key == "opaque"
+    ));
+    assert!(matches!(
+      decode_event(raw("history-changed", json!({"session_key":null,"reset":true}))).unwrap(),
       Some(Event::HistoryReset { session_key: None })
     ));
     for (event, payload) in [
-      ("relay-changed", json!({"session_key":"opaque","reset":true})),
+      ("history-changed", json!({"session_key":"opaque","reset":true})),
       ("session-live-output-changed", json!({"session_key":"opaque"})),
     ] {
       assert_eq!(
@@ -1618,7 +1628,7 @@ mod tests {
         Some("opaque")
       );
     }
-    for name in ["session-updated", "session-live-output-changed", "relay-changed"] {
+    for name in ["session-updated", "session-live-output-changed", "history-changed"] {
       assert!(matches!(
         decode_event(raw(name, json!({}))),
         Err(Error::InvalidResponse(_))

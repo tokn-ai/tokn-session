@@ -2,7 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
-import { asObject } from "./protocol";
+import { asObject } from "@tokn/pet-client/protocol";
 import { writeFileAtomically } from "./storage";
 
 export interface DiscordConfig {

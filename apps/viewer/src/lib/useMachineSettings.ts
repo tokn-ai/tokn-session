@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { configureRelay, getMachineSettings, listenForRelayStatus } from "./tauri";
+import { configureReader, getMachineSettings, listenForReaderStatus } from "./tauri";
 import { captureTransport, type CommandInvoker, type EventSubscriber } from "./transport";
-import type { MachineSettingsSnapshot, RelaySettings, RelayStatus } from "./types";
+import type { MachineSettingsSnapshot, ReaderSettings, ReaderStatus } from "./types";
 
 const describe = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -15,7 +15,7 @@ export function useMachineSettings(local: boolean, transport_override?: { invoke
   const alive = useRef(false);
   const lifetime = useRef(0);
   const revision = useRef(0);
-  const latest_status = useRef<RelayStatus | null>(null);
+  const latest_status = useRef<ReaderStatus | null>(null);
 
   useEffect(() => {
     if (!enabled) { setSettings(null); setLoading(false); setError(null); return; }
@@ -28,7 +28,7 @@ export function useMachineSettings(local: boolean, transport_override?: { invoke
     setError(null);
     void (async () => {
       try {
-        const unlisten = await listenForRelayStatus((status) => {
+        const unlisten = await listenForReaderStatus((status) => {
           if (!current) return;
           revision.current += 1;
           latest_status.current = status;
@@ -60,11 +60,11 @@ export function useMachineSettings(local: boolean, transport_override?: { invoke
     return () => { current = false; alive.current = false; lifetime.current += 1; stop?.(); };
   }, [attempt, enabled, local, transport]);
 
-  const applyReader = useCallback(async (draft: RelaySettings) => {
+  const applyReader = useCallback(async (draft: ReaderSettings) => {
     if (!local || !settings?.reader.editable) throw new Error("Reader settings are read-only for this machine.");
     const before = revision.current;
     const epoch = lifetime.current;
-    const status = await configureRelay({ ...draft, endpoint: draft.endpoint.trim() }, transport.invoke);
+    const status = await configureReader(draft, transport.invoke);
     if (!alive.current || lifetime.current !== epoch) throw new Error("Machine settings changed while applying. Reload the settings to check the saved value.");
     if (revision.current === before) {
       revision.current += 1;

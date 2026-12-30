@@ -7,7 +7,7 @@ use tokn_session_engine::{Events, RecordEdit, SessionState, Transaction};
 use crate::protocol::*;
 use crate::window::WindowSource;
 
-pub struct RelayCatalog {
+pub struct SnapshotCatalog {
   pub entries: Vec<SourceEntry>,
   pub providers: Vec<Provider>,
   pub native: bool,
@@ -63,7 +63,7 @@ impl Input {
       }
     })
     .await
-    .map_err(|_| "Relay response timed out")??;
+    .map_err(|_| "Snapshot response timed out")??;
     match received {
       Delivery {
         frame: Frame::Error { message },
@@ -97,7 +97,7 @@ async fn connect(
     Connection::Tcp(endpoint) => {
       let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(local_endpoint(endpoint)?))
         .await
-        .map_err(|_| "Relay connection timed out")?
+        .map_err(|_| "Snapshot connection timed out")?
         .map_err(|e| e.to_string())?;
       write_frame(
         &mut stream,
@@ -130,15 +130,15 @@ async fn connect(
       native,
       providers,
     } => Ok((stream, providers, native)),
-    _ => Err("Unsupported Relay handshake".into()),
+    _ => Err("Unsupported snapshot handshake".into()),
   }
 }
 
-pub async fn load_catalog(endpoint: &str) -> Result<RelayCatalog, String> {
+pub async fn load_catalog(endpoint: &str) -> Result<SnapshotCatalog, String> {
   load_catalog_from(&Connection::Tcp(endpoint.into())).await
 }
 
-pub async fn load_catalog_from(connection: &Connection) -> Result<RelayCatalog, String> {
+pub async fn load_catalog_from(connection: &Connection) -> Result<SnapshotCatalog, String> {
   let (mut stream, providers, native) = connect(connection, Action::Catalog, PayloadMode::Complete).await?;
   let mut entries = Vec::new();
   let mut bytes = 0usize;
@@ -147,19 +147,19 @@ pub async fn load_catalog_from(connection: &Connection) -> Result<RelayCatalog, 
       Frame::Header { entry } => {
         bytes = bytes.saturating_add(serde_json::to_vec(&entry).map_err(|e| e.to_string())?.len());
         if bytes > MAX_CATALOG_PAYLOAD_BYTES {
-          return Err("Relay catalog exceeds the buffered catalog budget".into());
+          return Err("Snapshot catalog exceeds the buffered catalog budget".into());
         }
         entries.push(entry);
       }
       Frame::CatalogEnd { warnings } => {
-        return Ok(RelayCatalog {
+        return Ok(SnapshotCatalog {
           entries,
           providers,
           native,
           warnings,
         });
       }
-      _ => return Err("Unexpected Relay catalog frame".into()),
+      _ => return Err("Unexpected snapshot catalog frame".into()),
     }
   }
 }
@@ -185,7 +185,7 @@ pub struct SessionSnapshot {
 
 fn check_retained_bytes(pending: &Transaction, limit: usize) -> Result<(), String> {
   if pending.retained_bytes() > limit {
-    return Err("Relay history window exceeds the retained payload budget".into());
+    return Err("History window exceeds the retained payload budget".into());
   }
   Ok(())
 }
@@ -261,7 +261,7 @@ impl SessionSubscription {
     )
     .await?;
     let Frame::Page { anchor, next } = subscription.stream.next().await?.frame else {
-      return Err("Missing Relay page boundary".into());
+      return Err("Missing snapshot page boundary".into());
     };
     let page = subscription.next_display().await?.0;
     let start = page.event_offset;
@@ -270,7 +270,7 @@ impl SessionSubscription {
       || anchor - start >= page.loaded.events.len()
       || next.is_some_and(|mid| mid <= anchor || mid - start >= page.loaded.events.len())
     {
-      return Err("Invalid Relay page boundary".into());
+      return Err("Invalid snapshot page boundary".into());
     }
     Ok((page, anchor, next))
   }
@@ -318,18 +318,18 @@ impl SessionSubscription {
           history_status,
         } => break (generation, revision, reset, header, history_status),
         Frame::Heartbeat => continue,
-        _ => return Err("Expected Relay snapshot boundary".into()),
+        _ => return Err("Expected snapshot boundary".into()),
       }
     };
     let _stage = tokn_session_source::timing::stage("engine_apply");
     // Window generations become part of every viewer event identity. Bound
     // this token separately from the frame limit to avoid per-event expansion.
     if generation.is_empty() || generation.len() > 128 {
-      return Err("Invalid Relay snapshot generation".into());
+      return Err("Invalid snapshot generation".into());
     }
-    let sequence: u64 = revision.parse().map_err(|_| "Invalid Relay revision")?;
+    let sequence: u64 = revision.parse().map_err(|_| "Invalid snapshot revision")?;
     if !reset && (generation != self.generation || sequence <= self.revision) {
-      return Err("Relay cursor mismatch; resnapshot required".into());
+      return Err("Snapshot cursor mismatch; resnapshot required".into());
     }
     let mut pending = if reset {
       Events::default().transaction()
@@ -355,15 +355,15 @@ impl SessionSubscription {
           model_baseline: baseline,
         } => {
           if saw_window || saw_record {
-            return Err("Unexpected Relay history window metadata".into());
+            return Err("Unexpected History window metadata".into());
           }
           // Lazy readers use an opaque positive anchor even after all earlier
           // ranges have loaded. Only the explicit flag describes coverage.
           if earlier && offset == 0 {
-            return Err("Invalid Relay history window boundary".into());
+            return Err("Invalid History window boundary".into());
           }
           if !reset && offset != self.event_offset {
-            return Err("Relay history window changed without reset".into());
+            return Err("History window changed without reset".into());
           }
           saw_window = true;
           source = window;
@@ -378,14 +378,14 @@ impl SessionSubscription {
         }
         Frame::Record { edit, mut record } => {
           if !saw_window {
-            return Err("Missing Relay history window metadata".into());
+            return Err("Missing History window metadata".into());
           }
           saw_record = true;
           if record.path != header.path || record.session.session_id != header.id {
-            return Err("Relay snapshot contains a record outside its session".into());
+            return Err("Snapshot contains a record outside its session".into());
           }
           if record.operation != tokn_session_source::RecordOperation::Upsert || (reset && edit != RecordEdit::Append) {
-            return Err("Unexpected record operation in a Relay transaction".into());
+            return Err("Unexpected record operation in a snapshot transaction".into());
           }
           let charge = match source.as_ref().filter(|source| source.compact_codex) {
             Some(source) => source.compact(&mut record.record)?,
@@ -399,16 +399,16 @@ impl SessionSubscription {
           revision: end_revision,
         } if end_generation == generation && end_revision == revision => {
           if !saw_window {
-            return Err("Missing Relay history window metadata".into());
+            return Err("Missing History window metadata".into());
           }
           break;
         }
-        _ => return Err("Invalid Relay snapshot transaction".into()),
+        _ => return Err("Invalid snapshot transaction".into()),
       }
     }
     event_offset
       .checked_add(pending.len())
-      .ok_or("Relay history window position overflow")?;
+      .ok_or("History window position overflow")?;
     if let Some(source) = &source
       && source.offset.checked_add(pending.len()) != Some(source.history.events)
     {
@@ -687,7 +687,7 @@ mod tests {
           .next_snapshot()
           .await
           .unwrap_err()
-          .contains("Invalid Relay snapshot generation")
+          .contains("Invalid snapshot generation")
       );
       assert!(subscription.events.is_empty());
       assert_eq!(subscription.revision, 0);
@@ -769,7 +769,7 @@ mod tests {
   async fn embedded_codex_charges_visible_payloads_and_inspects_the_original_after_replacement() {
     use crate::window::SessionWindow;
     use std::io::Write;
-    use tokn_session_source::{FeedConfig, ProviderRoot};
+    use tokn_session_source::{ProviderRoot, SourceConfig};
 
     const LIMIT: usize = 4096;
     let root = tempfile::TempDir::new().unwrap();
@@ -779,7 +779,7 @@ mod tests {
     let mut initial = user("first");
     initial["extra"] = json!("x".repeat(2 * LIMIT));
     std::fs::write(&path, format!("{header}\n{initial}\n")).unwrap();
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    let mut config = SourceConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.include_native = true;
     let service = crate::server::HistoryServer::new(config).unwrap();
     let connection = Connection::Embedded(service.clone());
@@ -819,14 +819,14 @@ mod tests {
 
   #[tokio::test]
   async fn subagent_history_status_crosses_the_subscription_boundary() {
-    use tokn_session_source::{FeedConfig, ProviderRoot};
+    use tokn_session_source::{ProviderRoot, SourceConfig};
     let root = tempfile::TempDir::new().unwrap();
     let path = root.path().join("rollout-child.jsonl");
     let header = json!({"type":"session_meta","payload":{"id":"child","cwd":"/tmp","parent_thread_id":"parent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}});
     let parent = json!({"type":"session_meta","payload":{"id":"parent","cwd":"/tmp"}});
     let inherited = json!({"type":"event_msg","payload":{"type":"user_message","message":"inherited text"}});
     std::fs::write(&path, format!("{header}\n{parent}\n{inherited}\n")).unwrap();
-    let config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    let config = SourceConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     let connection = Connection::Embedded(crate::server::HistoryServer::new(config).unwrap());
     let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
     let mut reader = SessionSubscription::follow(&connection, &key).await.unwrap();
@@ -845,7 +845,7 @@ mod tests {
   #[tokio::test]
   async fn a_historical_read_does_not_change_the_shared_codex_tail() {
     use std::io::Write;
-    use tokn_session_source::{FeedConfig, ProviderRoot};
+    use tokn_session_source::{ProviderRoot, SourceConfig};
     let root = tempfile::TempDir::new().unwrap();
     let path = root.path().join("rollout-fixture.jsonl");
     let mut body = format!(
@@ -860,7 +860,7 @@ mod tests {
       ));
     }
     std::fs::write(&path, body).unwrap();
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    let mut config = SourceConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.include_native = true;
     let service = crate::server::HistoryServer::new(config).unwrap();
     let connection = Connection::Embedded(service.clone());
@@ -915,7 +915,7 @@ mod tests {
   #[tokio::test]
   async fn pi_follow_and_independent_read_survive_appends_and_reset_on_replacement() {
     use std::io::Write;
-    use tokn_session_source::{FeedConfig, ProviderRoot};
+    use tokn_session_source::{ProviderRoot, SourceConfig};
     let root = tempfile::TempDir::new().unwrap();
     let path = root.path().join("session.jsonl");
     let header = "{\"type\":\"session\",\"id\":\"fixture\",\"timestamp\":\"2026-01-01\",\"cwd\":\"/tmp\"}\n";
@@ -927,7 +927,7 @@ mod tests {
       )
     };
     std::fs::write(&path, format!("{header}{}", (0..8).map(message).collect::<String>())).unwrap();
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = SourceConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(10);
     let service = crate::server::HistoryServer::new(config).unwrap();

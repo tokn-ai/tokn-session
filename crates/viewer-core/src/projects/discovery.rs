@@ -5,11 +5,9 @@ use std::{collections::BTreeSet, path::Path, sync::Mutex};
 use tokio::sync::broadcast;
 use tokn_session_index::{ProjectFolderObservation, RegisteredProjectRecord, SessionIndexError};
 
-use crate::{ViewerService, model::ViewerProvider, relay::RelayMode, workspace::ProjectWorkspaceSnapshot};
+use crate::{ViewerService, model::ViewerProvider, workspace::ProjectWorkspaceSnapshot};
 
-use super::{
-  EXTERNAL_REGISTRY_REASON, MAX_FOLDER_PATH_BYTES, MAX_PROJECT_NAME_CHARS, current_time_ms, project_snapshot,
-};
+use super::{MAX_FOLDER_PATH_BYTES, MAX_PROJECT_NAME_CHARS, current_time_ms, project_snapshot};
 
 const MAX_RECONCILIATION_ATTEMPTS: usize = 3;
 
@@ -55,16 +53,12 @@ impl ViewerService {
       .session_index
       .project_folder_revision()
       .map_err(|error| format!("Could not read the project registry revision: {error}"))?;
-    let local = self.relay.status().settings.mode != RelayMode::External;
     let cached = self
       .project_registry
       .snapshot
       .lock()
       .map_err(|_| "Project registry state is unavailable")?;
-    if cached
-      .as_ref()
-      .is_some_and(|cached| cached.revision == revision && cached.snapshot.available == local)
-    {
+    if cached.as_ref().is_some_and(|cached| cached.revision == revision) {
       return Ok(());
     }
     drop(cached);
@@ -86,13 +80,7 @@ impl ViewerService {
       .session_index
       .project_folder_revision()
       .map_err(|error| format!("Could not read the project registry revision: {error}"))?;
-    let snapshot = if self.relay.status().settings.mode == RelayMode::External {
-      ProjectWorkspaceSnapshot {
-        available: false,
-        unavailable_reason: Some(EXTERNAL_REGISTRY_REASON.into()),
-        projects: Vec::new(),
-      }
-    } else {
+    let snapshot = {
       let projects = self
         .session_index
         .list_project_folders()
@@ -125,10 +113,7 @@ impl ViewerService {
     cwds: &BTreeSet<String>,
     complete: bool,
   ) -> Result<bool, String> {
-    // Uncovered providers can still use the local catalog as an External-mode
-    // fallback. That scan must neither mutate this registry nor become a
-    // provider error merely because project management is unavailable.
-    if self.session_scope.is_some() || self.relay.status().settings.mode == RelayMode::External {
+    if self.session_scope.is_some() {
       return Ok(false);
     }
     let changed = self
@@ -145,7 +130,7 @@ impl ViewerService {
   }
 
   pub(super) fn bootstrap_project_registry(&self) -> Result<(), String> {
-    self.check_local_project_registry()?;
+    self.check_project_share_scope()?;
     let mut bootstrapped = self
       .project_registry
       .bootstrapped

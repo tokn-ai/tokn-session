@@ -19,7 +19,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 it("lists infrastructure only, keeps details folded, and offers supported restart actions", () => {
   const current = state({ inventory: { version: 1, runtimes: [row,
     { ...row, runtime_id: "reader", name: "Session reader", kind: "reader", ownership: "daemon", execution_kind: "embedded", pid: null, session_key: null, detail: null, can_restart: false, restart_disabled_reason: "Part of the viewer runtime" },
-    { ...row, runtime_id: "external", name: "External Relay", kind: "reader", ownership: "external", execution_kind: "external", can_restart: true, restart_disabled_reason: "Manage this service outside the viewer" },
+    { ...row, runtime_id: "external", name: "External service", kind: "reader", ownership: "external", execution_kind: "external", can_restart: true, restart_disabled_reason: "Manage this service outside the viewer" },
     { ...row, runtime_id: "pi:live", name: "Live Pi conversation", kind: "pi" },
     { ...row, runtime_id: "pi:saved", name: "Saved Pi conversation", kind: "pi", status: "stopped", pid: null, session_key: "saved" },
   ] } });
@@ -41,7 +41,7 @@ it("lists infrastructure only, keeps details folded, and offers supported restar
   expect(hosting.getByText("Viewer-managed · Subprocess")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Restart Session reader" })).not.toBeInTheDocument();
   expect(screen.getByText("Part of the viewer runtime")).not.toBeVisible();
-  expect(screen.queryByRole("button", { name: "Restart External Relay" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Restart External service" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Restart Hub hosting" }));
   expect(current.restart).toHaveBeenCalledExactlyOnceWith(row);
 });

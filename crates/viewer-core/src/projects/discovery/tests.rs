@@ -259,32 +259,6 @@ fn follower_poll_does_not_stat_directories_until_registry_metadata_changes() {
   assert!(changes.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn external_fallback_catalog_skips_registry_mutation_without_failing() {
-  let directory = tempfile::tempdir().unwrap();
-  let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
-  let cwds = index_cwds(
-    &service,
-    ViewerProvider::Codex,
-    &[directory.path().to_str().unwrap()],
-    1,
-  );
-  service
-    .relay
-    .configure(crate::relay::RelaySettings {
-      mode: RelayMode::External,
-      ..Default::default()
-    })
-    .unwrap();
-  assert!(
-    !service
-      .reconcile_discovered_project_folders(ViewerProvider::Codex, &cwds, true)
-      .unwrap()
-  );
-  assert!(service.session_index.list_project_folders().unwrap().is_empty());
-  assert!(!service.list_registered_projects().unwrap().available);
-}
-
 #[test]
 fn legacy_cached_cwd_cannot_register_launch_folders_before_native_verification() {
   let directory = tempfile::tempdir().unwrap();

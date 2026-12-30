@@ -41,8 +41,8 @@ viewer_commands! {
   inspect_session_event(request: SessionItemRequest) -> EventDetail;
   get_session_index_progress() -> SessionIndexProgress;
   retry_session_index() -> SessionIndexProgress;
-  get_relay_status() -> RelayStatus;
-  configure_relay(settings: RelaySettings) -> RelayStatus;
+  get_reader_status() -> ReaderStatus;
+  configure_reader(settings: ReaderSettings) -> ReaderStatus;
   get_machine_settings() -> MachineSettingsSnapshot;
   get_tool_inventory() -> ToolInventory;
 

@@ -126,13 +126,13 @@ Options:
 - `--allow-origin http://localhost:1437`: allowed frontend origin.
 - `--index-path <file>`: defaults to `~/.tokn/sessions/index.sqlite`. Hosts sharing
   this file share one indexer; use a separate path for different provider roots.
-- `--native`: include provider-native Inspector records in automatic mode.
+- `--native`: include provider-native Inspector records.
 - `TOKN_VIEWER_TOKEN`: access token (also accepted through `--token`).
 
-Provider roots use the existing environment overrides in [relay.md](relay.md).
+Provider roots use the existing environment overrides in [snapshot configuration](session-snapshots.md).
 Choose **Change machine** to close requests/subscriptions and clear the viewer
 before connecting elsewhere. Only one machine is selected at a time. The
-browser does not change the server's Relay configuration.
+browser does not change the server's reader configuration.
 
 The message composer sends explicit actions through the
 [session service](session-architecture.md) and the host's session supervisor. Codex
@@ -145,9 +145,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports Viewer protocol `8`. Clients check it
+Hosted `GET /api/v1/health` reports Viewer protocol `9`. Clients check it
 before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
-`40` on both listeners. Deploy matching builds of the host and clients.
+`41` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared service and Viewer models. Supported commands:
@@ -159,7 +159,7 @@ Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 - `subscribe_background_updates`, `renew_background_subscriptions`
 - `acknowledge_session_attention`
 - `update_session_view`
-- `get_session_index_progress`, `retry_session_index`, `get_relay_status`
+- `get_session_index_progress`, `retry_session_index`, `get_reader_status`
 - `get_session_input_status`, `submit_session_input`
 - `prepare_session_input_receipt`, `lookup_session_input_receipt`
 - `get_session_control`, `set_session_control`, `cancel_session_turn`
@@ -304,6 +304,13 @@ receipts. The standalone server keeps its recent receipts in memory.
 Disconnecting leaves admitted delivery in progress. An unknown result should
 be checked before another send.
 
+On the private daemon listener, `get_session_context` takes an opaque
+session key in `request`. The host verifies the provider, native ID and
+source path against the catalog and returns identity, parent, working folder
+and optional project labels. It never opens a runtime. Hosted and shared
+clients cannot use this command. Local `configure_reader` changes native
+inspection on the host. `get_reader_status` reports phase and settings.
+
 On the private daemon listener, `GET /api/v1/events` delivers local NDJSON.
 The SDK opens `POST /api/v1/events` with `{"subscription_prefix":"<id>"}`
 before requesting a session. This stream includes general notifications and
@@ -322,9 +329,12 @@ ID for this viewer connection. Each timeline or sidebar subscription uses
 `session-updated`, `session-list-updated` and `background-session-updated` events. When a timeline
 changes source generation during publication, `session-subscriptions-lost`
 names the subscription to reopen. An explicit reader reset sends the owner a
-`relay-changed` event and shared viewers a targeted `session-subscriptions-lost`.
-Owner streams also receive `session-notification`, `relay-status`,
-`session-index-changed`, and `session-index-progress`. Owners can use
+`history-changed` event and shared viewers a targeted `session-subscriptions-lost`.
+Owner streams also receive `session-notification`, `reader-status`,
+`session-index-changed`, and `session-index-progress`. A notification includes
+`updated_at_ms` when available. `removed: true` retires the key. A
+`history-changed` event with `reset: false` invalidates the named history.
+A reset with a null key covers all tracked histories. Owners can use
 `GET /api/v1/events` to monitor general events alone.
 
 Streams begin with `ready` and use 15-second SSE comments to keep idle
@@ -336,11 +346,11 @@ visible stale-data warning until recovery. The browser shows its
 connection state and preserves last-received data during temporary outages.
 Ctrl-C closes event streams and stops background readers.
 
-External mode uses the loopback snapshot/follow service in `tokn-session-service`.
+For local tools, `tokn-session-service` also offers a separate loopback endpoint.
 Start it with `tokn-viewer-api snapshot --bind <loopback-address> [--native]`.
 Protocol `4` carries ordered record edits and a commit. Embedded readers use
 the same transactions over bounded in-process channels. See the
-[snapshot protocol](relay.md#local-snapshotfollow-service).
+[snapshot protocol](session-snapshots.md).
 
 Session summaries include `is_running`, `has_running_descendant`,
 `unread_final_count`, and `unread_descendant_count`. These are additive to the
@@ -363,7 +373,7 @@ in memory. Cursors belong to the filters and ranking used to select the page.
 
 ### History and control
 
-An open window reports `history_source` as `storage`, `native` or `relay`.
+An open window reports `history_source` as `storage` or `native`.
 Check `get_session_input_status` and `get_session_control` independently.
 A control status can include a `cancel_target`. Echo that object as
 `target` with the same `session_key` and a new UUID `request_id` in

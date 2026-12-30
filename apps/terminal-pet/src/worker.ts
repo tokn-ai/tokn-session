@@ -6,7 +6,7 @@ import {
 import { TerminalKeyDecoder, type PetKeyAction } from "./keys";
 import { loadPetArt, selectPose, type PetArt } from "./art";
 import { focusSnapshot, moveFocusTopic, type FocusDirection } from "./navigation";
-import type { RelayEvent } from "./protocol";
+import type { PetEvent, SendInput } from "@tokn/pet-client/protocol";
 import { renderScreen, type RenderMeta } from "./renderer";
 import { PetStore, type PetSnapshot } from "./state";
 import { TerminalSurface } from "./terminal";
@@ -14,11 +14,7 @@ import {
   TerminalInputEditor,
   type TerminalInputEvent
 } from "./input";
-import {
-  SessionInputBroker,
-  sessionInputAdmissionStatus,
-  sessionInputProviderLabel
-} from "./session_input";
+import { inputTarget, sessionInputAdmissionStatus } from "./session_input";
 
 const KEY_SEQUENCE_TIMEOUT_MS = 50;
 
@@ -29,6 +25,8 @@ export interface TerminalPetWorkerOptions {
   protocol?: ImageProtocolOption;
   source_label?: string;
   on_quit?: () => void;
+  send?: SendInput;
+  demo?: (now: number) => PetSnapshot;
 }
 
 export class TerminalPetWorker {
@@ -42,14 +40,15 @@ export class TerminalPetWorker {
   readonly #name: string;
   readonly #onQuit: () => void;
   readonly #inputEditor = new TerminalInputEditor();
-  readonly #sessionInput = new SessionInputBroker();
+  readonly #send?: SendInput;
+  readonly #demo?: (now: number) => PetSnapshot;
   readonly #store = new PetStore();
   readonly #surface = new TerminalSurface();
 
   #frameTimer?: ReturnType<typeof setInterval>;
   #keyFlushTimer?: ReturnType<typeof setTimeout>;
   #rawMode = false;
-  #inputTopic?: string;
+  #inputKey?: string;
   #selectedTopic?: string;
   #started = false;
 
@@ -61,11 +60,13 @@ export class TerminalPetWorker {
     this.#name = options.name ?? "Hachiware";
     this.#imageProtocol = resolveImageProtocol(options.protocol ?? "auto");
     this.#imageController = new PetImageController(art, this.#imageProtocol);
+    this.#send = options.send;
+    this.#demo = options.demo;
     this.#onQuit = options.on_quit ?? (() => {});
     this.#meta = {
       source_label: options.source_label ?? "pet router",
       control_mode: this.#keyboard && process.stdin.isTTY
-        ? "relay"
+        ? this.#demo ? "demo" : "live"
         : "signal_only"
     };
   }
@@ -94,12 +95,16 @@ export class TerminalPetWorker {
     }
   }
 
-  async handle(event: RelayEvent): Promise<void> {
+  async handle(event: PetEvent): Promise<void> {
     if (!this.#started) {
       throw new Error("terminal pet worker is not started");
     }
-    this.#sessionInput.observe(event);
     this.#store.ingest(event);
+    this.#render();
+  }
+
+  connectionChanged(connected: boolean): void {
+    this.#meta.source_label = connected ? "Tokn daemon" : "Daemon disconnected";
     this.#render();
   }
 
@@ -117,7 +122,7 @@ export class TerminalPetWorker {
       this.#keyFlushTimer = undefined;
     }
     this.#inputEditor.cancel();
-    this.#inputTopic = undefined;
+    this.#inputKey = undefined;
     process.stdout.off("resize", this.#onResize);
     process.stdin.off("data", this.#onKey);
     if (this.#rawMode) {
@@ -164,7 +169,7 @@ export class TerminalPetWorker {
   };
 
   #snapshot(nowMs: number): PetSnapshot {
-    const snapshot = this.#store.snapshot(nowMs);
+    const snapshot = this.#demo?.(nowMs) ?? this.#store.snapshot(nowMs);
     if (
       this.#selectedTopic
       && !snapshot.sessions.some(
@@ -223,18 +228,13 @@ export class TerminalPetWorker {
       this.#render();
       return;
     }
-    const provider = focus.provider ?? focus.topic.split(".", 1)[0];
-    if (!provider || !["pi", "codex"].includes(provider.toLowerCase())) {
-      this.#meta.input_status = "terminal input supports Pi and Codex sessions";
+    const key = inputTarget(focus);
+    if (!key || !this.#send) {
+      this.#meta.input_status = "Select an observed daemon session to send input";
       this.#render();
       return;
     }
-    if (provider.toLowerCase() === "codex" && focus.depth !== 0) {
-      this.#meta.input_status = "Codex input is only available for root sessions";
-      this.#render();
-      return;
-    }
-    this.#inputTopic = focus.topic;
+    this.#inputKey = key;
     this.#meta.input_status = undefined;
     this.#meta.diagnostic = undefined;
     this.#inputEditor.begin();
@@ -248,26 +248,26 @@ export class TerminalPetWorker {
           this.#render();
           break;
         case "cancelled":
-          this.#inputTopic = undefined;
+          this.#inputKey = undefined;
           this.#meta.input_status = undefined;
           this.#render();
           break;
         case "submitted": {
-          const topic = this.#inputTopic;
-          this.#inputTopic = undefined;
+          const key = this.#inputKey;
+          this.#inputKey = undefined;
           if (event.text.trim().length === 0) {
             this.#meta.input_status = "message cannot be empty";
             this.#render();
             break;
           }
-          this.#meta.input_status = `sending input to ${sessionInputProviderLabel(topic ?? "")}…`;
-          this.#render();
-          if (!topic) {
+          if (!key || !this.#send) {
             this.#meta.input_status = "no session is selected";
             this.#render();
             break;
           }
-          void this.#sessionInput.submit(topic, event.text).then(
+          this.#meta.input_status = "Sending to the selected session…";
+          this.#render();
+          void this.#send(key, event.text).then(
             (admission) => {
               if (this.#started) {
                 this.#meta.input_status = sessionInputAdmissionStatus(admission);

@@ -122,7 +122,7 @@ async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClien
       if record.event == "ready" {
         continue;
       }
-      if record.event == "relay-status" {
+      if record.event == "reader-status" {
         crate::runtime_management::changed(&app);
       }
       let _ = app.emit(&record.event, record.payload);
@@ -141,7 +141,7 @@ async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClien
         crate::runtime_management::changed(&app);
         let _ = app.emit("transport-reconnected", json!({}));
         let _ = app.emit("registered-projects-changed", json!({}));
-        let _ = app.emit("relay-changed", json!({"session_key": null, "reset": true}));
+        let _ = app.emit("history-changed", json!({"session_key": null, "reset": true}));
         let _ = app.emit(
           "session-index-changed",
           json!({"attention_session_keys": [], "updated_session_keys": []}),

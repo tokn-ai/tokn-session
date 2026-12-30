@@ -152,10 +152,10 @@ impl SessionWindow {
   }
 
   pub(crate) fn new(state: SessionState, source: Option<Box<WindowSource>>) -> Self {
-    // A socket delivers the Relay's records without a local journal.
+    // The loopback snapshot server reads storage without a native resolver.
     let history_source = source
       .as_ref()
-      .map_or(HistorySource::Relay, |source| source.history_source);
+      .map_or(HistorySource::Storage, |source| source.history_source);
     let source = source.map(|source| {
       Box::new(WindowJournals {
         include_native: source.include_native,

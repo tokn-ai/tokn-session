@@ -27,12 +27,12 @@ pairing identities, reading markers, and session caches have independent owners.
 status/settings, edit capabilities, and detected provider source locations.
 Discovery uses the same provider-root resolvers as the reader without listing
 catalogs, decoding bodies, or opening databases. Missing locations and resolution
-errors remain visible. External Relays may use different source locations.
+errors remain visible.
 Custom source overrides are not implemented by this page.
 
-Local Tauri snapshots permit the existing validated `configure_relay` command,
-which saves `~/.tokn/sessions/viewer/relay.json`, reconfigures the reader, and reconciles the
-index. Reader drafts require Apply; live status events do not overwrite unsaved
+Local Tauri clients use `configure_reader` to apply the `include_native`
+inspection preference in `~/.tokn/sessions/viewer/reader.json`. The reader
+uses the host's indexed catalog. Reader drafts require Apply; live status events do not overwrite unsaved
 edits. Hooks register status listeners before reading a baseline and guard late
 reads/writes with machine-bound transports and lifecycle generations.
 

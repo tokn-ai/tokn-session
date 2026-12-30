@@ -10,7 +10,7 @@ tokn-session tools update codex
 tokn-session tools remove codex
 ```
 
-The inventory has three groups. **Tokn** contains the session CLI and relay.
+The inventory has three groups. **Tokn** contains the session CLI.
 **Agents** contains provider executables such as Codex and Pi. **Common tools**
 contains Node.js, npm, Git, ripgrep, additional utilities and registered MCP
 endpoints. Within each group, executable copies are labeled by their source.

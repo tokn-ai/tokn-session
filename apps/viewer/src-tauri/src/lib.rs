@@ -20,7 +20,7 @@ mod translation;
 #[cfg(desktop)]
 use tauri::Manager;
 #[cfg(desktop)]
-pub use tokn_viewer_core::{model, relay, service};
+pub use tokn_viewer_core::{model, reader, service};
 
 #[cfg(desktop)]
 pub fn run() {
@@ -130,7 +130,7 @@ pub fn run() {
       commands::local::respond_session_interaction,
       commands::local::set_session_control,
       commands::local::cancel_session_turn,
-      commands::local::get_relay_status,
+      commands::local::get_reader_status,
       commands::local::get_machine_settings,
       commands::local::get_tool_inventory,
       commands::tools::install_tool,
@@ -152,7 +152,7 @@ pub fn run() {
       ssh_viewer::ssh_viewer_request,
       ssh_viewer::ssh_viewer_listen,
       ssh_viewer::ssh_viewer_close,
-      commands::local::configure_relay,
+      commands::local::configure_reader,
       commands::translation::get_translation_status,
       commands::translation::translate_text,
       commands::translation::cancel_translation,

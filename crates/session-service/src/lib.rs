@@ -26,4 +26,4 @@ pub mod replica;
 pub mod server;
 pub mod subscription;
 
-use tokn_session_source::{FeedConfig, SourceRecord};
+use tokn_session_source::{SourceConfig, SourceRecord};

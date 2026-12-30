@@ -25,7 +25,7 @@ use std::{fmt, future::Future, path::Path, pin::Pin, sync::Arc};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokn_session_daemon::{DaemonClient, SDK_PROTOCOL_VERSION};
+use tokn_session_daemon::DaemonClient;
 use tokn_viewer_core::workspace::{RegisterProjectRequest, SessionCreationOptionsRequest};
 
 pub use app_tools::*;
@@ -46,7 +46,7 @@ pub use tokn_interaction_core::{
   managed_sessions::{ManagedSessionDialog, ManagedSessionStatus},
   mcp_forms::{McpForm, McpFormChoice, McpFormField, McpFormFieldKind, McpFormResponse, McpFormValue},
 };
-pub use tokn_session_daemon::{DaemonError, HostedClient};
+pub use tokn_session_daemon::{DaemonError, HostedClient, SDK_PROTOCOL_VERSION};
 pub use tokn_viewer_core::workspace::{RegisteredProject as Project, SessionCreationOptions as LaunchOptions};
 pub use uuid::Uuid;
 

@@ -2,8 +2,8 @@
 
 The desktop viewer discovers or manually registers folders and creates Pi, Codex, OpenCode,
 ZCode, Qoder, Grok Build, and DSH sessions on the viewing computer’s local connection. The project registry
-and creation commands remain unavailable to browser, HTTP/Hub remote, session-share
-and External reader connections. ZCode and Qoder also support CLI `create` and `append`.
+and creation commands remain unavailable to browser, HTTP/Hub remote and session-share
+connections. ZCode and Qoder also support CLI `create` and `append`.
 
 ## Create a session
 

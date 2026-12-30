@@ -98,13 +98,11 @@ export function useBackgroundUpdates(send: CommandInvoker, subscribe: EventSubsc
       } catch (error) {
         if (!disposed) {
           const message = errorMessage(error);
-          const externalReader = /unavailable.*external.*reader/i.test(message);
-          const unsupported = externalReader || /unknown.*command|unknown.*variant|command.*not found|unknown viewer api route|unavailable for a session share/i.test(message);
+          const unsupported = /unknown.*command|unknown.*variant|command.*not found|unknown viewer api route|unavailable for a session share/i.test(message);
           const unsupportedLevel = level === "final" && /invalid background subscription|unknown field.*level|does not support final-only/i.test(message);
           retryable = !unsupported && !unsupportedLevel;
           suspend();
-          setStatus(externalReader ? "Background updates unavailable in External reader mode. Open sessions still update."
-            : unsupportedLevel ? "Final-only background updates are unavailable on this host. Select All assistant messages or update the host."
+          setStatus(unsupportedLevel ? "Final-only background updates are unavailable on this host. Select All assistant messages or update the host."
             : unsupported ? "Background updates unavailable on this host. Open sessions still update." : `Background updates unavailable: ${message}`);
         }
       }
