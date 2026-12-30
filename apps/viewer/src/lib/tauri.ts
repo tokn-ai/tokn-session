@@ -38,7 +38,7 @@ import type {
   StartRpcRuntimeRequest, CloseRpcRuntimeRequest, CloseRpcRuntimeResponse,
   RpcRuntimeAccess, ToolInventory, InstalledToolRequest,
   SessionModelStatusRequest, SessionModelStatus, ListSessionModelsResponse,
-  SessionControlRequest, SetSessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
+  SessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
   SessionInteractionsResponse, RespondSessionInteractionRequest,
 } from "./types";
 
@@ -123,9 +123,6 @@ export function getSessionInputStatus(request: SessionInputStatusRequest, send: 
 
 export function getSessionControl(request: SessionControlRequest, send: CommandInvoker = invoke): Promise<SessionControlStatus> {
   return send("get_session_control", { request });
-}
-export function setSessionControl(request: SetSessionControlRequest, send: CommandInvoker = invoke): Promise<SessionControlStatus> {
-  return send("set_session_control", { request });
 }
 export function cancelSessionTurn(request: CancelSessionTurnRequest, send: CommandInvoker = invoke): Promise<SubmitSessionInputResponse> {
   return send("cancel_session_turn", { request });

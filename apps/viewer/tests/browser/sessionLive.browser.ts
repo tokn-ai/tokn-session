@@ -49,8 +49,8 @@ async function openBeforeStreaming(page: Page, url: string) {
   await page.route("**/api/v1/get_session_control", async route => {
     await ready;
     const status: SessionControlStatus = {
-      session_key: route.request().postDataJSON().request.session_key, provider: "qoder", transport: "rpc",
-      can_select: false, cancel_target: { type: "rpc", runtime_id: "browser-runtime", instance_id: "browser-instance" }, available: true, is_running: true, message: "",
+      session_key: route.request().postDataJSON().request.session_key, provider: "qoder", read_only: false, connected: true,
+      cancel_target: { type: "bound", runtime_id: "browser-runtime", instance_id: "browser-instance" }, available: true, is_running: true, message: "",
       runtime_id: "browser-runtime", instance_id: "browser-instance",
       live_output: { prompt_id: "test-parser", truncated: false, parts: [
         { kind: "reasoning", text: "Start with the focused lexer tests." },
@@ -109,7 +109,7 @@ test("shows the saved history source while a separate runtime handles Stop", asy
   const sent = page.waitForRequest("**/api/v1/cancel_session_turn");
   await stop.click();
   expect((await sent).postDataJSON().request.target).toEqual({
-    type: "rpc", runtime_id: "browser-runtime", instance_id: "browser-instance",
+    type: "bound", runtime_id: "browser-runtime", instance_id: "browser-instance",
   });
 });
 

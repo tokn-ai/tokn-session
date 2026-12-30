@@ -1,5 +1,5 @@
 use super::*;
-use crate::{models::*, session_supervisor::SessionTransport};
+use crate::models::*;
 
 impl ViewerService {
   pub async fn get_session_model_status(
@@ -13,11 +13,8 @@ impl ViewerService {
     if let Some(result) = self.sessions.managed.model_status(&target.session_key).await {
       return Ok(result.unwrap_or_else(SessionModelStatus::unavailable));
     }
-    let result = match (target.input.provider, self.sessions.transport(&target).await?) {
-      (ViewerProvider::Codex, SessionTransport::Desktop) => crate::input::codex::model_status(&target.input)
-        .await
-        .map_err(|error| error.message),
-      (ViewerProvider::Pi, _) => crate::input::pi::model_status(&target.input)
+    let result = match target.input.provider {
+      ViewerProvider::Pi => crate::input::pi::model_status(&target.input)
         .await
         .map_err(|error| error.message),
       _ => self
@@ -45,14 +42,8 @@ impl ViewerService {
     if let Some(result) = self.sessions.managed.list_models(&target.session_key).await {
       return result;
     }
-    match (target.input.provider, self.sessions.transport(&target).await?) {
-      (ViewerProvider::Codex, SessionTransport::Desktop) => Ok(ListSessionModelsResponse {
-        status: crate::input::codex::model_status(&target.input)
-          .await
-          .unwrap_or_else(|error| SessionModelStatus::unavailable(error.message)),
-        models: Vec::new(),
-      }),
-      (ViewerProvider::Pi, _) => crate::input::pi::list_models(&target.input)
+    match target.input.provider {
+      ViewerProvider::Pi => crate::input::pi::list_models(&target.input)
         .await
         .map_err(|error| error.message),
       _ => self.sessions.rpc_models(&target, true).await,

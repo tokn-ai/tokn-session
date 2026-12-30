@@ -1,12 +1,10 @@
 //! Native live-session input shared by desktop and HTTP clients.
 
-pub(crate) mod codex;
 pub(crate) mod pi;
 
 use crate::images::ResolvedImage;
 use crate::model::{SubmitSessionInputRequest, ViewerProvider};
 
-pub(crate) use tokn_interaction_core::admission::validate_request;
 pub(crate) use tokn_interaction_core::managed_sessions::MAX_INPUT_LENGTH;
 
 pub(crate) const UNVERIFIED_TOOL_VISIBILITY: &str = "This ZCode runtime has no verified per-input tool visibility.";
@@ -22,20 +20,7 @@ pub(crate) struct InputCapability {
   pub images_available: bool,
 }
 
-pub(crate) async fn status(target: &InputTarget) -> Result<InputCapability, DeliveryError> {
-  match target.provider {
-    ViewerProvider::Codex => codex::status(target).await.map(|message| InputCapability {
-      message,
-      images_available: true,
-    }),
-    ViewerProvider::Pi => pi::status(target).await,
-    _ => Err(DeliveryError::not_sent(
-      "Message input is not available for this provider yet.",
-    )),
-  }
-}
-
-pub(crate) async fn deliver(
+pub(crate) async fn deliver_pi(
   target: InputTarget,
   request: SubmitSessionInputRequest,
   images: Vec<ResolvedImage>,
@@ -51,20 +36,10 @@ pub(crate) async fn deliver(
       "Image attachments did not match the message request",
     ));
   }
-  match target.provider {
-    ViewerProvider::Codex => {
-      if request.model_selection.is_some() {
-        return Err(DeliveryError::not_sent(
-          "Codex model selection is unavailable without a verified Desktop catalog",
-        ));
-      }
-      codex::submit_images(&target, &request.request_id, &request.text, &images).await
-    }
-    ViewerProvider::Pi => pi::submit_model_images(&target, &request, &images).await,
-    _ => Err(DeliveryError::not_sent(
-      "Message input is not available for this provider yet.",
-    )),
+  if target.provider != ViewerProvider::Pi {
+    return Err(DeliveryError::not_sent("The bridge requires a verified Pi session"));
   }
+  pi::submit_model_images(&target, &request, &images).await
 }
 
 #[cfg(test)]

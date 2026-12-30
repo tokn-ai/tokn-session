@@ -177,10 +177,6 @@ impl LiveHost for Host {
   fn binding(&self, _: &str) -> Option<SessionBinding> {
     self.binding.lock().unwrap().clone()
   }
-
-  async fn transport(&self, _: &VerifiedSession) -> Result<SessionTransport, String> {
-    Ok(SessionTransport::Rpc)
-  }
 }
 
 impl CallbackHost for Host {
@@ -215,7 +211,7 @@ impl CallbackHost for Host {
     panic!("reading this session never queries children")
   }
 
-  fn answer(&self, _: VerifiedSession, binding: SessionBinding, _: String, command: Command) -> Dispatch {
+  fn answer(&self, binding: SessionBinding, _: String, command: Command) -> Dispatch {
     assert_eq!(binding.target.instance_id, "first");
     assert!(matches!(command, Command::Respond { interaction_id, .. } if interaction_id == "ask-existing"));
     let dispatched = self.dispatched.clone();
@@ -278,11 +274,11 @@ async fn a_recorded_question_cannot_redirect_an_answer_to_a_reused_callback_id()
     session_key: key(),
     question_request_id: "recorded-item".into(),
   };
-  let offline = service.question_status(&question).await.unwrap().unwrap();
+  let offline = service.question_status(&question).await.unwrap();
   assert!(!offline.available);
   assert!(offline.target.is_none());
   service.host.binding.lock().unwrap().replace(binding("first"));
-  let observed = service.question_status(&question).await.unwrap().unwrap();
+  let observed = service.question_status(&question).await.unwrap();
   assert!(observed.available);
   let target = observed.target.unwrap();
   assert_eq!(target.instance_id, "first");
@@ -291,30 +287,28 @@ async fn a_recorded_question_cannot_redirect_an_answer_to_a_reused_callback_id()
     session_key: question.session_key,
     question_request_id: question.question_request_id,
     request_id: uuid::Uuid::new_v4().to_string(),
-    target: None,
+    target,
     answers: vec![SessionQuestionAnswer {
       question_id: "name".into(),
       option_index: None,
       text: Some("Tokn".into()),
     }],
   };
+  let mut unverified = serde_json::to_value(&request).unwrap();
+  unverified.as_object_mut().unwrap().remove("target");
+  assert!(serde_json::from_value::<SubmitSessionQuestionAnswersRequest>(unverified).is_err());
   assert_eq!(
-    service.answer_question(&request).await.unwrap().unwrap().status,
-    InputDeliveryStatus::NotSent
-  );
-  request.target = Some(target);
-  assert_eq!(
-    service.answer_question(&request).await.unwrap().unwrap().status,
+    service.answer_question(&request).await.unwrap().status,
     InputDeliveryStatus::Accepted
   );
   service.host.binding.lock().unwrap().replace(binding("replacement"));
   assert_eq!(
-    service.answer_question(&request).await.unwrap().unwrap().status,
+    service.answer_question(&request).await.unwrap().status,
     InputDeliveryStatus::Accepted
   );
   request.request_id = uuid::Uuid::new_v4().to_string();
   assert_eq!(
-    service.answer_question(&request).await.unwrap().unwrap().status,
+    service.answer_question(&request).await.unwrap().status,
     InputDeliveryStatus::NotSent
   );
   assert_eq!(service.host.dispatched.load(SeqCst), 1);

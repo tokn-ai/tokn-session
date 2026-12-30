@@ -3,7 +3,7 @@ use crate::model::{ViewerProvider, decode_session_key};
 use crate::rpc_runtime::{
   RpcRuntimeManager, RpcSessionBinding, session_mcp, zcode_session_identity, zcode_session_mcp,
 };
-use crate::session_supervisor::{SessionControlRequest, SessionTransport, VerifiedSession};
+use crate::session_supervisor::{SessionControlRequest, VerifiedSession};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokn_grok_protocol::subagents::{GrokSubagent, SESSION_SUBAGENT_PLUGIN_NAME};
@@ -181,7 +181,7 @@ impl ViewerService {
       .provider;
     if matches!(provider, ViewerProvider::Pi | ViewerProvider::WorkBuddy) {
       return Err(InteractionError::unsupported(
-        "This provider does not support explicit RPC session attachment",
+        "This provider does not support explicit session attachment.",
       ));
     }
     let target = self
@@ -194,17 +194,6 @@ impl ViewerService {
       ));
     }
     let guard = self.sessions.gate(&target).await;
-    if self
-      .sessions
-      .transport(&target)
-      .await
-      .map_err(InteractionError::unavailable)?
-      != SessionTransport::Rpc
-    {
-      return Err(InteractionError::unsupported(
-        "Explicit session attachment requires the native RPC connection",
-      ));
-    }
     let service = self.clone();
     tokio::spawn(async move {
       let _guard = guard;
@@ -609,17 +598,6 @@ impl ViewerService {
         "Use the exact session key reported by the daemon",
       ));
     }
-    if self
-      .sessions
-      .transport(&target)
-      .await
-      .map_err(InteractionError::unavailable)?
-      != SessionTransport::Rpc
-    {
-      return Err(InteractionError::unsupported(
-        "Subagent inspection requires a native RPC connection",
-      ));
-    }
 
     let manager = &self.sessions.runtimes;
     let binding = live_binding(manager, &target.session_key, None)?;
@@ -717,17 +695,6 @@ impl ViewerService {
       ));
     }
     let guard = self.sessions.gate(&target).await;
-    if self
-      .sessions
-      .transport(&target)
-      .await
-      .map_err(InteractionError::unavailable)?
-      != SessionTransport::Rpc
-    {
-      return Err(InteractionError::unsupported(
-        "This operation requires a native RPC connection",
-      ));
-    }
     let manager = self.sessions.runtimes.clone();
     let binding = live_binding(&manager, &target.session_key, expected_instance.as_deref())?;
     if binding.target.session_id.as_deref() != Some(target.input.session_id.as_str())
@@ -792,7 +759,7 @@ pub(super) fn live_binding(
       "The runtime instance changed. Refresh its status.",
     ));
   }
-  let mut binding = binding.ok_or_else(|| InteractionError::unavailable("This session has no live RPC binding"))?;
+  let mut binding = binding.ok_or_else(|| InteractionError::unavailable("This session has no live connection."))?;
   let snapshot = manager
     .binding_snapshot(key)
     .filter(|snapshot| {
@@ -802,7 +769,7 @@ pub(super) fn live_binding(
         && !snapshot.recovery_required
         && !snapshot.reattach_required
     })
-    .ok_or_else(|| InteractionError::unavailable("The RPC connection needs recovery before this operation"))?;
+    .ok_or_else(|| InteractionError::unavailable("Reconnect the runtime before this operation."))?;
   // Native capability verification can finish after the binding is published.
   binding.capabilities = snapshot.descriptor.capabilities;
   Ok(binding)

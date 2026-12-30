@@ -19,7 +19,7 @@ pub trait CallbackHost: LiveHost {
     binding: &SessionBinding,
   ) -> impl Future<Output = Result<Vec<PendingInteraction>, String>> + Send;
   fn pending_children(&self, binding: &SessionBinding) -> impl Future<Output = Result<Reply, InteractionError>> + Send;
-  fn answer(&self, target: VerifiedSession, binding: SessionBinding, request_id: String, command: Command) -> Dispatch;
+  fn answer(&self, binding: SessionBinding, request_id: String, command: Command) -> Dispatch;
 }
 
 impl<H: CallbackHost, P> SessionService<H, P> {
@@ -45,21 +45,10 @@ impl<H: CallbackHost, P> SessionService<H, P> {
         "Use the exact parent session key reported by the daemon",
       ));
     }
-    if self
-      .host
-      .transport(&target)
-      .await
-      .map_err(InteractionError::unavailable)?
-      != SessionTransport::Rpc
-    {
-      return Err(InteractionError::unsupported(
-        "Child interactions require the native RPC connection",
-      ));
-    }
     let manager = &self.host;
     let binding = manager
       .binding(&target.session_key)
-      .ok_or_else(|| InteractionError::unavailable("The parent session has no live RPC binding"))?;
+      .ok_or_else(|| InteractionError::unavailable("The parent session has no live connection."))?;
     if !binding.capabilities.supports(Operation::ChildInteractions) {
       return Err(InteractionError::unsupported(
         "This runtime does not expose native child interactions",
@@ -139,7 +128,6 @@ impl<H: CallbackHost, P> SessionService<H, P> {
     if !target.matches(&binding)
       || !binding.capabilities.supports(Operation::Respond)
       || !binding.capabilities.supports(Operation::PendingInteractions)
-      || self.host.transport(&target).await? != SessionTransport::Rpc
     {
       return Ok(result);
     }
@@ -235,9 +223,6 @@ impl<H: CallbackHost, P> SessionService<H, P> {
         "The live runtime changed. Refresh pending requests before answering.",
       ));
     };
-    if self.host.transport(&target).await? != SessionTransport::Rpc {
-      return Ok(rejected("This session's control transport changed"));
-    }
     let command = match request.child_session_id {
       Some(child_session_id) => Command::RespondChild {
         child_session_id,
@@ -252,7 +237,7 @@ impl<H: CallbackHost, P> SessionService<H, P> {
     if !binding.capabilities.supports(command.operation()) {
       return Ok(rejected("The runtime cannot answer this kind of request"));
     }
-    let delivery = self.host.answer(target, binding, request.request_id, command);
+    let delivery = self.host.answer(binding, request.request_id, command);
     let result = self
       .host
       .broker()

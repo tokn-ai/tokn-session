@@ -20,7 +20,6 @@ The desktop, CLI, and native services share one default root:
     reader.json
     rpc-runtimes.json
     rpc-leases/
-    session-controls.json
     session-leases/
     managed-sessions.json
     session-creations.json

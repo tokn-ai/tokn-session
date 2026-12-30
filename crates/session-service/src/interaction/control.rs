@@ -8,17 +8,11 @@ use tokn_session_source::identity::{decode_session_key, encode_session_key};
 
 pub trait LiveHost: SessionHost {
   fn binding(&self, key: &str) -> Option<SessionBinding>;
-  fn transport(&self, target: &VerifiedSession) -> impl Future<Output = Result<SessionTransport, String>> + Send;
 }
 
 pub trait ControlHost: LiveHost {
   fn binding_snapshot(&self, key: &str) -> Option<RuntimeSnapshot>;
   fn managed_instance(&self, key: &str) -> Option<String>;
-  fn select_transport(
-    &self,
-    target: &VerifiedSession,
-    request: &SetSessionControlRequest,
-  ) -> impl Future<Output = Result<(), String>> + Send;
   fn control_readiness(&self, target: &VerifiedSession) -> impl Future<Output = Result<(), DeliveryError>> + Send;
   fn live_output(&self, binding: &SessionBinding) -> Option<crate::live_output::SessionLiveOutput>;
   fn cancel(&self, target: VerifiedSession, route: CancelRoute, request_id: String) -> Dispatch;
@@ -60,7 +54,7 @@ pub enum TurnTarget {
   Managed {
     instance_id: String,
   },
-  Rpc {
+  Bound {
     runtime_id: String,
     instance_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,7 +68,7 @@ pub enum CancelRoute {
   Managed {
     instance_id: String,
   },
-  Rpc {
+  Bound {
     binding: Box<SessionBinding>,
     execution_id: Option<String>,
   },
@@ -95,24 +89,10 @@ impl<H: ControlHost, P> SessionService<H, P> {
     }
   }
 
-  pub async fn set_control(&self, request: SetSessionControlRequest) -> Result<SessionControlStatus, String> {
-    let target = self.control_target(request.session_key.clone()).await?;
-    if self.host.broker().has_unresolved(&target.input.identity()) {
-      return Err(
-        "A submission is pending or its delivery is uncertain. Reconcile it before switching transport.".into(),
-      );
-    }
-    self.host.select_transport(&target, &request).await?;
-    self.control_status(&target).await
-  }
-
-  fn live_control(&self, target: &VerifiedSession, transport: SessionTransport) -> LiveControl {
+  fn live_control(&self, target: &VerifiedSession) -> LiveControl {
     use tokn_interaction_core::{ExecutionState, Operation};
     let key = &target.session_key;
-    let binding = (transport == SessionTransport::Rpc)
-      .then(|| self.host.binding(key))
-      .flatten()
-      .filter(|binding| target.matches(binding));
+    let binding = self.host.binding(key).filter(|binding| target.matches(binding));
     let snapshot = binding.as_ref().and_then(|binding| {
       self.host.binding_snapshot(key).filter(|snapshot| {
         snapshot.descriptor.runtime_id == binding.target.runtime_id
@@ -133,6 +113,12 @@ impl<H: ControlHost, P> SessionService<H, P> {
       ExecutionState::Idle | ExecutionState::Stopped => Some(false),
       ExecutionState::Unknown => None,
     });
+    let managed = if binding.is_none() {
+      self.host.managed_instance(key)
+    } else {
+      None
+    };
+    let connected = snapshot.is_some() || managed.is_some();
     let cancel_target = match &binding {
       Some(binding)
         if snapshot.is_some() && binding.capabilities.supports(Operation::CancelTurn) && is_running != Some(false) =>
@@ -144,35 +130,31 @@ impl<H: ControlHost, P> SessionService<H, P> {
         if binding.capabilities.turn_scoped_cancel && execution_id.is_none() {
           None
         } else {
-          Some(TurnTarget::Rpc {
+          Some(TurnTarget::Bound {
             runtime_id: binding.target.runtime_id.clone(),
             instance_id: binding.target.instance_id.clone(),
             execution_id,
           })
         }
       }
-      None if transport == SessionTransport::Rpc => self
-        .host
-        .managed_instance(key)
-        .map(|instance_id| TurnTarget::Managed { instance_id }),
+      None => managed.map(|instance_id| TurnTarget::Managed { instance_id }),
       _ => None,
     };
     LiveControl {
       binding,
-      connected: snapshot.is_some(),
+      connected,
       is_running,
       cancel_target,
     }
   }
 
   async fn control_status(&self, target: &VerifiedSession) -> Result<SessionControlStatus, String> {
-    let transport = self.host.transport(target).await?;
     let LiveControl {
       binding,
       connected,
       is_running,
       cancel_target,
-    } = self.live_control(target, transport);
+    } = self.live_control(target);
     let readiness = self.host.control_readiness(target).await;
     let live_output = (matches!(target.input.provider, Provider::Qoder | Provider::Grok) && is_running == Some(true))
       .then(|| binding.as_ref().and_then(|binding| self.host.live_output(binding)))
@@ -180,20 +162,17 @@ impl<H: ControlHost, P> SessionService<H, P> {
     Ok(SessionControlStatus {
       session_key: target.session_key.clone(),
       provider: target.input.provider,
-      transport,
-      can_select: target.input.provider == Provider::Codex,
+      read_only: false,
+      connected,
       cancel_target,
       is_running,
       live_output,
       available: readiness.is_ok(),
-      message: if let Err(error) = readiness {
-        error.message
-      } else {
-        match transport {
-          SessionTransport::Desktop => "Codex Desktop receives messages for this session.".into(),
-          SessionTransport::Rpc if connected => "Connected through agent RPC.".into(),
-          SessionTransport::Rpc => "Send will connect and resume through agent RPC.".into(),
-        }
+      message: match readiness {
+        Err(error) => error.message,
+        Ok(()) if is_running == Some(true) => "A turn is running.".into(),
+        Ok(()) if connected => "Connected to the live session.".into(),
+        Ok(()) => "Send to resume this session.".into(),
       },
       runtime_id: binding.as_ref().map(|binding| binding.target.runtime_id.clone()),
       instance_id: binding.map(|binding| binding.target.instance_id),
@@ -220,7 +199,7 @@ impl<H: ControlHost, P> SessionService<H, P> {
     if let Some(receipt) = broker.control_receipt(&identity, &message) {
       return Ok(receipt);
     }
-    let current = self.live_control(&target, self.host.transport(&target).await?);
+    let current = self.live_control(&target);
     if current.cancel_target.as_ref() != Some(&request.target) {
       return Ok(not_sent(
         request.request_id,
@@ -229,7 +208,7 @@ impl<H: ControlHost, P> SessionService<H, P> {
     }
     let route = match (request.target, current.binding) {
       (TurnTarget::Managed { instance_id }, None) => CancelRoute::Managed { instance_id },
-      (TurnTarget::Rpc { execution_id, .. }, Some(binding)) => CancelRoute::Rpc {
+      (TurnTarget::Bound { execution_id, .. }, Some(binding)) => CancelRoute::Bound {
         binding: Box::new(binding),
         execution_id,
       },

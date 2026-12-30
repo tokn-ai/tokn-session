@@ -109,17 +109,8 @@ new conversation in that instance supplies its full choices. Resume retains
 bounded native reads instead of fetching an unbounded image transcript merely
 to obtain a model list.
 
-Codex defaults to RPC. Model reads use an already bound app-server and native
-catalog; an unbound thread retains recorded context without starting or resuming
-it. The other common RPC adapters do not guarantee atomic model-on-send, so these
-catalogs remain inspectable metadata with read-only selection and an explicit
-reason. Opening an existing session's picker does not activate a runtime. See
-[shared session supervision](shared-session-supervisor.md).
-
-When Codex Desktop is explicitly selected, status uses local `thread-owner-discovery`, then binds
-`thread-follower-read-model-settings` to that exact Desktop client and verifies
-its response owner. Both reads share one bounded metadata budget. Missing owners
-and pending settings preserve recorded context with an unavailable reason; they
-do not resume a thread or become message-delivery errors. The follower connection currently has no verified catalog tied to the
-same provider/account, so selection is unavailable. A standalone app-server
-catalog, cached model list, or hardcoded IDs are not treated as Desktop authority.
+Codex model reads use an already bound app-server and its native catalog.
+An unbound thread retains recorded context. Opening the model picker leaves
+the thread idle. For runtimes that cannot apply a model choice together with
+a message, the picker explains the limitation and shows a read-only catalog.
+See [shared session supervision](shared-session-supervisor.md).

@@ -140,7 +140,7 @@ impl RpcRuntimeManager {
       return Err("Pi continuation requires its verified owned-session runtime".into());
     }
     if !cwd.is_absolute() {
-      return Err("This session has no verified working directory for RPC activation".into());
+      return Err("This session needs a verified working directory to start the runtime.".into());
     }
     match recorded_profile_id {
       Some(profile_id) => self.0.resolver.resolve_recorded_plan(provider, cwd, profile_id),

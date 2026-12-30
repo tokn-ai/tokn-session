@@ -7,7 +7,7 @@ use tokn_interaction_core::{
 };
 use tokn_session_service::interaction::{
   self, CallbackHost, ControlHost, ControlInspection, Dispatch, InputHost, InputPlan, LiveHost, SessionInputStatus,
-  SessionTransport, SubmitSessionInputRequest, VerifiedSession,
+  SubmitSessionInputRequest, VerifiedSession,
 };
 
 pub(crate) struct SessionHost<'a>(pub(crate) &'a ViewerService);
@@ -41,9 +41,6 @@ impl LiveHost for SessionHost<'_> {
   fn binding(&self, key: &str) -> Option<SessionBinding> {
     self.0.sessions.runtimes.binding(key)
   }
-  async fn transport(&self, target: &VerifiedSession) -> Result<SessionTransport, String> {
-    self.0.sessions.transport(target).await
-  }
 }
 
 impl ControlHost for SessionHost<'_> {
@@ -52,13 +49,6 @@ impl ControlHost for SessionHost<'_> {
   }
   fn managed_instance(&self, key: &str) -> Option<String> {
     self.0.sessions.managed.active_instance(key)
-  }
-  async fn select_transport(
-    &self,
-    target: &VerifiedSession,
-    request: &interaction::SetSessionControlRequest,
-  ) -> Result<(), String> {
-    self.0.select_transport(target, request).await
   }
   async fn control_readiness(&self, target: &VerifiedSession) -> Result<(), DeliveryError> {
     self.0.sessions.control_readiness(target).await
@@ -104,12 +94,8 @@ impl CallbackHost for SessionHost<'_> {
       )
       .await
   }
-  fn answer(&self, target: VerifiedSession, binding: SessionBinding, request_id: String, command: Command) -> Dispatch {
+  fn answer(&self, binding: SessionBinding, request_id: String, command: Command) -> Dispatch {
     let sessions = self.0.sessions.clone();
-    Box::pin(async move {
-      sessions
-        .respond_rpc_binding(&target, &binding, request_id, command)
-        .await
-    })
+    Box::pin(async move { sessions.respond_rpc_binding(&binding, request_id, command).await })
   }
 }

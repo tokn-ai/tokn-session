@@ -1,5 +1,7 @@
 use super::*;
-use crate::input::{self, InputTarget, MAX_INPUT_LENGTH};
+#[cfg(test)]
+use crate::input::InputTarget;
+use crate::input::{self, MAX_INPUT_LENGTH};
 use crate::model::{
   SessionInputStatus, SessionInputStatusRequest, SubmitSessionInputRequest, SubmitSessionInputResponse,
 };
@@ -73,9 +75,7 @@ impl ViewerService {
       .managed
       .input_status(&target.session_key)
       .is_some_and(|status| status.is_ok_and(|status| status.resume_required))
-      || (target.input.provider != ViewerProvider::Pi
-        && self.sessions.transport(&target).await? == crate::session_supervisor::SessionTransport::Rpc
-        && self.sessions.runtimes.binding(&target.session_key).is_none());
+      || (target.input.provider != ViewerProvider::Pi && self.sessions.runtimes.binding(&target.session_key).is_none());
     let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required);
     if response.available {
       match target.input.provider {
@@ -139,24 +139,19 @@ impl ViewerService {
       None
     };
     let images = match self
-      .resolve_message_images(&target.session_key, &request.image_ids, target.input.provider)
+      .resolve_message_images(&target.session_key, &request.image_ids)
       .await
     {
       Ok(images) => images,
       Err(message) => return Ok(InputPlan::Rejected(message)),
     };
-    let expected_transport = self.sessions.transport(&target).await?;
     let sessions = self.sessions.clone();
     let delivery_request = request.clone();
     let native_queue = grok_queue.is_some();
     let delivery = async move {
       match grok_queue {
         Some(binding) => sessions.submit_grok_queue(binding, delivery_request, images).await,
-        None => {
-          sessions
-            .submit(target, delivery_request, images, expected_transport)
-            .await
-        }
+        None => sessions.submit(target, delivery_request, images).await,
       }
     };
     Ok(if native_queue {
@@ -170,7 +165,6 @@ impl ViewerService {
     &self,
     session_key: &str,
     image_ids: &[String],
-    provider: ViewerProvider,
   ) -> Result<Vec<crate::images::ResolvedImage>, String> {
     if image_ids.is_empty() {
       return Ok(Vec::new());
@@ -180,20 +174,13 @@ impl ViewerService {
       session_key: session_key.into(),
     };
     let ids = image_ids.to_vec();
-    tokio::task::spawn_blocking(move || {
-      let images = store.resolve(&target, &ids)?;
-      // Codex reads these paths after IPC admission. Pi receives embedded
-      // bytes owned by detached delivery work. ZCode copies them into native
-      // session artifacts before admission, so its host staging can expire too.
-      if provider == ViewerProvider::Codex {
-        store.retain(&ids)?;
-      }
-      Ok(images)
-    })
-    .await
-    .map_err(|_| "Could not load image attachments".to_string())?
+    // Detached delivery owns the bytes, so the draft can release its staged files.
+    tokio::task::spawn_blocking(move || store.resolve(&target, &ids))
+      .await
+      .map_err(|_| "Could not load image attachments".to_string())?
   }
 
+  #[cfg(test)]
   pub(super) fn resolve_input_target(&self, session_key: &str) -> Result<InputTarget, String> {
     let locator = decode_session_key(session_key)?;
     let header = self.indexed_input_header(&locator)?;
@@ -720,56 +707,43 @@ done
   }
 
   #[tokio::test]
-  async fn only_codex_paths_require_permanent_retention_before_delivery() {
+  async fn delivery_owns_image_bytes_after_draft_release() {
     use crate::images::{ImageTarget, ReleaseImageUploadRequest, UploadImageChunkRequest};
     use base64::Engine;
-    for provider in [ViewerProvider::Codex, ViewerProvider::Pi] {
-      let root = tempfile::tempdir().unwrap();
-      let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
-      let target = ImageTarget::Session {
-        session_key: "synthetic-session".into(),
-      };
-      let mut encoded = std::io::Cursor::new(Vec::new());
-      image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .unwrap();
-      let bytes = encoded.into_inner();
-      let upload_id = uuid::Uuid::new_v4().to_string();
-      let uploaded = service
-        .images
-        .upload(UploadImageChunkRequest {
-          target: target.clone(),
-          upload_id: upload_id.clone(),
-          offset: 0,
-          total_bytes: bytes.len(),
-          mime_type: "image/png".into(),
-          name: None,
-          data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-        })
-        .unwrap();
-      let ids = vec![uploaded.image_id.unwrap()];
-      let resolved = service
-        .resolve_message_images("synthetic-session", &ids, provider)
-        .await
-        .unwrap();
-      service
-        .images
-        .release(ReleaseImageUploadRequest {
-          target: target.clone(),
-          upload_id,
-        })
-        .unwrap();
-      assert_eq!(
-        resolved[0].bytes.as_slice(),
-        bytes.as_slice(),
-        "Pi delivery retains bytes independently of its staged file"
-      );
-      assert_eq!(
-        service.images.resolve(&target, &ids).is_ok(),
-        provider == ViewerProvider::Codex
-      );
-      assert_eq!(resolved[0].path.exists(), provider == ViewerProvider::Codex);
-    }
+    let root = tempfile::tempdir().unwrap();
+    let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
+    let target = ImageTarget::Session {
+      session_key: "synthetic-session".into(),
+    };
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+      .write_to(&mut encoded, image::ImageFormat::Png)
+      .unwrap();
+    let bytes = encoded.into_inner();
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let uploaded = service
+      .images
+      .upload(UploadImageChunkRequest {
+        target: target.clone(),
+        upload_id: upload_id.clone(),
+        offset: 0,
+        total_bytes: bytes.len(),
+        mime_type: "image/png".into(),
+        name: None,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+      })
+      .unwrap();
+    let ids = vec![uploaded.image_id.unwrap()];
+    let resolved = service.resolve_message_images("synthetic-session", &ids).await.unwrap();
+    service
+      .images
+      .release(ReleaseImageUploadRequest {
+        target: target.clone(),
+        upload_id,
+      })
+      .unwrap();
+    assert_eq!(resolved[0].bytes.as_slice(), bytes.as_slice());
+    assert!(service.images.resolve(&target, &ids).is_err());
   }
 
   #[tokio::test]

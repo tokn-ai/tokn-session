@@ -128,7 +128,6 @@ pub fn run() {
       commands::local::get_session_control,
       commands::local::list_session_interactions,
       commands::local::respond_session_interaction,
-      commands::local::set_session_control,
       commands::local::cancel_session_turn,
       commands::local::get_reader_status,
       commands::local::get_machine_settings,

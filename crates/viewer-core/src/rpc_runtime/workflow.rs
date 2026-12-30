@@ -209,6 +209,7 @@ impl RpcRuntimeManager {
       .mcp_replacement_receipt(Provider::Grok, native_id, expected_instance_id, request_id, servers)
   }
 
+  #[cfg(test)]
   pub(crate) async fn release_binding(&self, key: &str) -> Result<(), String> {
     self.0.runtimes.release_binding(key).await
   }

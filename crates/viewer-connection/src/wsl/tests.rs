@@ -228,6 +228,16 @@ async fn windows_reads_wsl_history_receives_ready_and_reuses_the_host() {
   let items = snapshot["items"].to_string();
   assert!(items.contains("build a tiny test"));
   assert!(items.contains("done"));
+  let control = viewer
+    .request("get_session_control", json!({"request":{"session_key":key}}))
+    .await
+    .unwrap();
+  assert_eq!(control["session_key"], key);
+  assert_eq!(control["provider"], "codex");
+  assert_eq!(control["read_only"], false);
+  assert_eq!(control["connected"], false);
+  assert!(control["cancel_target"].is_null());
+  assert!(control.get("transport").is_none() && control.get("can_select").is_none());
   viewer.request("release_session", request).await.unwrap();
   let inventory = viewer.request("list_rpc_runtimes", json!({})).await.unwrap();
   assert_eq!(inventory["runtimes"], json!([]));

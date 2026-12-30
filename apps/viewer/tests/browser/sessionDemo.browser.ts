@@ -63,12 +63,19 @@ test("opens a single command directly and reads a failed test", async ({ page, d
 
 test("inspects a recorded reply and returns focus to the conversation", async ({ page, demo_url }, info) => {
   await openDemo(page, demo_url);
-  const availability = page.getByRole("button", { name: "Read-only session" });
-  await expect(availability).toHaveAttribute("aria-expanded", "false");
-  await availability.press("Enter");
-  await expect(page.getByRole("button", { name: "Retry availability" })).toBeVisible();
-  await availability.press("Enter");
-  await expect(page.getByRole("button", { name: "Retry availability" })).toBeHidden();
+  // The demo has a real saved history and deliberately no Codex executable.
+  const control = page.getByRole("group", { name: "Session control" });
+  await expect(control.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(control.getByRole("combobox")).toHaveCount(0);
+  await expect(control.getByRole("button", { name: "Stop" })).toHaveCount(0);
+  await expect(control).not.toContainText(/RPC|Codex Desktop/);
+  const retry = control.getByRole("button", { name: "Retry control" });
+  const rechecked = page.waitForResponse("**/api/v1/get_session_control");
+  await retry.press("Enter");
+  const status = await (await rechecked).json();
+  expect(status).toMatchObject({ available: false, connected: false, read_only: false });
+  expect(status).not.toHaveProperty("transport");
+  await expect(control.getByText(status.message, { exact: true })).toBeVisible();
   const reply = page.getByRole("article", { name: "Codex message" }).filter({ hasText: "All 18 tests pass." });
   await capture(page, info, "conversation");
   const inspect = reply.getByRole("button", { name: "Inspect assistant message" });

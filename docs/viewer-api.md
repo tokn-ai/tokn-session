@@ -135,7 +135,7 @@ browser does not change the server's reader configuration.
 
 The message composer sends explicit actions through the
 [session service](session-architecture.md) and the host's session supervisor. Codex
-defaults to RPC with explicit Desktop selection; Pi retains its owned/bridge
+uses the configured app-server. Pi retains its owned/bridge
 driver, and configured OpenCode V2/DSH runtimes use their native adapters.
 First Send activates and binds existing work; opening history does not. The
 same API token authorizes both history access and message submission.
@@ -144,9 +144,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports Viewer protocol `9`. Clients check it
+Hosted `GET /api/v1/health` reports Viewer protocol `10`. Clients check it
 before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
-`41` on both listeners. Deploy matching builds of the host and clients.
+`42` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared service and Viewer models. Supported commands:
@@ -161,7 +161,7 @@ Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 - `get_session_index_progress`, `retry_session_index`, `get_reader_status`
 - `get_session_input_status`, `submit_session_input`
 - `prepare_session_input_receipt`, `lookup_session_input_receipt`
-- `get_session_control`, `set_session_control`, `cancel_session_turn`
+- `get_session_control`, `cancel_session_turn`
 - `get_session_question_status`, `submit_session_question_answers`
 
 Session keys are admitted against the server's index before any
@@ -373,12 +373,18 @@ in memory. Cursors belong to the filters and ranking used to select the page.
 ### History and control
 
 An open window reports `history_source` as `storage` or `native`.
-Check `get_session_input_status` and `get_session_control` independently.
-A control status can include a `cancel_target`. Echo that object as
-`target` with the same `session_key` and a new UUID `request_id` in
-`cancel_session_turn`. An RPC target carries the runtime and instance IDs
-plus the execution ID when supported. A managed worker target carries its
-instance ID. An outdated target cannot stop a replacement.
+`get_session_input_status` describes message delivery. `get_session_control`
+reports `available` (readiness), `connected` (a verified live session) and
+optional `is_running` (known turn activity). The `read_only` flag distinguishes
+viewing grants and unsupported histories from a recoverable failure.
+Send can resume an available, unbound history. Both reads are passive.
+Runtime configuration belongs to the selected host.
+
+When the host supplies `cancel_target`, echo it as `target` with the same
+`session_key` and a new UUID `request_id` in `cancel_session_turn`. A `bound`
+target carries the runtime and instance IDs plus the execution ID when
+supported. A `managed` worker target carries its instance ID. An outdated
+target cannot stop a replacement.
 
 ### Question answers
 
@@ -391,9 +397,9 @@ and an `answers` array. Include every question in a native batch once.
 An answer carries `question_id` and an allowed `option_index` or `text`.
 A selected option may include text only when the provider allows a note.
 
-Codex Desktop uses a separate recorded asynchronous question route without
-a native target. The host verifies the pending IDs and canonical options.
-Changing routes invalidates an outstanding native submission. Viewing
+The live target is required for submission. A recorded question without a
+matching pending callback is read-only. Replacing a runtime or resolving
+the callback invalidates a previously issued target. Viewing
 grants and session shares cannot submit responses. A delivery result is
 `accepted`, `not_sent`, `pending` or `unknown`. Avoid automatic retries after
 an uncertain response.

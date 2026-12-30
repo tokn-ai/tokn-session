@@ -381,15 +381,10 @@ export interface SessionInputStatusRequest {
   session_key: string;
 }
 
-export type SessionTransport = "rpc" | "desktop";
 export interface SessionControlRequest { session_key: string }
-export interface SetSessionControlRequest extends SessionControlRequest {
-  request_id: string;
-  transport: SessionTransport;
-}
 export type TurnTarget =
   | { type: "managed"; instance_id: string }
-  | { type: "rpc"; runtime_id: string; instance_id: string; execution_id?: string };
+  | { type: "bound"; runtime_id: string; instance_id: string; execution_id?: string };
 export interface CancelSessionTurnRequest extends SessionControlRequest {
   request_id: string;
   target: TurnTarget;
@@ -397,8 +392,8 @@ export interface CancelSessionTurnRequest extends SessionControlRequest {
 export interface SessionControlStatus {
   session_key: string;
   provider: ViewerProvider;
-  transport: SessionTransport;
-  can_select: boolean;
+  read_only: boolean;
+  connected: boolean;
   cancel_target?: TurnTarget;
   is_running?: boolean;
   live_output?: SessionLiveOutput;
@@ -1265,7 +1260,7 @@ export interface SessionQuestionAnswer {
   text?: string;
 }
 export interface SubmitSessionQuestionAnswersRequest extends SessionQuestionStatusRequest {
-  target?: QuestionTarget;
+  target: QuestionTarget;
   request_id: string;
   answers: SessionQuestionAnswer[];
 }

@@ -45,7 +45,7 @@ dependencies of the source, engine and service.
 | [Source](../crates/session-source/README.md) | Discovery, physical cursors, watches, replay and normalization | Ordered records, changes, opaque boundaries and reset signals |
 | [Engine](../crates/session-engine/README.md) | Deterministic transactions, logical items, turn and tool dependencies, activity, questions and transient output | Immutable revisions and derived state. No provider calls, storage or input dispatch |
 | [Service](../crates/session-service/README.md) | Session access, journals, generations, windows, inspection, subscriptions, explicit actions and receipt lookup | A committed view or the result of a requested operation |
-| [Interaction core](../crates/interaction-core/src/session_supervisor.rs) | Runtime lifecycle, verified bindings, native ownership, callback routing, admission and bounded receipts | Capabilities, exact targets and delivery outcomes |
+| [Interaction core](../crates/interaction-core/README.md) | Runtime lifecycle, verified bindings, native ownership, callback routing, admission and bounded receipts | Capabilities, exact targets and delivery outcomes |
 | [Host](../crates/viewer-core/src/service/session_host.rs) | Caller permissions, catalog verification, local resources, runtime configuration, index scheduling and presentation | Verified handles, a projector and the requested driver operations |
 
 ## One session, independent capabilities
@@ -74,14 +74,14 @@ pins its committed records for inspection while the live follower advances.
 The Viewer and SDK report `history_source` as `storage` or `native`.
 
 **Interaction.** The [action API](../crates/session-service/src/interaction.rs)
-checks access and resolves a verified target. An explicit Send can activate
-a runtime. Stop, bound steering, bound editing and callback responses require
-the existing target. A recorded question describes what happened. An answer
-requires a current request on the selected transport. For a native answer
-the caller echoes the runtime, instance and callback ID it saw. For Stop it
-echoes the observed cancellation target. Codex verifies the active turn ID
-again at dispatch. Providers without a turn identifier can guard only the
-runtime instance. Changing control alone does not reset the reader.
+checks access and resolves a verified target. Runtime settings belong to the
+host. The Viewer reads readiness, connection state, activity and any Stop
+target without activating the session. An explicit Send can start or join a
+runtime. Bound steering, editing, Stop and callback replies require a live
+target. To answer a pending question the caller echoes the observed runtime,
+instance and callback IDs. To stop a turn it echoes the cancellation target.
+Codex verifies the active turn ID again at dispatch. Providers without a
+turn identifier can guard only the runtime instance.
 
 **Admission.** A request UUID and its content identify a retry. A duplicate
 can return `pending` while the first dispatch is in flight. A definite
@@ -115,8 +115,9 @@ fragment.
 
 Run `bun scripts/test-codex-daemon.ts` on a Unix host with the stock CLI.
 The [shared connection test](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
-checks a turn from a second client, independent stream preferences,
-native tools and continued work after Tokn detaches. The
+checks a turn from a second client, live capabilities, independent stream
+preferences and native tools. It verifies that inspection after Tokn detaches
+leaves the other client running and Tokn disconnected. The
 [external writer test](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
 opens an active thread before Tokn has a runtime. After a definitive writer
 conflict, eligible plain text can be queued for that exact thread and

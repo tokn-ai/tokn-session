@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
-pub const VIEWER_API_VERSION: u64 = 9;
+pub const VIEWER_API_VERSION: u64 = 10;
 pub const MAX_BODY: usize = 1024 * 1024;
 pub const CHUNK_SIZE: usize = 32 * 1024;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -122,7 +122,6 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
       | "/api/v1/lookup_session_input_receipt"
       | "/api/v1/submit_session_question_answers"
       | "/api/v1/respond_session_interaction"
-      | "/api/v1/set_session_control"
       | "/api/v1/cancel_session_turn"
       | "/api/v1/upload_image_chunk"
       | "/api/v1/release_image_upload",
@@ -197,7 +196,7 @@ pub fn read_only_model_response(path: &str, reason: &str) -> Option<serde_json::
   })
 }
 
-/// A viewing client cannot discover the selected live route or runtime IDs.
+/// A viewing client cannot discover the live activity or runtime IDs.
 pub fn read_only_session_control_response(path: &str, body: &[u8], reason: &str) -> Option<serde_json::Value> {
   if !matches!(
     path,
@@ -213,8 +212,8 @@ pub fn read_only_session_control_response(path: &str, body: &[u8], reason: &str)
     }));
   }
   Some(serde_json::json!({
-    "session_key":session_key,"provider":"codex","transport":"rpc",
-    "available":false,"can_select":false,"message":reason,
+    "session_key":session_key,"provider":"codex","read_only":true,"connected":false,
+    "available":false,"message":reason,
     "runtime_id":null,"instance_id":null
   }))
 }
@@ -241,7 +240,7 @@ mod tests {
   }
 
   #[test]
-  fn session_control_uses_agent_permission_and_viewing_never_discloses_the_live_route() {
+  fn session_control_uses_agent_permission_and_viewing_never_discloses_live_activity() {
     let path = "/api/v1/get_session_control";
     assert!(allowed_route("POST", path, false));
     assert!(!runtime_management_route("POST", path));
@@ -249,7 +248,11 @@ mod tests {
       read_only_session_control_response(path, br#"{"request":{"session_key":"one"}}"#, "Viewing only").unwrap();
     assert_eq!(response["session_key"], "one");
     assert_eq!(response["available"], false);
-    assert_eq!(response["can_select"], false);
+    assert_eq!(response["read_only"], true);
+    assert_eq!(response["connected"], false);
+    assert!(response.get("transport").is_none());
+    assert!(response.get("can_select").is_none());
+    assert!(!allowed_route("POST", "/api/v1/set_session_control", true));
     assert!(response.get("cancel_target").is_none());
     assert!(response["runtime_id"].is_null());
     assert!(response["instance_id"].is_null());
@@ -260,7 +263,6 @@ mod tests {
       Some(serde_json::json!({"session_key":"one", "runtime_id":null, "instance_id":null, "interactions":[]}))
     );
     for path in [
-      "/api/v1/set_session_control",
       "/api/v1/cancel_session_turn",
       "/api/v1/respond_session_interaction",
       "/api/v1/prepare_session_input_receipt",

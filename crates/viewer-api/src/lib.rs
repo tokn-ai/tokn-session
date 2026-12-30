@@ -65,7 +65,7 @@ struct ApiState {
 pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 /// Version of the SDK contract served by the Viewer API.
-pub const SDK_PROTOCOL_VERSION: u32 = 41;
+pub const SDK_PROTOCOL_VERSION: u32 = 42;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -298,7 +298,6 @@ async fn command(
     "get_session_control" => call!(get_session_control),
     "list_session_interactions" => call!(list_session_interactions),
     "respond_session_interaction" => call!(respond_session_interaction),
-    "set_session_control" => call!(set_session_control),
     "cancel_session_turn" => call!(cancel_session_turn),
     "validate_rpc_runtime_profile" => call!(validate_rpc_runtime_profile),
     "save_rpc_runtime_profile" => call!(save_rpc_runtime_profile),

@@ -217,7 +217,7 @@ export function Conversation({
   const showLatest = pending_live_activity || !scroll.isFollowing || has_newer;
 
   return (
-    <SessionControlContext.Provider value={{ session_key: session.session_key, revision: control.revision, blocked }}>
+    <SessionControlContext.Provider value={{ session_key: session.session_key, revision: control.revision, blocked: blocked || !!control.status?.read_only }}>
     <main className="conversation">
       <header className="conversation__header session-header" data-tauri-drag-region>
         <button

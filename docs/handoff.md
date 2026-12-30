@@ -5,7 +5,7 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 ## Viewer and session engine
 
 Tokn is a [peer client of shared provider daemons](session-architecture.md).
-Build matching clients and hosts. Viewer protocol 9 and SDK protocol 41 use
+Build matching clients and hosts. Viewer protocol 10 and SDK protocol 42 use
 `history-changed` and `reader-status`. The embedded reader reports `storage`
 or `native`. The local [snapshot protocol](session-snapshots.md) remains at 4.
 
@@ -250,11 +250,10 @@ provider bindings are shared across both strategies. OpenCode V2 local SQLite hi
 V1, while only V2 (or receipt-proven new empty sessions) can use RPC control.
 See [projects and creation](viewer-projects.md) for configuration and recovery.
 
-Live conversation input, model inspection, callback answers, and cancellation
-now route through one Rust `SessionSupervisor`. Codex defaults to app-server
-RPC with explicit per-thread Desktop selection; first Send verifies history and
-binds/resumes through host-selected runtime configuration. Inspection does not
-activate sessions and transport failures never cause fallback or prompt replay.
+The session service verifies explicit actions. The host's session supervisor
+resolves the Codex app-server from runtime settings. First Send verifies
+history and can bind or resume the thread. Inspection leaves the runtime idle
+and a failed acknowledgement never triggers a replay.
 Unix automatic discovery uses the CLI's shared daemon. Saved profiles keep
 their configured mode. `codex_daemon` uses CLI tools, plugins and subagents,
 and detaches on close. Private managed profiles retain stdio, isolated launch
@@ -272,8 +271,8 @@ error messages. Attached runtimes receive only the native ID. On Unix hosts,
 an attached Codex profile can use an explicit `unix:///absolute/path.sock`
 endpoint. It upgrades the local stream to the app-server WebSocket protocol
 and uses filesystem permissions.
-Cross-process provider/native-ID leases coordinate RPC, owned Pi, and explicit
-Desktop control independently of runtime profile leases. Pi retains its existing
+Cross-process provider/native-ID leases coordinate configured runtimes and
+owned Pi independently of runtime profile leases. Pi retains its existing
 driver; arbitrary Pi history adoption and remote-only RPC history remain
 follow-ups. See the
 [shared session supervisor](shared-session-supervisor.md) for routing, storage,
@@ -281,7 +280,7 @@ capability limits, and ownership.
 
 Shared live orchestration now lives in `interaction-core`: managed-session
 receipts/resume/restart/idle policy, message/control admission, native ownership,
-route transitions, and configured runtime lifecycle/bind recovery. The core
+session gates, and configured runtime lifecycle/bind recovery. The core
 accepts host/factory traits and does not import viewers or provider crates.
 `pi-adapter::managed::PiSessionDriver` owns Pi model-on-send, native dialogs,
 stream/error interpretation and workflow deadlines; `pi-adapter::bridge` owns
@@ -701,8 +700,7 @@ callback question/command/file replies are available through the Rust adapter.
 Strict idle-only start, automatic follow-up queue, atomic model-on-send, and
 permanent generic approval grants reject honestly. Question DTOs retain secret
 input and selected-option notes. The distinct `request_user_input_async` tool's
-assistant-item metadata has no server callback and cannot be answered through
-RPC; Desktop control remains an explicit alternative. The Codex fixture records
+assistant-item metadata has no server callback and is read-only in Tokn. The Codex fixture records
 executable version and digest separately from inspected source provenance; inference uses only a
 local Responses server. See the [adapter](../crates/codex-adapter/README.md).
 
@@ -715,12 +713,10 @@ drafts until Send: idle sends validate and apply them; running sends ignore them
 steer with the active model, and reset the draft choice. Model intent and message
 share admission/receipts; only actual idle selection may update Pi defaults.
 Image staging does not change models, and delivery checks the effective model.
-Codex RPC model reads use an already bound app-server; an unbound session keeps
-recorded context without activation. Explicit Desktop model reads discover the
-local owner and retain recorded context when the bounded lookup is unavailable.
-ZCode binds model choices per input through native V4; the other generic RPC
-adapters retain read-only selection. Desktop supplies no verifiable catalog
-through follower IPC. Unsupported pickers show a reason. Shares and viewing grants never
+Codex model reads use an already bound app-server. An unbound session keeps
+recorded context without activation. ZCode binds model choices per input through
+native V4. The other generic RPC adapters retain read-only selection.
+Unsupported pickers show a reason. Shares and viewing grants never
 expose live catalogs or model mutation. See [session models](viewer-models.md).
 
 Finished final reply cards display the recorded model ID. The model tooltip
@@ -733,8 +729,9 @@ Explicit Qoder `end_turn` messages can appear as final replies. See
 Recorded images from Codex, Pi, OpenCode, and ZCode now render through lazy
 thumbnail/full resources, including image-only messages. The composer and local
 New session dialog support picking, paste, drag/drop, and image-only sending.
-Codex/Pi transports use host-validated uploads, model capabilities, and retained
-assets; image bytes stay outside timeline updates and shares remain read-only.
+Codex and Pi receive host-validated image bytes. Uploaded files can be
+released with the draft. Image bytes stay outside timeline updates and
+shares remain read-only.
 Expanded tool cards also display Codex generation/MCP/structured image outputs,
 Pi tool images, and OpenCode/ZCode tool attachments. Assembled tool images keep
 their owning source event for lazy reads; output replacement clears old image
@@ -954,20 +951,13 @@ bounded previews flag truncation. User reply frames pair each question with its
 quoted answer, recovering missing prompts by recorded IDs. They share the user
 message frame but use a dedicated Recorded answers heading, stronger question
 text, and inset answer quotes.
-Pending Codex async questions now offer one option or an always-visible single-line
-written answer below the options, with an explicit Submit action. Focusing or typing
-selects the written answer; switching to an option preserves the text draft.
-Host-authoritative status/submission commands validate
-catalog ownership, async item IDs, unanswered state, choices, and envelope limits.
-Delivery steers the owning Desktop turn through the observed version-1 IPC
-method; no fallback starts a new turn. In-memory per-question claims cover
-pending/accepted/uncertain delivery and clear only for definite non-delivery or
-resolved source state. Desktop, HTTP, and encrypted Hub clients share commands
-and control gates. Session shares remain read-only.
-Viewer-scoped drafts survive card closure/session switching within 128 recent
-requests, without browser persistence. Acceptance waits for recorded live replies;
-uncertain delivery never retries automatically. Blocking questions and historical
-requests remain read-only. Blocking answers need live server-request discovery.
+Question cards become actionable only for a matching pending live callback.
+The client must echo the exact runtime, instance and interaction IDs. The
+service verifies ownership, question IDs and answers again before delivery.
+Viewer-scoped drafts survive card closure and session changes within 128 recent
+requests. They stay in memory and are scoped to the callback. Uncertain
+delivery never retries automatically. Recorded-only questions and session
+shares remain read-only.
 Sidebar badges and session notices show **Input required** for explicit blocking
 requests and **Question available** for async/unknown blocking requests. They
 remain visible after read acknowledgement; exact question-ID replies resolve
@@ -1373,15 +1363,13 @@ conversation, and keeps reasoning, tools, metadata, errors, and unknown events
 inspectable. A failure in one provider is
 reported without preventing the other providers from loading.
 
-The conversation footer sends multiline messages through native Rust live-input
-transports in `viewer-core`, shared by Tauri and authenticated HTTP commands.
-The Desktop route for root Codex tasks uses the owning client through legacy
-local IPC. Text inputs include `text_elements: []`, which the Desktop renderer
-requires to render the optimistic turn.
-Some Desktop launches lack this endpoint. A socket file can also exist without
-accepting connections. The viewer reports the missing and refusing endpoint
-conditions separately. When the composer and connection selector report the same
-condition, **Retry connection** rechecks both.
+The conversation footer sends messages through the session service on the
+selected host. Codex shows **History**, **Connected**, **Running** or
+**Unavailable** from passive host status. Configure the runtime in Settings.
+First Send can bind a session through the Codex app-server. Stop requires the
+current host-issued target. Viewer, SDK and Hub have no per-thread transport
+preference or switch command. Staged images can be released once the runtime
+has the bytes.
 Existing Pi sessions use their exact live session's opt-in input bridge;
 locally created viewer-owned Pi sessions use their managed RPC process. Both
 start idle turns or queue busy follow-ups. Catalog membership and a fresh source header validate

@@ -88,7 +88,6 @@ pub(crate) struct ResolvedImage {
   pub image_id: String,
   pub mime_type: String,
   pub sha256: String,
-  pub path: PathBuf,
   pub bytes: Arc<Vec<u8>>,
 }
 
@@ -104,11 +103,9 @@ struct Upload {
   name: Option<String>,
   received: usize,
   touched: Instant,
-  file: Option<tempfile::NamedTempFile>,
-  path: PathBuf,
+  file: tempfile::NamedTempFile,
   image_id: Option<String>,
   sha256: Option<String>,
-  retained: bool,
 }
 
 struct ImageStoreState {
@@ -139,8 +136,8 @@ impl ImageStore {
 
   pub(crate) fn persistent(root: PathBuf) -> Result<Self, String> {
     ensure_private_directory(&root)?;
-    // Files promoted for provider/history use have a companion marker. Only
-    // expired, unpromoted upload files may be recovered after a process crash.
+    // Clean up expired staging files after a crash. Preserve any files
+    // previously marked as referenced by provider history.
     for entry in std::fs::read_dir(&root)
       .map_err(|_| "Could not inspect image storage")?
       .flatten()
@@ -156,7 +153,7 @@ impl ImageStore {
       });
       if entry.file_name().to_string_lossy().starts_with("upload-")
         && path.extension().is_some_and(|extension| extension != "retained")
-        && !retained_marker(&path).exists()
+        && !path.with_extension("retained").exists()
         && expired
       {
         let _ = std::fs::remove_file(path);
@@ -200,12 +197,7 @@ impl ImageStore {
       if request.offset != 0 {
         return Err("Image upload expired; attach the image again".into());
       }
-      let staged: usize = state
-        .uploads
-        .values()
-        .filter(|upload| !upload.retained)
-        .map(|upload| upload.total)
-        .sum();
+      let staged: usize = state.uploads.values().map(|upload| upload.total).sum();
       if state.uploads.len() >= MAX_UPLOADS || staged.saturating_add(request.total_bytes) > MAX_STAGED_BYTES {
         return Err("Too many image uploads; remove unused attachments and retry".into());
       }
@@ -215,7 +207,6 @@ impl ImageStore {
         .suffix(extension_for_mime(&request.mime_type))
         .tempfile_in(&state.root)
         .map_err(|_| "Could not stage the image")?;
-      let path = file.path().to_owned();
       state.uploads.insert(
         request.upload_id.clone(),
         Upload {
@@ -225,11 +216,9 @@ impl ImageStore {
           name: request.name.clone(),
           received: 0,
           touched: Instant::now(),
-          file: Some(file),
-          path,
+          file,
           image_id: None,
           sha256: None,
-          retained: false,
         },
       );
     }
@@ -247,7 +236,7 @@ impl ImageStore {
       if request.offset + bytes.len() > upload.received {
         return Err("Image upload offset does not match".into());
       }
-      let mut file = File::open(&upload.path).map_err(|_| "Image upload is unavailable")?;
+      let mut file = File::open(upload.file.path()).map_err(|_| "Image upload is unavailable")?;
       file
         .seek(SeekFrom::Start(request.offset as u64))
         .map_err(|_| "Could not check image upload")?;
@@ -258,13 +247,13 @@ impl ImageStore {
       if previous != bytes {
         return Err("Image upload chunk conflicts with earlier bytes".into());
       }
-    } else if request.offset == upload.received && !upload.retained && upload.image_id.is_none() {
-      let file = upload.file.as_mut().ok_or("Image upload is unavailable")?;
+    } else if request.offset == upload.received && upload.image_id.is_none() {
+      let file = &mut upload.file;
       file.write_all(&bytes).map_err(|_| "Could not store image upload")?;
       upload.received += bytes.len();
       if upload.received == upload.total {
         file.flush().map_err(|_| "Could not finish image upload")?;
-        let complete = read_file(&upload.path)?;
+        let complete = read_file(upload.file.path())?;
         let (mime_type, _, _) = validate_raster(&complete)?;
         if mime_type != upload.mime_type {
           return Err("Image content does not match its declared format".into());
@@ -289,9 +278,6 @@ impl ImageStore {
       if upload.target != request.target {
         return Err("Image upload does not belong to this draft".into());
       }
-      if upload.retained {
-        return Ok(());
-      }
     }
     state.uploads.remove(&request.upload_id);
     Ok(())
@@ -313,7 +299,7 @@ impl ImageStore {
       if &upload.target != target || upload.touched.elapsed() >= UPLOAD_TTL {
         return Err("Image upload does not belong to this draft or has expired".into());
       }
-      let bytes = read_file(&upload.path)?;
+      let bytes = read_file(upload.file.path())?;
       let sha256 = format!("{:x}", Sha256::digest(&bytes));
       if upload.sha256.as_ref() != Some(&sha256) {
         return Err("Uploaded image changed; attach it again".into());
@@ -327,52 +313,11 @@ impl ImageStore {
         image_id: id.clone(),
         mime_type: upload.mime_type.clone(),
         sha256,
-        path: upload.path.clone(),
         bytes: Arc::new(bytes),
       });
     }
     Ok(result)
   }
-
-  pub(crate) fn retain(&self, image_ids: &[String]) -> Result<(), String> {
-    let mut state = self.0.lock().map_err(|_| "Image storage is unavailable")?;
-    for id in image_ids {
-      let upload = state
-        .uploads
-        .values_mut()
-        .find(|upload| upload.image_id.as_ref() == Some(id))
-        .ok_or("Image upload is unavailable")?;
-      if upload.retained {
-        continue;
-      }
-      let marker = retained_marker(&upload.path);
-      let mut options = std::fs::OpenOptions::new();
-      options.write(true).create_new(true);
-      #[cfg(unix)]
-      {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-      }
-      let marker_file = options
-        .open(marker)
-        .map_err(|_| "Could not retain image for delivery")?;
-      marker_file
-        .sync_all()
-        .map_err(|_| "Could not retain image for delivery")?;
-      upload
-        .file
-        .take()
-        .ok_or("Image upload is unavailable")?
-        .keep()
-        .map_err(|_| "Could not retain image for delivery")?;
-      upload.retained = true;
-    }
-    Ok(())
-  }
-}
-
-fn retained_marker(path: &Path) -> PathBuf {
-  path.with_extension("retained")
 }
 
 fn extension_for_mime(mime: &str) -> &'static str {

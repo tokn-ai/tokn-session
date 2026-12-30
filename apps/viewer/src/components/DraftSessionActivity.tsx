@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { useSessionControl } from "../lib/useSessionControl";
 import type { SessionLiveOutput as LiveOutput, SessionSummary } from "../lib/types";
-import { SessionControlSelector } from "./SessionControlSelector";
+import { SessionControls } from "./SessionControls";
 import { SessionInteractions } from "./SessionInteractions";
 import { SessionLiveOutput } from "./SessionLiveOutput";
 
@@ -16,7 +16,7 @@ export function DraftSessionActivity({ session, revision, on_check }: {
   return <section className="draft-session-activity" aria-label="Session activity">
     <h2>Session activity</h2>
     <p>Your first message is still being confirmed. You can respond to requests here.</p>
-    <SessionControlSelector control={control} running={session.is_running} />
+    <SessionControls control={control} running={session.is_running} />
     <SessionInteractions session={session} refresh_key={revision} on_accepted={on_check} />
     {output?.parts.length ? <DraftLivePreview key={output.prompt_id} output={output} /> : null}
   </section>;

@@ -38,8 +38,8 @@ export function QuestionAnswerForm({ session_key, display, recorded_card, on_acc
       .finally(() => { if (!disposed) setChecking(false); });
     return () => { disposed = true; };
   }, [session_key, request_id, send, retry, resolved_revision, control_revision, control_blocked]);
-  if (!store || !state) return recorded_card;
-  const disabled = state.sending || control_blocked;
+  if (!store || !state || control_blocked) return recorded_card;
+  const disabled = state.sending;
   // Live recorded selections can resolve one question before a status read
   // catches up. Preserve the other drafts without offering it for resubmission.
   const pending = display.questions.filter((question) => question.question_id && status?.question_ids.includes(question.question_id)
@@ -61,7 +61,7 @@ export function QuestionAnswerForm({ session_key, display, recorded_card, on_acc
       : question.options.some((option) => option.option_index === value.option_index);
   });
   async function submit() {
-    if (!status?.available || !valid || checking || control_blocked) return;
+    if (!status?.available || !status.target || !valid || checking || disabled) return;
     const current = store!.get(key);
     if (current.sending || pending.some((question) => current.blocked_ids.includes(question.question_id!))) return;
     const answers: SessionQuestionAnswer[] = pending.map((question) => {
@@ -93,9 +93,10 @@ export function QuestionAnswerForm({ session_key, display, recorded_card, on_acc
     }
     if (accepted) on_accepted?.(session_key);
   }
-  if (checking || !status?.available || pending.length === 0) {
+  if (checking || !status?.available || !status.target || pending.length === 0) {
     return <>{recorded_card}<div className="question-answer__status" role="status">
-      {state.notice ?? (checking ? "Checking answer availability…" : status?.message)}
+      {state.notice ?? (checking ? "Checking answer availability…"
+        : status?.available && !status.target ? "There is no matching live question." : status?.message)}
       {!checking && !state.sending ? <button className="text-button" type="button" onClick={() => setRetry((value) => value + 1)}>Check availability</button> : null}
     </div></>;
   }

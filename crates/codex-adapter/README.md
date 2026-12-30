@@ -6,8 +6,7 @@ install locations on macOS. Disable default features to use discovery alone.
 
 Rust adapter for Codex's public `app-server` RPC. It uses wire types from
 `tokn_codex_protocol::rpc` and the provider-independent
-`tokn-interaction-core` contract. The viewer also has a Codex Desktop IPC input
-path.
+`tokn-interaction-core` contract. The viewer uses this adapter for Codex input.
 
 On Unix, `CodexAdapter::connect_cli_daemon` runs the CLI's idempotent
 `codex app-server daemon start` and connects by WebSocket to the returned

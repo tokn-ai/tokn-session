@@ -436,7 +436,7 @@ async fn native_queue_admission_releases_each_pending_input_independently() {
       .status,
     InputDeliveryStatus::Accepted
   );
-  assert!(broker.begin_transition(target).is_err());
+  assert!(broker.begin_configuration_change(target).is_err());
   let second = queue("second follow-up");
   let (finish_second, queue_result) = oneshot::channel();
   assert_eq!(
@@ -452,7 +452,7 @@ async fn native_queue_admission_releases_each_pending_input_independently() {
   finish_prompt.send(()).unwrap();
   wait_until_accepted(prompt.clone()).await;
   assert!(broker.has_unresolved(target));
-  assert!(broker.begin_transition(target).is_err());
+  assert!(broker.begin_configuration_change(target).is_err());
   assert_eq!(
     broker
       .begin_custom(target, request("another prompt"), async {
@@ -466,7 +466,7 @@ async fn native_queue_admission_releases_each_pending_input_independently() {
   finish_second.send(()).unwrap();
   wait_until_accepted(second).await;
   assert!(!broker.has_unresolved(target));
-  assert!(broker.begin_transition(target).is_ok());
+  assert!(broker.begin_configuration_change(target).is_ok());
 }
 
 #[tokio::test]

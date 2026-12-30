@@ -25,8 +25,9 @@ impl<H: CallbackHost, P> SessionService<H, P> {
     let binding = self
       .host
       .binding(&target.session_key)
-      .ok_or("No connected RPC session owns this request")?;
-    if !binding.capabilities.supports(tokn_interaction_core::Operation::Respond)
+      .ok_or("This recorded question has no live connection.")?;
+    if !target.matches(&binding)
+      || !binding.capabilities.supports(tokn_interaction_core::Operation::Respond)
       || !binding
         .capabilities
         .supports(tokn_interaction_core::Operation::PendingInteractions)
@@ -53,25 +54,12 @@ impl<H: CallbackHost, P> SessionService<H, P> {
     Ok(LiveQuestion { binding, pending })
   }
 
-  async fn question_route(&self, key: String) -> Result<Option<VerifiedSession>, String> {
-    let target = self.control_target(key).await?;
-    if target.input.provider == Provider::Pi || self.host.transport(&target).await? != SessionTransport::Rpc {
-      return Ok(None);
-    }
-    Ok(Some(target))
-  }
-
-  /// None selects the host's asynchronous question transport.
-  pub async fn question_status(
-    &self,
-    request: &SessionQuestionStatusRequest,
-  ) -> Result<Option<SessionQuestionStatus>, String> {
-    let result = match self.question_route(request.session_key.clone()).await {
-      Ok(None) => return Ok(None),
-      Ok(Some(target)) => self.live_question(&target, &request.question_request_id).await,
+  pub async fn question_status(&self, request: &SessionQuestionStatusRequest) -> Result<SessionQuestionStatus, String> {
+    let result = match self.control_target(request.session_key.clone()).await {
+      Ok(target) => self.live_question(&target, &request.question_request_id).await,
       Err(error) => Err(error),
     };
-    Ok(Some(match result {
+    Ok(match result {
       Ok(live) => SessionQuestionStatus {
         target: Some(live.target()),
         secret_question_ids: live
@@ -82,7 +70,7 @@ impl<H: CallbackHost, P> SessionService<H, P> {
           .map(|q| q.question_id.clone())
           .collect(),
         available: true,
-        message: "Answer the pending RPC request.".into(),
+        message: "Answer the pending question.".into(),
         question_ids: live.pending.questions.into_iter().map(|q| q.question_id).collect(),
         max_length: MAX_INPUT_LENGTH,
       },
@@ -94,26 +82,22 @@ impl<H: CallbackHost, P> SessionService<H, P> {
         question_ids: Vec::new(),
         max_length: MAX_INPUT_LENGTH,
       },
-    }))
+    })
   }
 
   pub async fn answer_question(
     &self,
     request: &SubmitSessionQuestionAnswersRequest,
-  ) -> Result<Option<SubmitSessionInputResponse>, String> {
-    let reject = |error: &str| Some(not_sent(request.request_id.clone(), error));
+  ) -> Result<SubmitSessionInputResponse, String> {
+    let reject = |error: &str| not_sent(request.request_id.clone(), error);
     if uuid::Uuid::parse_str(&request.request_id).is_err() {
       return Ok(reject("Invalid answer request ID"));
     }
-    let target = match self.question_route(request.session_key.clone()).await {
-      Ok(None) if request.target.is_none() => return Ok(None),
-      Ok(None) => return Ok(reject("The session's control transport changed")),
-      Ok(Some(target)) => target,
+    let target = match self.control_target(request.session_key.clone()).await {
+      Ok(target) => target,
       Err(error) => return Ok(reject(&error)),
     };
-    let Some(expected) = &request.target else {
-      return Ok(reject("Refresh this question before answering the live request"));
-    };
+    let expected = &request.target;
     let identity = target.input.identity();
     let fingerprint = serde_json::to_vec(&(expected, &request.question_request_id, &request.answers))
       .map_err(|_| "Could not encode answers")?;
@@ -128,7 +112,7 @@ impl<H: CallbackHost, P> SessionService<H, P> {
     };
     let broker = self.host.broker();
     if let Some(receipt) = broker.control_receipt(&identity, &message) {
-      return Ok(Some(receipt));
+      return Ok(receipt);
     }
     let live = match self.live_question(&target, &request.question_request_id).await {
       Ok(live) if live.target() == *expected => live,
@@ -143,10 +127,8 @@ impl<H: CallbackHost, P> SessionService<H, P> {
       interaction_id: live.pending.interaction_id,
       response: InteractionResponse::Answers { answers },
     };
-    let delivery = self
-      .host
-      .answer(target, live.binding, request.request_id.clone(), command);
-    Ok(Some(broker.submit_control(&identity, message, delivery).await))
+    let delivery = self.host.answer(live.binding, request.request_id.clone(), command);
+    Ok(broker.submit_control(&identity, message, delivery).await)
   }
 }
 
@@ -216,6 +198,7 @@ mod tests {
     .unwrap();
     let mut request: SubmitSessionQuestionAnswersRequest = serde_json::from_value(json!({
       "session_key":"key","question_request_id":"call","request_id":"attempt",
+      "target":{"runtime_id":"r","instance_id":"i","interaction_id":"request:7"},
       "answers":[{"question_id":"one","option_index":0,"text":"with notes"}]
     }))
     .unwrap();

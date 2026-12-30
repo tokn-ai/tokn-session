@@ -257,7 +257,9 @@ impl Session {
       .request(
         "submit_session_question_answers",
         SubmitSessionQuestionAnswersRequest {
-          target: observed.target.clone(),
+          target: observed.target.clone().filter(|_| observed.available).ok_or_else(|| {
+            Error::InvalidRequest("Only a pending question on a live session can be answered.".into())
+          })?,
           session_key: self.session_key().await?,
           question_request_id: question_id.into(),
           request_id: request_id.to_string(),

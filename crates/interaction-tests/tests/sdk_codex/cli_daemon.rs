@@ -140,6 +140,10 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
   };
   assert_eq!(runtime.ownership, Ownership::Attached);
   assert!(runtime.capabilities.native_session_history);
+  let live = session.control_status().await?;
+  assert!(live.available && live.connected && !live.read_only);
+  assert_eq!(live.instance_id.as_ref(), Some(&runtime.instance_id));
+  assert!(live.cancel_target.is_none());
   let check_tools = |tools: &[Value]| {
     assert!(has_mcp_tool(tools, READY, LOOKUP_TOOL), "Missing native MCP tool");
     assert!(plugin_namespace(tools).is_some(), "Missing plugin MCP tool");
@@ -195,6 +199,10 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
     .read_window_with_delivery(UpdateLevel::All, None, MessageDeliveryMode::Completed)
     .await?;
   assert!(during.state().is_running);
+  let busy = session.control_status().await?;
+  assert!(busy.connected);
+  assert_eq!(busy.is_running, Some(true));
+  assert!(busy.cancel_target.is_some());
   assert!(!has_deltas(&during) && !contains(&during, "working"));
   gate.release();
   wait_for(&mut feed, |view| !view.state().is_running && contains(view, ANSWER)).await?;
@@ -220,12 +228,21 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
   assert!(client.close_runtime(Uuid::new_v4(), runtime).await?);
   wait_for(&mut feed, |view| !has_deltas(view) && contains(view, ANSWER)).await?;
   other.verify_resident_session(&target).await?;
+  // The other client still owns its connection. Observing history through
+  // Tokn must neither advertise its control nor silently attach again.
+  let history = session.control_status().await?;
+  assert!(history.available && !history.connected);
+  assert!(history.runtime_id.is_none() && history.instance_id.is_none() && history.cancel_target.is_none());
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
   assert_eq!(model.requests().len(), 3);
   let before = source_generation(feed.view())
     .ok_or("Missing rollout generation")?
     .to_owned();
   let attached = session.attach().await?;
   assert_ne!(attached.instance_id, runtime.instance_id);
+  let resumed = session.control_status().await?;
+  assert!(resumed.connected);
+  assert_eq!(resumed.instance_id.as_ref(), Some(&attached.instance_id));
   wait_for(&mut feed, |view| {
     source_generation(view).is_some_and(|id| id != before) && contains(view, ANSWER)
   })

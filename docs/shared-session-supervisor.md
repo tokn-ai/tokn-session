@@ -12,10 +12,11 @@ agent, resumes a native session, or sends input.
 
 ## Routing and activation
 
-Codex defaults to **RPC**. The composer offers an explicit **Codex Desktop**
-alternative, saved per native thread on the selected machine. There is no
-automatic fallback between these transports. Desktop uses the existing owner
-discovery/input path; it does not provide a verified model catalog.
+The host chooses the Codex app-server from the selected machine's runtime
+settings. The composer shows **History** when Send can resume an unbound
+thread, **Connected** for a verified binding, **Running** for confirmed
+activity, or **Unavailable** with the host's reason. Reading these capabilities
+does not change the session. Configure the runtime in Settings.
 
 The first Send verifies the host's historical identity and working directory,
 resolves a runtime plan, starts/connects it if necessary, and binds the native
@@ -53,19 +54,15 @@ handshakes establish protocol compatibility when a runtime actually starts.
 
 Missing executables, directories, or profiles produce an unavailable capability
 or a definite pre-send failure. A dropped acknowledgement after input is written
-remains uncertain; reconnecting or choosing another transport never replays it.
+remains uncertain. Reconnecting never replays it.
 An existing broken/gapped runtime requires explicit reconciliation, rather than
 being silently replaced by the next Send.
 
-Changing Codex transport is an explicit operation. The host checks unresolved
-admissions under the session gate and requires an existing RPC binding to be
-idle, have no pending inputs/questions, and have current recovery proof before
-releasing it. Desktop switching also checks recorded activity. Releasing a
-session does not stop a server shared by other sessions. Stop cancels the native
-turn; it does not mean stopping the runtime or clearing its queued inbox.
-For a healthy bound Codex RPC session, the composer follows live execution
-state to show Stop when the runtime starts a turn. It coalesces status reads
-on slow connections and keeps a failed Stop visible across background updates.
+Stop targets the live turn identified by the host. The host checks the
+runtime instance and any native execution ID again before dispatch. Other
+sessions on the same server keep running. The composer coalesces status
+reads on slow connections and keeps a failed Stop visible across background
+updates.
 
 If a locally managed Codex server reports that an exact thread ID is absent
 from its store, Tokn can resume the selected plain legacy rollout after
@@ -86,9 +83,9 @@ types:
   leases, restart fences, admission queues and idle retirement. Its driver trait
   supplies native behavior; its host trait supplies opaque verified session keys.
 - `admission` owns message/control receipts, uncertain-delivery retention and the
-  atomic admission fence used while changing routes.
-- `session_supervisor::SessionCoordinator` owns session gates, deduplicated route
-  transitions and route ownership. Host hooks supply idle release and persistence.
+  exclusive admission guard used during live configuration changes.
+- `session_supervisor::SessionCoordinator` serializes actions on the same
+  native session. Independent sessions can proceed concurrently.
 - `runtime::RuntimeCoordinator` owns configured process/connection lifecycle,
   instance fences, native binding recovery, quarantine and awaited shutdown.
   Host hooks select and validate profiles and construct concrete adapter handles.
@@ -107,19 +104,16 @@ catalog, lifecycle and receipt strategy. Saved Pi RPC profiles do not replace
 that creation workflow in this migration.
 
 `viewer/session-leases` contains private cross-process leases keyed by a SHA-256
-digest of provider and native session ID. RPC profiles, the owned Pi driver,
-and explicitly selected Codex Desktop control use the same scope. Session
-ownership is independent of the profile lease, so configuring a second profile
-does not authorize concurrent control of the same native session. Cloned lease
-handles share one lifetime; only the final holder explicitly unlocks the file.
+digest of provider and native session ID. Runtime profiles and the owned Pi
+driver use the same scope. Session ownership is independent of the profile
+lease. A second profile cannot take control of the same native session.
+Cloned handles share one lifetime. The final holder unlocks the file.
 Cleanup or resume uncertainty preserves the relevant ownership reservation.
 These leases coordinate Tokn hosts sharing that storage; they do not fence
 independently operated native applications or servers that ignore them.
 
-Codex transport preferences live in private, bounded
-`~/.tokn/sessions/viewer/session-controls.json`. Runtime profiles remain in
-`rpc-runtimes.json`; Pi creation receipts remain in `managed-sessions.json`,
-while RPC creation receipts use `session-creations.json`.
+Runtime profiles live in `rpc-runtimes.json`. Pi creation receipts live in
+`managed-sessions.json` and other runtime receipts use `session-creations.json`.
 Legacy version-one Pi receipts migrate to version two with explicit provider
 identity; their existing `managed-pi` process-lease namespace is retained.
 Custom index locations use the corresponding viewer state directory. Input and
@@ -132,7 +126,7 @@ message awaiting native acknowledgement, allowing extension preflight to finish.
 
 | Provider | Existing-session control |
 | --- | --- |
-| Codex | Explicit app-server create/resume binding; start-or-steer, turn interruption, model catalogs, and live callback questions. Desktop is an explicit alternative. |
+| Codex | App-server binding on create or resume, start-or-steer, turn interruption, model catalogs and live questions. |
 | Pi | Viewer-owned sessions keep the exclusive Pi workflow driver; independently running bridges keep their existing owner. A Pi profile cannot adopt arbitrary saved history from an ID alone. |
 | OpenCode | Native V2 creation, local history, runtime/profile binding and start-or-steer. V1 and mixed histories remain read-only. |
 | ZCode | Managed native app-server, verified local history, creation/resume, model-bound Send/Queue, images, live questions, per-use permissions and plan review. Model choices come from the current runtime's advertised catalog. |
@@ -163,12 +157,11 @@ a different mode cannot resend or reinterpret the original input.
 ZCode Stop holds remaining native queued input. Queue editing and resuming held
 input remain in ZCode; reconnecting does not replay accepted or uncertain input.
 
-Existing question cards can answer only a matching live RPC callback, with exact
-session/request/question IDs and validated complete answer batches. Recorded
-history alone cannot authorize a reply. Native callback envelopes and credentials
-remain host-side. The separate Codex `request_user_input_async` tool emits
-assistant-item metadata without a callback and is unavailable through RPC;
-answering it through Desktop requires explicitly selecting Desktop control.
+A question card offers answers only when it matches a live callback. The
+host verifies the session, runtime instance, interaction and complete batch
+of question IDs. Native callback envelopes and credentials remain host-side.
+Codex `request_user_input_async` items recorded without a live callback are
+read-only.
 ZCode uses a live pending panel above the composer. Its list/respond commands
 verify the saved session and fence the exact runtime instance without activating
 a new runtime. Native callback IDs stay host-side. Repeated announcements retain

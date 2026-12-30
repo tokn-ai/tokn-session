@@ -238,12 +238,12 @@ Host-verified session bindings now serve the shared conversation controls.
 Bindings verify catalog identity/provider, fence the runtime instance, recover
 state/pending interactions, and reserve native ownership even after uncertain
 resume or lost transport. A separate provider/native-ID cross-process lease
-prevents another profile, owned Pi driver, or explicit Desktop route from
-claiming that same session. Codex subagents remain controlled through their
-parent. OpenCode V1 history cannot bind to a V2 runtime.
+prevents another profile or owned Pi driver from claiming that same session.
+Codex subagents remain controlled through their parent. OpenCode V1 history cannot bind to a V2 runtime.
 
 First Send can start/connect the selected runtime and resume/bind an existing
-session. Codex defaults to RPC; Desktop control must be explicitly selected.
+session. The host resolves the Codex app-server from its runtime configuration.
+On Unix, automatic discovery uses the shared CLI daemon.
 If the CLI daemon or a private Codex app-server confirms another writer owns the exact
 thread, a plain-text Send can use Codex's native queue. The app-server verifies
 the same history before enqueuing, and the writer sharing that Codex queue can

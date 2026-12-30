@@ -65,23 +65,22 @@ async fn send(
   let delivery = request.clone();
   broker
     .submit_custom(&identity, request, async move {
-      supervisor
-        .submit(target, delivery, Vec::new(), SessionTransport::Rpc)
-        .await
+      supervisor.submit(target, delivery, Vec::new()).await
     })
     .await
 }
 
 #[tokio::test]
-async fn codex_default_rpc_inspection_does_not_connect_and_first_send_delivers_once() {
+async fn codex_inspection_is_passive_and_first_send_delivers_once() {
   let peer = CodexPeer::start(false).await;
   let directory = tempfile::tempdir().unwrap();
+  // A saved choice from a previous installation cannot redirect this thread.
+  let preference = directory.path().join("session-controls.json");
+  let identity = target(directory.path()).input.identity();
+  let saved = serde_json::json!({"version": 1, "sessions": {(identity): "desktop"}}).to_string();
+  std::fs::write(&preference, &saved).unwrap();
   let supervisor = SessionSupervisor::new(Some(directory.path().to_path_buf()), InteractionService::default()).unwrap();
   configure(&supervisor, peer.endpoint.clone());
-  assert_eq!(
-    supervisor.transport(&target(directory.path())).await.unwrap(),
-    SessionTransport::Rpc
-  );
   assert!(supervisor.input_status(&target(directory.path())).await.is_ok());
   assert!(peer.methods().is_empty(), "inspection activated a native runtime");
   let broker = input::InputBroker::default();
@@ -96,6 +95,7 @@ async fn codex_default_rpc_inspection_does_not_connect_and_first_send_delivers_o
     send(&broker, &supervisor, directory.path(), request).await.status,
     InputDeliveryStatus::Accepted
   );
+  assert_eq!(std::fs::read_to_string(preference).unwrap(), saved);
   let methods = peer.methods();
   assert_eq!(
     methods
@@ -108,11 +108,6 @@ async fn codex_default_rpc_inspection_does_not_connect_and_first_send_delivers_o
     methods.iter().filter(|method| method.as_str() == "turn/start").count(),
     1
   );
-  assert_eq!(
-    supervisor.transport(&target(directory.path())).await.unwrap(),
-    SessionTransport::Rpc
-  );
-  assert!(supervisor.coordinator.route_owner_count() == 0);
   supervisor.shutdown().await;
 }
 
@@ -198,10 +193,7 @@ async fn explicit_delivery_rejects_other_providers_before_activation() {
       target.input.provider = provider;
       let mut request = request();
       request.delivery = Some(delivery);
-      let error = supervisor
-        .submit(target, request, Vec::new(), SessionTransport::Rpc)
-        .await
-        .unwrap_err();
+      let error = supervisor.submit(target, request, Vec::new()).await.unwrap_err();
       assert!(error.message.contains("does not support the requested delivery mode"));
     }
   }
@@ -210,10 +202,7 @@ async fn explicit_delivery_rejects_other_providers_before_activation() {
     target.input.provider = ViewerProvider::ZCode;
     let mut request = request();
     request.delivery = Some(delivery);
-    let error = supervisor
-      .submit(target, request, Vec::new(), SessionTransport::Rpc)
-      .await
-      .unwrap_err();
+    let error = supervisor.submit(target, request, Vec::new()).await.unwrap_err();
     assert!(error.message.contains("does not support the requested delivery mode"));
   }
 }
@@ -278,7 +267,7 @@ fn model_selection_fences_runtime_revision_and_catalog_identity() {
 }
 
 #[tokio::test]
-async fn lost_rpc_acknowledgement_stays_unknown_without_replay_or_desktop_fallback() {
+async fn lost_acknowledgement_stays_unknown_without_replay() {
   let peer = CodexPeer::start(false).await;
   peer.drop_prompt_acknowledgements();
   let directory = tempfile::tempdir().unwrap();
@@ -305,11 +294,6 @@ async fn lost_rpc_acknowledgement_stays_unknown_without_replay_or_desktop_fallba
       .count(),
     1
   );
-  assert_eq!(
-    supervisor.transport(&target(directory.path())).await.unwrap(),
-    SessionTransport::Rpc
-  );
-  assert!(supervisor.coordinator.route_owner_count() == 0);
   supervisor.shutdown().await;
 }
 
@@ -390,7 +374,7 @@ async fn a_control_can_unblock_native_message_admission_without_waiting_for_its_
 }
 
 #[tokio::test]
-async fn pending_control_blocks_new_message_and_route_change_without_duplicate_control_delivery() {
+async fn pending_control_blocks_new_message_without_duplicate_control_delivery() {
   let broker = input::InputBroker::default();
   let (started, wait_started) = tokio::sync::oneshot::channel();
   let (complete, wait_complete) = tokio::sync::oneshot::channel();

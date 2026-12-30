@@ -27,7 +27,7 @@ pub use tokn_interaction_core::{
     ListSessionModelsResponse as SessionModels, MessageModelSelection, ModelInputMode, SessionModelStatus,
   },
 };
-pub use tokn_session_service::interaction::{SessionControlStatus, SessionInputStatus, SessionTransport, TurnTarget};
+pub use tokn_session_service::interaction::{SessionControlStatus, SessionInputStatus, TurnTarget};
 pub use tokn_session_service::live_output::{SessionLiveOutput, SessionLiveOutputKind, SessionLiveOutputPart};
 pub use tokn_viewer_core::background::BackgroundAssistantMessage as AssistantMessagePreview;
 
@@ -1571,8 +1571,8 @@ mod tests {
   #[test]
   fn control_lookup_preserves_live_output_and_checks_the_key() {
     let control: SessionControlStatus = serde_json::from_value(json!({
-      "session_key": "opaque", "provider": "grok", "transport": "rpc",
-      "can_select": false, "cancel_target": {"type":"rpc","runtime_id":"runtime","instance_id":"instance"}, "is_running": true,
+      "session_key": "opaque", "provider": "grok", "read_only": false, "connected": true,
+      "cancel_target": {"type":"bound","runtime_id":"runtime","instance_id":"instance"}, "is_running": true,
       "live_output": {"prompt_id": "prompt", "truncated": false, "parts": [{"kind": "text", "text": "Working"}]},
       "available": true, "message": "Connected", "runtime_id": "runtime", "instance_id": "instance"
     }))

@@ -23,7 +23,7 @@ The [Rust engine](../../crates/session-engine/README.md) assembles messages,
 tools, turns and activity on the host. The Viewer opens recent turns
 and pages automatically in either direction. Adjacent pages overlap to
 keep the current row in place while each tab follows live status. Use a
-matching Viewer protocol 9 host.
+matching Viewer protocol 10 host.
 
 Open **Session details** to see the current history source. The reader uses saved records
 or an existing verified agent connection. The composer checks
@@ -161,11 +161,17 @@ with their session while switching conversations, and Markdown whitespace is
 preserved. Drafts are held in memory and cleared when changing machines or
 closing the viewer.
 
-The host checks the available control route for each session. Supported agents
+The host reports live capabilities for each session. For Codex, **History**
+means Send can resume the thread. **Connected** indicates a verified session,
+**Running** indicates an active turn, and **Unavailable** shows the host's
+reason. Configure the Codex runtime in Settings on the selected machine.
+Opening history leaves the runtime idle.
+
+Supported agents
 offer **Send**, **Guide**, **Queue**, or **Stop** according to their runtime
 capabilities. The model menu and image attachments use the same session scope.
 Open **Read-only session** to see the host's reason, **Retry availability**
-and available connection and model controls. A failed availability check
+and available model controls. A failed availability check
 displays its error immediately.
 
 The footer reports acceptance or failure, including the backend's failure

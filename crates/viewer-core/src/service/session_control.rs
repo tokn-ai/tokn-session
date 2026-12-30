@@ -1,8 +1,7 @@
 use super::rpc_runtimes::OPENCODE_READ_ONLY;
 use super::*;
 use crate::session_supervisor::{
-  CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SessionTransport, SetSessionControlRequest,
-  VerifiedSession,
+  CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, VerifiedSession,
 };
 use crate::{input::InputTarget, model::SubmitSessionInputResponse};
 
@@ -58,8 +57,8 @@ impl ViewerService {
       return Ok(ControlInspection::ReadOnly(SessionControlStatus {
         session_key,
         provider: ViewerProvider::OpenCode,
-        transport: SessionTransport::Rpc,
-        can_select: false,
+        read_only: true,
+        connected: false,
         cancel_target: None,
         is_running: None,
         live_output: None,
@@ -90,12 +89,11 @@ impl ViewerService {
         "Codex subagents receive messages through their parent task. Select the parent task to send a message.".into(),
       );
     }
+    // Older histories can lack a working directory. Resuming requires a verified folder.
     let cwd = header
       .cwd
       .map(PathBuf::from)
       .filter(|path| path.is_absolute())
-      // Some older histories have no working directory. Existing Desktop/Pi
-      // controls can still work; RPC activation requires its verified folder.
       .unwrap_or_default();
     Ok(ControlInspection::Ready(VerifiedSession {
       session_key,
@@ -121,35 +119,6 @@ impl ViewerService {
 
   pub async fn get_session_control(&self, request: SessionControlRequest) -> Result<SessionControlStatus, String> {
     self.session_service().control(request.session_key).await
-  }
-
-  pub async fn set_session_control(&self, request: SetSessionControlRequest) -> Result<SessionControlStatus, String> {
-    let service = self.clone();
-    // Releasing an idle binding and saving a preference must finish even
-    // when the requesting client disconnects.
-    tokio::spawn(async move { service.session_service().set_control(request).await })
-      .await
-      .map_err(|_| "Session transport change was interrupted. Refresh its state.".to_string())?
-  }
-
-  pub(super) async fn select_transport(
-    &self,
-    target: &VerifiedSession,
-    request: &SetSessionControlRequest,
-  ) -> Result<(), String> {
-    // Desktop has no native idle proof through follower IPC.
-    if self.sessions.transport(target).await? == SessionTransport::Desktop
-      && self
-        .session_index
-        .session(&index_session_key(&decode_session_key(&target.session_key)?)?)
-        .map_err(|error| error.to_string())?
-        .is_some_and(|row| {
-          ActivitySummary::parse(row.attention_marker.as_deref()).is_some_and(|activity| activity.running)
-        })
-    {
-      return Err("Wait for Codex Desktop to finish this session before switching transport".into());
-    }
-    self.sessions.set_transport(target, request, &self.input_broker).await
   }
 
   pub async fn cancel_session_turn(

@@ -74,7 +74,7 @@ pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json
       })),
       "get_session_control" => Ok(json!({
         "session_key": share.payload["request"]["session_key"], "provider":"codex",
-        "transport":"rpc", "available":false, "can_select":false,
+        "read_only":true, "connected":false, "available":false,
         "message":"This session share is read-only", "runtime_id":null, "instance_id":null
       })),
       "list_session_interactions" => Ok(json!({
@@ -716,6 +716,23 @@ mod tests {
       assert_eq!(status[field], 0);
     }
     assert_eq!(status["image_mime_types"], json!([]));
+    let control = app
+      .clone()
+      .oneshot(request(
+        "get_session_control",
+        true,
+        json!({"request":{"session_key":key.clone()}}),
+      ))
+      .await
+      .unwrap();
+    assert_eq!(control.status(), StatusCode::OK);
+    let control: Value = serde_json::from_slice(&control.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(control["session_key"], key);
+    assert_eq!(control["read_only"], true);
+    assert_eq!(control["available"], false);
+    assert_eq!(control["connected"], false);
+    assert!(control["runtime_id"].is_null() && control["instance_id"].is_null() && control["cancel_target"].is_null());
+    assert!(control.get("transport").is_none() && control.get("can_select").is_none());
     let list = app
       .clone()
       .oneshot(request("list_sessions", true, json!({})))
