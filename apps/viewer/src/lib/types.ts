@@ -18,7 +18,13 @@ export interface SshMachineSelection {
   alias: string;
 }
 
-export type MachineSelection = { kind: "local" } | HubMachineSelection | SshMachineSelection;
+export interface WslMachineSelection {
+  kind: "wsl";
+  distribution: string;
+}
+
+export type NativeMachineSelection = SshMachineSelection | WslMachineSelection;
+export type MachineSelection = { kind: "local" } | HubMachineSelection | NativeMachineSelection;
 
 /** Network path inside a Hub connection, independent of viewer lifecycle. */
 export interface TransportState {

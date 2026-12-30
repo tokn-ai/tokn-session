@@ -99,9 +99,9 @@ for active and changed sessions. The terminal pins the selected session key
 when editing begins and checks input status on Send. Discord is read-only.
 Neither worker watches provider storage or connects to an agent directly.
 
-Remote Viewer clients reach the same host through SSH, the hosted API or an
-encrypted [Hub tunnel](hub.md). Hub transport choice is independent of the
-session's history source. A machine's reader settings control native details
+Remote Viewer clients reach the same host through [WSL](wsl-connections.md),
+SSH, the hosted API or an encrypted [Hub tunnel](hub.md). Hub transport choice
+is independent of the session's history source. A machine's reader settings control native details
 in Inspector. The optional [snapshot endpoint](session-snapshots.md)
 exposes a local read-only protocol for tools that need record transactions.
 

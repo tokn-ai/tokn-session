@@ -10,11 +10,11 @@ mod human_command;
 mod local_host;
 #[cfg(desktop)]
 mod local_viewer;
+#[cfg(desktop)]
+mod machine_viewer;
 mod native_remote;
 #[cfg(desktop)]
 mod runtime_management;
-#[cfg(desktop)]
-mod ssh_viewer;
 #[cfg(desktop)]
 mod translation;
 #[cfg(desktop)]
@@ -42,7 +42,7 @@ pub fn run() {
       app.manage(device_preferences::DevicePreferences::default());
       app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
-      app.manage(ssh_viewer::SshConnections::default());
+      app.manage(machine_viewer::MachineConnections::default());
       #[cfg(any(target_os = "linux", target_os = "macos", windows))]
       match human_command::listen(app.handle(), &paths) {
         Ok(guard) => {
@@ -146,12 +146,13 @@ pub fn run() {
       commands::local::restart_rpc_session_worker,
       commands::runtimes::list_viewer_runtimes,
       commands::runtimes::restart_viewer_runtime,
-      ssh_viewer::ssh_viewer_supported,
-      ssh_viewer::ssh_viewer_open,
-      ssh_viewer::ssh_viewer_answer,
-      ssh_viewer::ssh_viewer_request,
-      ssh_viewer::ssh_viewer_listen,
-      ssh_viewer::ssh_viewer_close,
+      machine_viewer::machine_viewer_transport,
+      machine_viewer::wsl_distributions,
+      machine_viewer::machine_viewer_open,
+      machine_viewer::ssh_viewer_answer,
+      machine_viewer::machine_viewer_request,
+      machine_viewer::machine_viewer_listen,
+      machine_viewer::machine_viewer_close,
       commands::local::configure_reader,
       commands::translation::get_translation_status,
       commands::translation::translate_text,
@@ -162,7 +163,7 @@ pub fn run() {
     .expect("error while building tokn session viewer")
     .run(|app, event| {
       if matches!(event, tauri::RunEvent::Exit) {
-        app.state::<ssh_viewer::SshConnections>().shutdown();
+        app.state::<machine_viewer::MachineConnections>().shutdown();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(reviewer) = app.try_state::<human_command::DesktopReview>() {
           reviewer.close();

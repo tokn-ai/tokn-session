@@ -1,7 +1,7 @@
 # Viewer API
 
-Tokn Desktop and CLI can bootstrap the remote API over SSH.
-See [SSH connections](ssh-connections.md).
+Windows Desktop can open the registered API in a [WSL distribution](wsl-connections.md).
+Unix Desktop and CLI can bootstrap the remote API over [SSH](ssh-connections.md).
 
 For one endpoint spanning multiple hosts, use the [Session Hub](hub.md).
 Each host retains this API on loopback and connects outward to the Hub.
@@ -17,7 +17,7 @@ binary can serve a browser frontend and the Viewer API independently.
 Desktop → Tauri           → local listener ─────┐
 CLI runtime commands      → local listener ─────┼→ daemon-owned Viewer API
 Desktop's Hub connector   → hosted listener ────┘
-SSH → registered hosted endpoint → daemon or standalone Viewer API
+SSH or WSL → registered hosted endpoint → daemon or standalone Viewer API
 Browser → standalone hosted listener → standalone Viewer API
 ```
 
@@ -26,9 +26,8 @@ listeners, each configured by the host with a `ViewerAccess` policy, its own
 credentials, and its own request and stream limits. Local access rejects
 requests with an `Origin` header, exposes private daemon commands, and streams
 NDJSON on `GET /api/v1/events` or a scoped `POST /api/v1/events`. Hosted access serves browser and remote clients
-with SSE and the hosted authorization policy, including scoped sharing. The
-standalone server and registered SSH endpoint use the same builder with hosted
-access.
+with SSE and the hosted authorization policy, including scoped sharing. Both
+the standalone server and the private endpoint for SSH and WSL use hosted access.
 
 The [session service](../crates/session-service/README.md) resolves indexed
 selections and manages subscriptions, revisions, scopes and navigation.

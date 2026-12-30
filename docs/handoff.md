@@ -1148,8 +1148,8 @@ resource details, inspection and lease renewal. Encrypted tunnel tests cover for
 
 Desktop Local sends Tauri commands to the per-user daemon, which owns `viewer-core` and streams events back.
 The desktop app starts in Machines on a new installation, with This machine and
-remembered remote machines. It reopens the last successful Local or Hub selection;
-opening a different Hub only browses its saved machines. Navigation preferences
+remembered remote machines. It reopens the last successful Local, Hub, SSH or WSL selection.
+Opening a different Hub only browses its saved machines. Navigation preferences
 store Hub origins and UUIDs, while device identities remain in their existing
 trust stores. Local initialization is lazy, retryable, and independent of Hub
 access; failed or canceled opens keep the last successful selection. Viewer
@@ -1157,6 +1157,15 @@ requests, pagination and events capture their machine transport so delayed work 
 Hub mode uses `hub-remote` through async Tauri commands/events; browser Hub mode
 uses WebRTC with encrypted WebSocket fallback. Both select one machine and share the same
 viewer command interface, host-scoped caches, cancellation, and live updates.
+Windows Desktop **Machines → WSL distributions** discovers installed distributions
+and reuses the Linux user's registered Viewer endpoint. A cold open runs
+`tokn-session daemon start` in WSL. The shared loopback client checks each
+socket before sending credentials. Only a successful live subscription updates the
+startup selection. See [WSL connections](wsl-connections.md) and run
+`scripts/test-wsl-viewer.sh` inside WSL for a native round trip. Tauri embeds
+the Common Controls v6 manifest in the Windows app. For MinGW Desktop library
+tests, place Tauri's `windows-app-manifest.xml` beside the test executable as
+`<test>.exe.manifest` along with the matching `WebView2Loader.dll`.
 On Unix, Desktop **Machines** and `tokn-session runtime --ssh <alias>` can
 connect through OpenSSH. A remote bootstrap starts or reuses a user-owned
 viewer service. A running daemon publishes the same supervisor's inventory

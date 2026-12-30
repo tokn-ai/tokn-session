@@ -13,6 +13,10 @@ components, session caches and interaction UI with desktop. Standalone native
 mobile targets are removed. See [the Apell applet](../../docs/viewer-apell.md) for
 packaging, host prerequisites and verification.
 
+Windows Desktop can open a [WSL distribution](../../docs/wsl-connections.md)
+from Machines. Unix desktop clients can add an [SSH machine](../../docs/ssh-connections.md).
+Both use the selected host's session service and runtime inventory.
+
 ## Reading a session
 
 The [Rust engine](../../crates/session-engine/README.md) assembles messages,

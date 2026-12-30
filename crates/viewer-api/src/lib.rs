@@ -23,9 +23,10 @@ use tower_http::{
 };
 
 mod local;
+mod private_host;
 pub mod runtime_control;
 mod shared;
-pub mod ssh_host;
+pub use private_host::PrivateViewerHost;
 
 /// Serve a supervisor's loopback listener, giving open requests a bounded
 /// drain before releasing the native processes and publication leases.

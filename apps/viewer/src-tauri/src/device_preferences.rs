@@ -80,6 +80,7 @@ pub enum MachineSelection {
   Local,
   Hub { hub_url: String, host_id: String },
   Ssh { alias: String },
+  Wsl { distribution: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -152,6 +153,9 @@ impl MachinePreferences {
       aliases.truncate(MAX_SSH_ALIASES);
     }
     self.ssh_aliases = aliases;
+    if let Some(MachineSelection::Wsl { distribution }) = &self.selected_machine {
+      tokn_viewer_connection::validate_distribution(distribution)?;
+    }
     Ok(self)
   }
 }
@@ -420,6 +424,41 @@ mod tests {
       *host_id = "other-machine".into();
     }
     assert!(invalid.validated().is_err());
+  }
+
+  #[test]
+  fn wsl_selection_retains_only_the_distribution() {
+    let selected = MachineSelection::Wsl {
+      distribution: "Ubuntu Work".into(),
+    };
+    let saved = MachinePreferences {
+      selected_machine: Some(selected),
+      ..Default::default()
+    }
+    .validated()
+    .unwrap();
+    let value = serde_json::to_value(&saved).unwrap();
+    assert_eq!(
+      value["selected_machine"],
+      serde_json::json!({"kind": "wsl", "distribution": "Ubuntu Work"})
+    );
+    assert_eq!(serde_json::from_value::<MachinePreferences>(value).unwrap(), saved);
+    assert!(
+      serde_json::from_value::<MachineSelection>(serde_json::json!({
+        "kind": "wsl", "distribution": "Ubuntu", "token": "not a preference"
+      }))
+      .is_err()
+    );
+    assert!(
+      MachinePreferences {
+        selected_machine: Some(MachineSelection::Wsl {
+          distribution: "--exec".into()
+        }),
+        ..Default::default()
+      }
+      .validated()
+      .is_err()
+    );
   }
 
   #[test]

@@ -1,11 +1,9 @@
-use super::{random_secret, readiness_proof};
+use tokn_session_loopback::VerifiedConnection;
 mod codex_history;
 use axum::{
   body::Body,
-  http::{Method, Request, StatusCode, header},
+  http::{Method, Request, header},
 };
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use reqwest::Response;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -106,76 +104,28 @@ impl DaemonClient {
     self.port == other.port && self.token == other.token
   }
 
-  /// The sender belongs to exactly the connection that proved knowledge of the
-  /// registered secret. Hyper cannot reconnect this sender or replay a command.
-  async fn connection(&self) -> Result<http1::SendRequest<Body>, String> {
-    let challenge = random_secret()?;
-    let expected = readiness_proof(&self.token, &challenge);
-    tokio::time::timeout(Duration::from_secs(2), async {
-      let socket = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port))
-        .await
-        .map_err(|_| "Could not connect to the Tokn daemon")?;
-      let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(|_| "Invalid daemon connection")?;
-      tokio::spawn(async move {
-        let _ = connection.await;
-      });
-      let probe = Request::get(format!("/daemon/ready/{challenge}"))
-        .header(header::HOST, "127.0.0.1")
-        .body(Body::empty())
-        .map_err(|error| error.to_string())?;
-      let response = sender
-        .send_request(probe)
-        .await
-        .map_err(|_| "Daemon readiness check failed")?;
-      if response.status() != StatusCode::OK
-        || bounded_body(response.map(reqwest::Body::wrap).into(), expected.len()).await? != expected.as_bytes()
-      {
-        return Err("Daemon identity changed. Reconnect to the current daemon".to_owned());
-      }
-      sender
-        .ready()
-        .await
-        .map_err(|_| "Daemon connection closed during verification")?;
-      Ok(sender)
-    })
-    .await
-    .map_err(|_| "Timed out verifying the Tokn daemon")?
+  async fn connection(&self) -> Result<VerifiedConnection, String> {
+    VerifiedConnection::connect(self.port, &self.token).await
   }
 
   async fn request(&self, method: Method, path: &str, body: Body) -> Result<Response, DaemonError> {
-    let mut connection = self.connection().await.map_err(DaemonError::Unavailable)?;
-    self.send(&mut connection, method, path, body).await
+    let connection = self.connection().await.map_err(DaemonError::Unavailable)?;
+    Self::send(connection, method, path, body).await
   }
 
   async fn send(
-    &self,
-    connection: &mut http1::SendRequest<Body>,
+    connection: VerifiedConnection,
     method: Method,
     path: &str,
     body: Body,
   ) -> Result<Response, DaemonError> {
-    let mut authorization = header::HeaderValue::from_str(&format!("Bearer {}", self.token))
-      .map_err(|_| DaemonError::Unavailable("Invalid daemon credential".into()))?;
-    authorization.set_sensitive(true);
     let request = Request::builder()
       .method(method)
       .uri(path)
-      .header(header::HOST, "127.0.0.1")
-      .header(header::AUTHORIZATION, authorization)
       .header(header::CONTENT_TYPE, "application/json")
       .body(body)
       .map_err(|_| DaemonError::InvalidRequest("Invalid daemon request".into()))?;
-    connection
-      .send_request(request)
-      .await
-      .map(|response| response.map(reqwest::Body::wrap).into())
-      .map_err(|_| {
-        DaemonError::DeliveryUnknown(
-          "Lost the daemon response. Check the current state before retrying a change".into(),
-        )
-      })
+    connection.send(request).await.map_err(DaemonError::DeliveryUnknown)
   }
 
   pub async fn invoke(&self, command: &str, payload: Value) -> Result<Value, String> {
@@ -197,9 +147,9 @@ impl DaemonClient {
     let path = format!("/api/v1/{command}");
     let body =
       Body::from(serde_json::to_vec(&payload).map_err(|error| DaemonError::InvalidRequest(error.to_string()))?);
-    let mut connection = self.connection().await.map_err(DaemonError::Unavailable)?;
+    let connection = self.connection().await.map_err(DaemonError::Unavailable)?;
     let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, async {
-      let response = self.send(&mut connection, Method::POST, &path, body).await?;
+      let response = Self::send(connection, Method::POST, &path, body).await?;
       let status = response.status();
       let max_bytes = if status.is_success() {
         tokn_session_service::protocol::MAX_RETAINED_WINDOW_BYTES
@@ -461,6 +411,7 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use tokn_session_loopback::{random_secret, readiness_proof};
 
   #[tokio::test]
   async fn typed_errors_distinguish_a_missing_contract_and_an_unreadable_reply() {

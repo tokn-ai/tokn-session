@@ -217,8 +217,9 @@ per-user daemon. Either client can start it on demand. Use `start` or
 a CLI command keeps the daemon, its runtime instances and pending interactions
 available to the next client.
 
-Run `tokn-session daemon` to serve in the foreground. Use `tokn-session daemon
-stop` for an orderly shutdown that reaps managed processes, detaches external
+Run `tokn-session daemon start` to start or reuse the background host, or
+`tokn-session daemon` to serve in the foreground. Use `tokn-session daemon stop`
+for an orderly shutdown that reaps managed processes, detaches external
 connections, and removes the discovery record. A restart assigns new live
 instance IDs.
 
@@ -226,9 +227,10 @@ The daemon acquires the runtime owner lock before opening the service and
 publishes a private loopback endpoint under `viewer/daemon-control.json`.
 Clients verify a fresh challenge from the registered endpoint before sending
 its bearer. A separate loopback listener and credential serve the existing
-Hub connector under its configured remote permissions. When upgrading from
-an older Desktop that still owns the registry, exit that version before
-starting the daemon.
+Hub connector under its configured remote permissions. Unix hosts also
+register a private Viewer endpoint for SSH and [Windows Desktop over WSL](wsl-connections.md).
+When upgrading from an older Desktop that still owns the registry, exit that
+version before starting the daemon.
 
 ## Current integration boundary
 

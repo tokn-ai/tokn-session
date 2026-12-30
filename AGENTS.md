@@ -58,7 +58,8 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/viewer-core`: presentation, index scheduling, resources and host policy connecting the session service to the runtime coordinator and adapters.
 - `crates/daemon`: per-user native runtime owner, private daemon client, Desktop review channel, and independently authenticated hosted listener.
 - `crates/viewer-api`: HTTP/SSE adapter and optional static web UI host for browser clients.
-- `crates/viewer-connection`: native SSH bootstrap and transport for Desktop and CLI clients.
+- `crates/loopback`: listener identity checks shared by the daemon and native Viewer connections.
+- `crates/viewer-connection`: native WSL bootstrap for Windows Desktop and SSH connections for Unix Desktop and CLI.
 - `apps/viewer`: shared React UI; local desktop connects to the daemon, remote app/browser clients reach the host through encrypted Hub tunnels.
 - `apps/apell` and `crates/apell-client`: Apell package entry and portable Rust guest, sharing the viewer and Hub core with desktop; iOS/Android run this applet.
 - `vendor/`: source-of-truth checkouts for upstream projects. Do not edit vendored code unless explicitly asked.
