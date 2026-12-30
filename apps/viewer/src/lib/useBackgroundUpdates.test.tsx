@@ -390,12 +390,12 @@ describe("background update interests", () => {
     expect(result.current.cache.preview("root")).toBe("Main assistant reply.");
   });
 
-  it("does not retry disabled External reader subscriptions", async () => {
+  it("does not retry unavailable background subscriptions on session shares", async () => {
     const connection = transport();
-    connection.send.mockRejectedValue(new Error("Background updates unavailable in External reader mode"));
+    connection.send.mockRejectedValue(new Error("Background updates unavailable for a session share"));
     const { result } = renderHook(() => useBackgroundUpdates(connection.invoke, connection.listen, connection.release, []));
     await act(async () => {});
-    expect(result.current.status).toBe("Background updates unavailable in External reader mode. Open sessions still update.");
+    expect(result.current.status).toBe("Background updates unavailable on this host. Open sessions still update.");
     await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
     expect(connection.send).toHaveBeenCalledOnce();
   });

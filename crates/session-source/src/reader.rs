@@ -2,9 +2,10 @@
 //! journal, an engine revision or a client window. The caller stages each
 //! change and invalidates the checkpoint if committing it fails.
 use crate::{
-  JsonlReader as FileState, SourceEntry, SourceRecord,
+  SourceEntry, SourceRecord,
   file_version::FileVersion,
   native::{Change, HistoryHandle, NativeReader, RecordVisitor},
+  pi_cursor::PiCursor,
 };
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -121,7 +122,7 @@ pub enum Update {
 enum Input {
   Native(NativeReader),
   Codex(Box<tokn_session_codex::CodexHistoryReader>),
-  Pi(Option<Box<FileState>>),
+  Pi(Option<Box<PiCursor>>),
   Database {
     source: OpenCodeSessionSource,
     cache: Box<OpenCodeCompactCache>,
@@ -184,35 +185,20 @@ impl Input {
 /// Move the decoder out during the read. A rejected batch must never
 /// leave an advanced cursor attached to a retry.
 fn read_pi(
-  slot: &mut Option<Box<FileState>>,
+  slot: &mut Option<Box<PiCursor>>,
   entry: &SourceEntry,
-  root: &std::path::Path,
   native: bool,
   previous: &[Option<FileVersion>],
   current: &[Option<FileVersion>],
 ) -> Result<(Vec<SourceRecord>, bool), String> {
-  let length = current.first().and_then(Option::as_ref).map(|v| v.length);
-  if length.is_some_and(|n| n > crate::MAX_MATERIALIZED_SOURCE_BYTES as u64) {
-    return Err("Pi source exceeds the size limit".into());
-  }
-  // FileState detects truncation and replacement. Rebuild here for an
-  // equal-length rewrite, or when an unsuccessful read dropped the decoder.
-  let reset = !previous.is_empty() && (slot.is_none() || previous[0].as_ref().map(|v| v.length) == length);
-  let mut file = match slot.take() {
-    Some(file) if !reset => file,
-    _ => Box::new(FileState::for_snapshot(
-      entry.header.path.clone(),
-      Provider::Pi,
-      native,
-      root,
-    )?),
-  };
-  let (update, replaced) = file.follow_snapshot()?;
-  if !update.warnings.is_empty() {
-    return Err(update.warnings.join("; "));
-  }
+  let recovering = slot.is_none() && !previous.is_empty();
+  let mut file = slot
+    .take()
+    .unwrap_or_else(|| Box::new(PiCursor::new(entry.header.path.clone(), native)));
+  let (records, replaced) = file.read(current.first().and_then(Option::as_ref))?;
+  let reset = replaced || recovering;
   *slot = Some(file);
-  Ok((update.records, reset || replaced))
+  Ok((records, reset))
 }
 
 pub struct SourceReader {
@@ -346,7 +332,7 @@ impl SourceReader {
     let replaced = false;
     let result = match &mut self.input {
       Input::Pi(file) => {
-        let (records, reset) = read_pi(file, entry, &self.root, self.native, &self.version, &version)?;
+        let (records, reset) = read_pi(file, entry, self.native, &self.version, &version)?;
         Update::Append { records, reset }
       }
       Input::Database { source, cache } => {

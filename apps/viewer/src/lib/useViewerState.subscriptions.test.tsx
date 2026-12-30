@@ -340,8 +340,8 @@ it("recovers a background reset without disturbing the selected conversation", a
   await waitFor(() => expect([...backend.subscriptions.values()].some((request) => request.session_key === "live")).toBe(false));
   const selected_events = result.current.events;
   backend.change(false);
-  expect(handlers.has("relay-changed")).toBe(true);
-  act(() => handlers.get("relay-changed")?.({ payload: { session_key: "live", reset: true } }));
+  expect(handlers.has("history-changed")).toBe(true);
+  act(() => handlers.get("history-changed")?.({ payload: { session_key: "live", reset: true } }));
   expect(nativeInvoke.mock.calls.filter(([command, payload]) => command === "open_session"
     && (payload?.request as OpenSessionRequest).session_key === "live")).toHaveLength(1);
   await waitFor(() => expect(result.current.sessions.find((session) => session.session_key === "live")?.is_running).toBe(false));

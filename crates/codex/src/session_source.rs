@@ -244,7 +244,7 @@ impl CodexSessionSource {
     let Some(codex_home) = default_codex_home().ok() else {
       return;
     };
-    // Relay supplies resolved roots explicitly. Those still belong to this
+    // Session discovery supplies resolved roots explicitly. Those still belong to this
     // home's metadata, but arbitrary custom directories must remain isolated.
     if !owns_metadata_root(self.session_dir.as_deref(), &codex_home) {
       return;
@@ -609,7 +609,6 @@ pub(crate) fn inspect_session_header(path: &Path) -> Result<SessionRef, String> 
 
 pub(crate) fn inspect_session_header_with_budget(path: &Path, work: &ReadWorkBudget) -> Result<SessionRef, String> {
   let path = crate::storage::resolve_path(path);
-  let reader = crate::storage::reader_with_budget(&path, work)?.take(8 * 1024 * 1024);
   let mut reference = SessionRef {
     model_baseline: None,
     id: session_id_from_path(&path),
@@ -625,21 +624,11 @@ pub(crate) fn inspect_session_header_with_budget(path: &Path, work: &ReadWorkBud
     message_count: 0,
   };
 
-  for line in crate::bounded_lines::lines(reader, crate::CodexHistoryLimits::default().max_record_bytes) {
-    let line = line.map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    if line.trim().is_empty() {
-      continue;
-    }
-    let parsed_line: CodexLine =
-      serde_json::from_str(&line).map_err(|err| format!("invalid codex jsonl at {}: {err}", path.display()))?;
-    let value = parsed_line.native();
-    if value.get("type").and_then(|value| value.as_str()) != Some("session_meta") {
-      continue;
-    }
+  if let Some(meta) = first_session_meta(&path, work)? {
+    let value = meta.native();
     let Some(payload) = value.get("payload") else {
-      break;
+      return Ok(reference);
     };
-
     if let Some(value) = payload.get("id").and_then(|value| value.as_str()) {
       reference.id = value.to_string();
     }
@@ -664,10 +653,45 @@ pub(crate) fn inspect_session_header_with_budget(path: &Path, work: &ReadWorkBud
         .and_then(|value| value.as_str())
         .map(str::to_string)
     });
-    break;
   }
-
   Ok(reference)
+}
+
+fn first_session_meta(path: &Path, work: &ReadWorkBudget) -> Result<Option<CodexLine>, String> {
+  let reader = crate::storage::reader_with_budget(path, work)?.take(8 * 1024 * 1024);
+  for line in crate::bounded_lines::lines(reader, crate::CodexHistoryLimits::default().max_record_bytes) {
+    let line = line.map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if line.trim().is_empty() {
+      continue;
+    }
+    let parsed_line: CodexLine =
+      serde_json::from_str(&line).map_err(|err| format!("invalid codex jsonl at {}: {err}", path.display()))?;
+    let value = parsed_line.native();
+    if value.get("type").and_then(|value| value.as_str()) != Some("session_meta") {
+      continue;
+    }
+    return Ok(Some(parsed_line));
+  }
+  Ok(None)
+}
+
+/// Only the recorded repository label may leave the source. A remote URL
+/// can contain credentials. Never infer membership from a folder name.
+pub fn recorded_repository_name(path: &Path, session_id: &str) -> Option<String> {
+  let meta = first_session_meta(&crate::storage::resolve_path(path), &ReadWorkBudget::default()).ok()??;
+  let payload = meta.native().get("payload")?;
+  if payload.get("id")?.as_str()? != session_id {
+    return None;
+  }
+  let url = payload.get("git")?.get("repository_url")?.as_str()?;
+  let remote = url.split(['?', '#']).next()?;
+  let path = match remote.split_once("://") {
+    Some((_, authority)) => authority.split_once('/')?.1,
+    None => remote,
+  };
+  let name = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next()?;
+  let name = name.strip_suffix(".git").unwrap_or(name);
+  (!name.is_empty() && !name.contains('@') && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
 fn inspect_session_preview(path: &Path) -> Result<Option<String>, String> {
@@ -971,6 +995,26 @@ mod tests {
     assert_eq!(reference.title.as_deref(), Some("Compressed title"));
     assert_eq!(reference.preview.as_deref(), Some("Compressed preview"));
     assert_eq!(reference.path, compressed);
+  }
+
+  #[test]
+  fn repository_label_requires_a_matching_header_and_never_returns_the_remote() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("rollout-meta.jsonl");
+    for (url, expected) in [
+      (
+        "https://user:secret@example.test/org/project.git?token=private#ref",
+        Some("project"),
+      ),
+      ("git@example.test:org/other.git/", Some("other")),
+      ("https://user:secret@example.test/", None),
+      ("https://example.test/team/path@hidden", None),
+    ] {
+      let meta = serde_json::json!({"type":"session_meta","payload":{"id":"expected","git":{"repository_url":url}}});
+      std::fs::write(&path, format!("{meta}\n")).unwrap();
+      assert_eq!(recorded_repository_name(&path, "expected").as_deref(), expected);
+      assert_eq!(recorded_repository_name(&path, "other"), None);
+    }
   }
 
   #[test]

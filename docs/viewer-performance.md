@@ -196,7 +196,7 @@ replay writes, 48 earlier pages, 33 work disclosures and 36 Inspector reads,
 with no failed API requests or page exceptions. The earlier build completed
 27 scenarios. In each round one live update and two paging scenarios timed
 out. Timed-out actions have no latency value. These samples exclude managed
-relays, remote tunnels and provider inference.
+remote tunnels and provider inference.
 
 Seven additional pairs on the 144 MiB Codex session measured 60 ms versus
 66 ms to open and 311 ms versus 79 ms for updates. The slower first open
@@ -601,7 +601,7 @@ Two paths amplified small changes:
   retained history, then serialized old and new records to compare them after
   each append. Local cache hits rediscovered the same lineage too.
 
-Relay emits a hint per normalized record. Those hints previously bypassed the
+The former publisher emitted a hint per normalized record. Those hints bypassed the
 filesystem watcher's batching, multiplying the indexing work while streaming.
 
 ### Indexing and follow behavior at the time
@@ -614,7 +614,7 @@ Full provider scans retain that provider's tombstones for relocation but do
 not decode other providers. Revision/generation preconditions still protect
 concurrent writers.
 
-Relay hints share a 200 ms quiet window with a one-second maximum batch age.
+At the time of measurement, hints shared a 200 ms quiet window with a one-second maximum batch age.
 Explicit retry, recovery, and scheduled deadlines retain priority. This batches
 index work; it does not delay the authoritative snapshot reader's live feed.
 
@@ -691,7 +691,7 @@ worker in initial history journaling and another in a complete catalog scan.
 The running binary contained the LRU code. About 58% of the journal worker's
 samples were in fingerprint serialization/hashing; the rest were principally
 journal encoding/writes. Codex metadata SQLite reads and repeated sidebar
-relation/key construction also appeared. The Relay child was mostly sleeping.
+relation/key construction also appeared.
 These are wall-stack samples: SQLite read waits are not CPU measurements, and
 they do not establish which notification triggered the full scan.
 

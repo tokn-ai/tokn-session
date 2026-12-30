@@ -1,17 +1,17 @@
 //! Incremental, forward-only scans for consumers that can discard each row.
 //! Unlike a window reader this cursor never needs a seek index or a journal.
 use crate::{
-  JsonlReader, MAX_MATERIALIZED_SOURCE_BYTES,
   file_version::{FileVersion, versions},
   identity::SessionLocator,
   native::RecordVisitor,
+  pi_cursor::PiCursor,
 };
 use std::time::SystemTime;
 use tokn_session_core::Provider;
 
 enum Decoder {
   Codex(Box<tokn_session_codex::CodexHistoryProjectionReader>),
-  Pi(Box<JsonlReader>),
+  Pi(Box<PiCursor>),
 }
 
 pub struct ProjectionReader {
@@ -45,7 +45,7 @@ impl ProjectionReader {
         locator.source_path.clone(),
         max_record_bytes,
       ))),
-      Provider::Pi => Decoder::Pi(Self::pi(locator)?),
+      Provider::Pi => Decoder::Pi(Box::new(PiCursor::new(locator.source_path.clone(), false))),
       _ => return Err("This source does not support a streaming projection".into()),
     };
     Ok(Self {
@@ -53,16 +53,6 @@ impl ProjectionReader {
       decoder,
       version: None,
     })
-  }
-
-  fn pi(locator: &SessionLocator) -> Result<Box<JsonlReader>, String> {
-    JsonlReader::for_snapshot(
-      locator.source_path.clone(),
-      Provider::Pi,
-      false,
-      locator.source_path.parent().unwrap_or(std::path::Path::new(".")),
-    )
-    .map(Box::new)
   }
 
   pub fn modified(&self) -> Option<SystemTime> {
@@ -109,38 +99,13 @@ impl ProjectionReader {
         }
       }
       Decoder::Pi(reader) => {
-        // Pi materializes one changed batch. Codex streams individual records.
-        if version
-          .as_ref()
-          .is_some_and(|v| v.length > MAX_MATERIALIZED_SOURCE_BYTES as u64)
-        {
-          return Err("Pi activity exceeds the buffered source budget".into());
-        }
-        let replaced = self.version.is_some()
-          && version != self.version
-          && version
-            .as_ref()
-            .zip(self.version.as_ref())
-            .is_none_or(|(after, before)| {
-              #[cfg(unix)]
-              if after.identity != before.identity {
-                return true;
-              }
-              after.length <= before.length
-            });
-        if replaced {
-          *reader = Self::pi(&self.locator)?;
-        }
-        let (update, reset) = reader.follow_snapshot()?;
-        if !update.warnings.is_empty() {
-          return Err(update.warnings.join("; "));
-        }
-        sink.begin(replaced || reset)?;
-        let header = update.records.last().map(|last| ProjectionHeader {
+        let (records, reset) = reader.read(version.as_ref())?;
+        sink.begin(reset)?;
+        let header = records.last().map(|last| ProjectionHeader {
           title: last.session.title.clone(),
           preview: None,
         });
-        for row in update.records {
+        for row in records {
           if row.session.session_id != self.locator.session_id {
             return Err("Session activity owner changed".into());
           }

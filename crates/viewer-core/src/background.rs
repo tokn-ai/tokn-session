@@ -490,9 +490,6 @@ impl ViewerService {
     if self.session_scope.is_some() && request.scope == BackgroundScope::All && !request.unsubscribe {
       return Err("All-session background updates are unavailable for a session share".into());
     }
-    if !request.unsubscribe && self.relay.status().settings.mode == crate::relay::RelayMode::External {
-      return Err("Background updates unavailable in External reader mode".into());
-    }
     for key in &request.session_keys {
       decode_session_key(key)?;
       self.check_session_scope(key)?;
@@ -510,9 +507,6 @@ impl ViewerService {
     }
     if ids.is_empty() {
       return Ok(BackgroundSubscriptionRenewal { renewed: true });
-    }
-    if self.relay.status().settings.mode == crate::relay::RelayMode::External {
-      return Err("Background updates unavailable in External reader mode".into());
     }
     let mut store = self.background.lock().map_err(|_| "Background store lock poisoned")?;
     store.prune();

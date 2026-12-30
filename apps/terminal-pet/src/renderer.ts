@@ -1,6 +1,5 @@
 import type { PixelFrame } from "./art";
 import type { ImageAnchor, ImageProtocol } from "./image_protocol";
-import type { JsonlStats } from "./jsonl";
 import {
   effectivePetState,
   type PetFocus,
@@ -43,8 +42,7 @@ const STATUS_COLOR: Record<PetState, [number, number, number]> = {
 export interface RenderMeta {
   source_label: string;
   diagnostic?: string;
-  stats?: JsonlStats;
-  control_mode?: "relay" | "demo" | "signal_only" | "none";
+  control_mode?: "live" | "demo" | "signal_only" | "none";
   focus_mode?: "auto" | "manual";
   input_active?: boolean;
   input_line?: string;
@@ -175,7 +173,7 @@ function renderWide(
     leftLines.push(dim(truncate(context, leftWidth), options.color));
   }
   leftLines.push(truncate(
-    snapshot.focus?.label ?? "Waiting for Relay activity",
+    snapshot.focus?.label ?? "Waiting for session activity",
     leftWidth
   ));
 
@@ -291,7 +289,7 @@ function renderTiny(
     colorize(`${BOLD}${truncate(summary, contentWidth)}${RESET}`, options.color),
     focus
       ? sessionLine(focus, focus.topic, contentWidth, options.now_ms, options.color)
-      : truncate("Waiting for Relay activity", contentWidth),
+      : truncate("Waiting for session activity", contentWidth),
     dim(
       truncate(
         `${focus ? 1 : 0} shown · ${snapshot.sessions.length} roster · ${snapshot.total_sessions} seen`,
@@ -469,7 +467,7 @@ function overflowLine(window: SessionWindow): string {
 }
 
 function controlLine(meta: RenderMeta): string {
-  const mode = meta.control_mode ?? "relay";
+  const mode = meta.control_mode ?? "live";
   if (mode === "none") {
     return "Snapshot · no interactive controls";
   }
@@ -480,8 +478,8 @@ function controlLine(meta: RenderMeta): string {
     return "Enter send · Esc cancel";
   }
   const focus = `focus ${(meta.focus_mode ?? "auto").toUpperCase()}`;
-  const input = mode === "relay" ? " · Enter input" : "";
-  const clear = mode === "relay" ? " · c clear" : "";
+  const input = mode === "live" ? " · Enter input" : "";
+  const clear = mode === "live" ? " · c clear" : "";
   return `${focus}${input} · ↑/↓ select · a auto${clear} · q/Esc quit`;
 }
 
@@ -642,7 +640,7 @@ function focusPanelLines(
 ): string[] {
   if (!focus) {
     return [
-      dim(truncate("FOCUS · Waiting for Relay activity", width), color),
+      dim(truncate("FOCUS · Waiting for session activity", width), color),
       ""
     ];
   }
@@ -773,12 +771,10 @@ function activityLine(snapshot: PetSnapshot, meta: RenderMeta): string {
   if (meta.input_status) {
     return meta.input_status;
   }
-  const malformed = meta.stats?.malformed_lines ?? 0;
   const active = `${snapshot.active_sessions} active`;
   const recent = `${recentSessions(snapshot).length} recent`;
   const total = `${snapshot.total_sessions} seen`;
-  const parseStatus = malformed > 0 ? ` · ${malformed} malformed` : "";
-  return `${active} · ${recent} · ${total} · ${meta.source_label}${parseStatus}`;
+  return `${active} · ${recent} · ${total} · ${meta.source_label}`;
 }
 
 export function renderAnsiFrame(frame: PixelFrame, color: boolean): string[] {

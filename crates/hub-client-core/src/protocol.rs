@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
-pub const VIEWER_API_VERSION: u64 = 8;
+pub const VIEWER_API_VERSION: u64 = 9;
 pub const MAX_BODY: usize = 1024 * 1024;
 pub const CHUNK_SIZE: usize = 32 * 1024;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -148,7 +148,7 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
       | "/api/v1/acknowledge_session_attention"
       | "/api/v1/get_session_index_progress"
       | "/api/v1/retry_session_index"
-      | "/api/v1/get_relay_status"
+      | "/api/v1/get_reader_status"
       | "/api/v1/get_machine_settings"
       | "/api/v1/get_session_input_status"
       | "/api/v1/get_session_question_status"

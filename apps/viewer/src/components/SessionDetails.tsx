@@ -8,7 +8,6 @@ import { ChevronIcon } from "./Icons";
 const historyLabels: Record<HistorySource, string> = {
   storage: "Saved records",
   native: "Agent connection",
-  relay: "Relay",
 };
 
 interface SessionDetailsProps {

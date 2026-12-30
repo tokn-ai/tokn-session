@@ -14,15 +14,15 @@ use tokn_session_engine::RecordEdit;
 use tokn_session_source::catalog::SessionCatalog;
 
 use crate::{
-  FeedConfig,
-  protocol::*,
-  subscription::{Delivery, PayloadMode},
-};
-use crate::{
   HistoryResolver,
   journal::SizedRecord,
   reader::{NativePayloads, PresentationSource, ReadMode, SessionReader, Snapshot},
   window::WindowSource,
+};
+use crate::{
+  SourceConfig,
+  protocol::*,
+  subscription::{Delivery, PayloadMode},
 };
 use tokn_session_source::{SourceEntry, metadata::PresentationCache, watcher::SourceWatch};
 
@@ -82,7 +82,7 @@ pub struct HistoryServer {
   selected: Option<SourceEntry>,
   index: Option<Arc<tokn_session_index::SessionIndex>>,
   history_resolver: Option<HistoryResolver>,
-  config: FeedConfig,
+  config: SourceConfig,
   // Share the reader only with subscribers that need the same native rows.
   sessions: Mutex<HashMap<(String, NativePayloads), Weak<FollowedSession>>>,
   discovery: Mutex<Option<DiscoveredSessions>>,
@@ -93,19 +93,19 @@ pub struct HistoryServer {
 
 /// Serve independently configured local consumers. Session bodies are opened
 /// for follow requests and a shared background title/preview backfill.
-pub async fn serve(endpoint: &str, config: FeedConfig) -> Result<(), String> {
+pub async fn serve(endpoint: &str, config: SourceConfig) -> Result<(), String> {
   let listener = TcpListener::bind(local_endpoint(endpoint)?)
     .await
     .map_err(|err| err.to_string())?;
   serve_listener(listener, config).await
 }
 
-pub async fn serve_listener(listener: TcpListener, config: FeedConfig) -> Result<(), String> {
+pub async fn serve_listener(listener: TcpListener, config: SourceConfig) -> Result<(), String> {
   if config.poll_interval.is_zero() {
     return Err("Poll interval must be positive".into());
   }
   if !listener.local_addr().map_err(|e| e.to_string())?.ip().is_loopback() {
-    return Err("Relay service listener must be loopback-only".into());
+    return Err("Snapshot service listener must be loopback-only".into());
   }
   let service = HistoryServer::new(config)?;
   let connections = Arc::new(Semaphore::new(64));
@@ -136,13 +136,13 @@ pub async fn serve_listener(listener: TcpListener, config: FeedConfig) -> Result
 }
 
 impl HistoryServer {
-  pub fn new(config: FeedConfig) -> Result<Arc<Self>, String> {
+  pub fn new(config: SourceConfig) -> Result<Arc<Self>, String> {
     Self::create(config, None, None, None)
   }
 
   /// Only the embedded host can supply a verified native history stream.
   pub fn from_index(
-    config: FeedConfig,
+    config: SourceConfig,
     index: Arc<tokn_session_index::SessionIndex>,
     lookup: Option<HistoryResolver>,
   ) -> Result<Arc<Self>, String> {
@@ -156,7 +156,7 @@ impl HistoryServer {
     root: std::path::PathBuf,
     lookup: Option<HistoryResolver>,
   ) -> Result<Arc<Self>, String> {
-    let mut config = FeedConfig::new(vec![tokn_session_source::ProviderRoot::new(entry.provider, root)]);
+    let mut config = SourceConfig::new(vec![tokn_session_source::ProviderRoot::new(entry.provider, root)]);
     if lookup.is_some() {
       config.poll_interval = Duration::from_millis(250);
     }
@@ -164,7 +164,7 @@ impl HistoryServer {
   }
 
   fn create(
-    config: FeedConfig,
+    config: SourceConfig,
     index: Option<Arc<tokn_session_index::SessionIndex>>,
     selected: Option<SourceEntry>,
     history_resolver: Option<HistoryResolver>,
@@ -295,7 +295,7 @@ impl HistoryServer {
       } else {
         sessions.retain(|_, value| value.strong_count() > 0);
         if sessions.len() >= 16 {
-          return Err("Relay active-session limit reached; close an unused viewer session".into());
+          return Err("Snapshot active-session limit reached; close an unused viewer session".into());
         }
         let session = Arc::new(FollowedSession {
           current: OnceCell::new(),
@@ -356,7 +356,7 @@ impl HistoryServer {
       initialized
         .changed()
         .await
-        .map_err(|_| "Relay reader initialization stopped")?;
+        .map_err(|_| "Snapshot reader initialization stopped")?;
     }
   }
 
@@ -388,7 +388,7 @@ impl HistoryServer {
     .ok_or(if self.index.is_some() {
       "Unknown session; refresh the index"
     } else {
-      "Unknown Relay session; refresh the session list"
+      "Unknown snapshot session; refresh the session list"
     })?;
     let root = self
       .config
@@ -401,7 +401,7 @@ impl HistoryServer {
       // A managed or explicitly selected file can sit outside all default
       // discovery roots. Its lineage belongs to its own directory.
       None if self.config.roots.iter().any(|r| r.provider == entry.provider) => entry.root()?,
-      None => return Err("Relay provider is no longer configured".into()),
+      None => return Err("Snapshot provider is no longer configured".into()),
     };
     let cancel = cancel.clone();
     let indexed = self.index.is_some();
@@ -498,7 +498,7 @@ impl HistoryServer {
           Ok(Err(_)) => break,
           Err(error) => {
             let mut failed = worker.snapshots().borrow().as_ref().clone();
-            failed.error = Some(format!("Relay session reader stopped: {error}"));
+            failed.error = Some(format!("Snapshot session reader stopped: {error}"));
             worker.snapshots().send_replace(Arc::new(failed));
             break;
           }
@@ -513,9 +513,9 @@ impl HistoryServer {
   ) -> Result<(), String> {
     let request: Request = tokio::time::timeout(Duration::from_secs(10), read_frame(stream))
       .await
-      .map_err(|_| "Relay request timed out")??;
+      .map_err(|_| "Snapshot request timed out")??;
     if request.version != PROTOCOL_VERSION {
-      return Err("Unsupported Relay protocol version".into());
+      return Err("Unsupported snapshot protocol version".into());
     }
     self
       .respond(request.action, &mut Output::Socket(stream), PayloadMode::Complete)
@@ -754,7 +754,7 @@ impl HistoryServer {
           previous_length = snapshot.records.len();
           loop {
             tokio::select! {
-              result = changes.changed() => { result.map_err(|_| "Relay session reader stopped")?; break; }
+              result = changes.changed() => { result.map_err(|_| "Snapshot session reader stopped")?; break; }
               _ = tokio::time::sleep(Duration::from_secs(2)) => send(stream, Frame::Heartbeat).await?,
             }
           }
@@ -854,7 +854,7 @@ async fn send_delivery(stream: &mut Output<'_>, delivery: Delivery) -> Result<()
     }
   })
   .await
-  .map_err(|_| "Relay subscriber is too slow; reconnect for a fresh snapshot")?
+  .map_err(|_| "Snapshot subscriber is too slow; reconnect for a fresh snapshot")?
 }
 
 #[cfg(test)]
@@ -902,7 +902,7 @@ mod tests {
       )
       .unwrap();
     }
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = SourceConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.poll_interval = Duration::from_secs(60);
     let service = HistoryServer::new(config).unwrap();
     let (entries, _) = service.list_sources().await.unwrap();
@@ -949,7 +949,7 @@ mod tests {
     ] {
       writeln!(file, "{row}").unwrap();
     }
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().to_owned())]);
+    let mut config = SourceConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().to_owned())]);
     config.include_native = true;
     config.poll_interval = Duration::from_secs(60);
     let service = HistoryServer::new(config).unwrap();
@@ -1030,7 +1030,7 @@ mod tests {
         .unwrap();
     };
     set_presentation("Indexed title", "Indexed preview");
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    let mut config = SourceConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.poll_interval = Duration::from_secs(60);
     let service = HistoryServer::from_index(config, index.clone(), None).unwrap();
     let key = serde_json::to_string(&(Provider::Codex, &path, "history")).unwrap();

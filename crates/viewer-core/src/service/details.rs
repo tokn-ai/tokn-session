@@ -52,7 +52,7 @@ impl ViewerService {
       )?;
       let mut native_envelope = false;
       if mode == DetailMode::Inspect
-        && let Some(native) = self.relay_native_detail(locator, inspection, &operation.source_event_indices)?
+        && let Some(native) = self.reader_native_detail(locator, inspection, &operation.source_event_indices)?
       {
         detail.native = Some(native);
         native_envelope = true;
@@ -78,14 +78,14 @@ impl ViewerService {
         let display = loaded.events.display_event(source_event_index);
         let event = inspection.detail_event(source_event_index, display)?;
         let mut detail = event_detail(encode_event_key(source_event_index), event, source_event_index, mode)?;
-        if mode == DetailMode::Inspect && self.relay.covers(locator.provider) && event.allows_native_detail() {
+        if mode == DetailMode::Inspect && self.reader.configured() && event.allows_native_detail() {
           if let Some(range) = loaded.events.text_sources(source_event_index)
-            && let Some(native) = self.relay_native_detail(locator, inspection, &range.collect::<Vec<_>>())?
+            && let Some(native) = self.reader_native_detail(locator, inspection, &range.collect::<Vec<_>>())?
           {
             detail.native = Some(native);
             return Ok((detail, true));
           }
-          if let Some(native) = self.relay.native(locator, source_event_index, inspection)? {
+          if let Some(native) = self.reader.native(locator, source_event_index, inspection)? {
             detail.native = Some(bounded_detail_value(native, "native")?);
           }
         }
@@ -98,7 +98,7 @@ impl ViewerService {
         let operation = inspection.detail_tool(&operation)?;
         let mut detail = tool_operation_detail(encode_event_key(source_event_index), &operation, &loaded.events, mode)?;
         if mode == DetailMode::Inspect
-          && let Some(native) = self.relay_native_detail(locator, inspection, &operation.source_event_indices)?
+          && let Some(native) = self.reader_native_detail(locator, inspection, &operation.source_event_indices)?
         {
           detail.native = Some(native);
         }
@@ -112,7 +112,7 @@ impl ViewerService {
           mode,
         )?;
         if mode == DetailMode::Inspect
-          && let Some(native) = self.relay_native_detail(locator, inspection, &trajectory.sources)?
+          && let Some(native) = self.reader_native_detail(locator, inspection, &trajectory.sources)?
         {
           detail.native = Some(native);
         }
@@ -121,28 +121,28 @@ impl ViewerService {
     }
   }
 
-  fn relay_native_detail(
+  fn reader_native_detail(
     &self,
     locator: &SessionLocator,
     inspection: &mut Inspection<'_>,
     indices: &[usize],
   ) -> Result<Option<Value>, String> {
-    if !self.relay.covers(locator.provider) {
+    if !self.reader.configured() {
       return Ok(None);
     }
     let mut records = Vec::new();
     let mut bytes: usize = 0;
     let mut truncated = indices.len() > MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS;
     for &index in indices.iter().take(MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS) {
-      let Some(native) = self.relay.native(locator, index, inspection)? else {
+      let Some(native) = self.reader.native(locator, index, inspection)? else {
         continue;
       };
       let record = bounded_detail_value_with_limit(
         json!({ "event_key": encode_event_key(index), "native": native }),
-        "relay_native_record",
+        "reader_native_record",
         MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
       )?;
-      bytes = bytes.saturating_add(serialized_value_size(&record, "relay native record")?);
+      bytes = bytes.saturating_add(serialized_value_size(&record, "reader native record")?);
       if bytes > trajectory_detail_record_budget() {
         truncated = true;
         break;
@@ -154,7 +154,7 @@ impl ViewerService {
     }
     bounded_detail_value(
       json!({ "source_event_count": indices.len(), "source_records": records, "truncated": truncated }),
-      "relay_native_records",
+      "reader_native_records",
     )
     .map(Some)
   }

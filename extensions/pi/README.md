@@ -1,7 +1,7 @@
 # Pi input bridge
 
 `input-bridge.ts` is an opt-in Pi extension that exposes a local Unix socket for
-the live Pi process. A client such as terminal-pet can submit input for the
+the live Pi process. An extension client can submit input for the
 process's active session, and Pi inserts it through `sendUserMessage()` so the
 message appears in the current TUI session.
 
@@ -114,7 +114,7 @@ behavior while busy.
 The bridge returns `ready`, `admitted`, or `error`. An `admitted` response has a
 `started`, `queued_follow_up`, or `queued_steer` disposition. It means the live
 Pi runtime accepted responsibility for the input, not that the user message is
-already durable. Relay observing the resulting user-message event is the
+already durable. The recorded user-message event is the
 authoritative confirmation. Repeating an identical `request_id` returns the
 cached admission without submitting the message twice; reusing it for different
 input is rejected.

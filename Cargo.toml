@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "apps/pet/client",
   "apps/viewer/src-tauri",
   "crates/core",
   "crates/session-engine",
@@ -39,7 +40,6 @@ members = [
   "crates/cli",
   "crates/daemon",
   "crates/sdk",
-  "crates/relay",
   "crates/hub",
   "crates/hub-remote",
   "crates/hub-client-core",
@@ -113,4 +113,3 @@ tokn-session-sdk = { version = "0.1.1", path = "crates/sdk" }
 tokn-viewer-api = { version = "0.1.1", path = "crates/viewer-api" }
 tokn-viewer-core = { version = "0.1.1", path = "crates/viewer-core" }
 tokn-viewer-connection = { version = "0.1.1", path = "crates/viewer-connection" }
-zeromq = "0.6.0"

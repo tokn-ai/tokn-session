@@ -85,7 +85,7 @@ impl WindowInfo {
     let (snapshot, anchor, next) =
       SessionSubscription::read_window(connection, key, self.generation.clone(), seek).await?;
     if snapshot.loaded.reference.id != locator.session_id || snapshot.loaded.reference.path != locator.source_path {
-      return Err("Relay page does not belong to this session".into());
+      return Err("Snapshot page does not belong to this session".into());
     }
     Ok(Viewport {
       display: Arc::new(SessionWindow::new(snapshot.loaded, None)),

@@ -40,14 +40,8 @@ impl ViewerService {
     }
     let mut notifications = BTreeMap::new();
     for (provider, locators) in requested {
-      let external_catalog = self.relay.external_catalog_covers(provider);
-      let mut direct = scope == Some(DetailScope::Direct) && !external_catalog;
-      let (inventory, indexed, can_report_absence) = if external_catalog {
-        let Ok(Some(inventory)) = self.indexed_session_inventory(provider) else {
-          continue;
-        };
-        (inventory, HashMap::new(), false)
-      } else {
+      let mut direct = scope == Some(DetailScope::Direct);
+      let (inventory, indexed, can_report_absence) = {
         // During first discovery a committed row proves presence. Missing
         // rows may still be waiting for their first header batch.
         let Ok(Some(marker)) = self.session_index.source_state(&index_catalog_source_key(provider)) else {
@@ -94,7 +88,7 @@ impl ViewerService {
             .insert(locator_for_header(provider, &header), SessionAttention::from_index(row));
           inventory.headers.push(header);
         }
-        let indexed = rows.into_iter().map(|row| (row.key.clone(), row)).collect();
+        let indexed: HashMap<_, _> = rows.into_iter().map(|row| (row.key.clone(), row)).collect();
         (
           self.scope_inventory(provider, inventory),
           indexed,
@@ -104,23 +98,23 @@ impl ViewerService {
       let notification = |key: String, attention: SessionAttention| {
         // Each row carries its own compact body projection and source checkpoint.
         // Ancestor attention propagation must never carry the child's message.
-        let message = decode_session_key(&key)
+        let session = decode_session_key(&key)
           .ok()
           .and_then(|locator| index_session_key(&locator).ok())
-          .and_then(|indexed_key| indexed.get(&indexed_key))
-          .filter(|row| row.attention_baselined)
-          .and_then(|row| {
-            let compact = row.latest_message.as_ref()?;
-            let value = serde_json::from_str::<Value>(compact).ok()?;
-            let revision = format!(
-              "index-message.v1.{}.{:x}",
-              row.source_generation,
-              Sha256::digest(row.source_cursor.as_bytes())
-            );
-            Some((value, revision))
-          });
+          .and_then(|indexed_key| indexed.get(&indexed_key));
+        let message = session.filter(|row| row.attention_baselined).and_then(|row| {
+          let compact = row.latest_message.as_ref()?;
+          let value = serde_json::from_str::<Value>(compact).ok()?;
+          let revision = format!(
+            "index-message.v1.{}.{:x}",
+            row.source_generation,
+            Sha256::digest(row.source_cursor.as_bytes())
+          );
+          Some((value, revision))
+        });
         json!({
           "session_key": key, "has_unread": attention.has_unread,
+          "updated_at_ms": session.and_then(|row| row.updated_at_ms),
           "unread_final_count": attention.unread_final_count, "is_running": attention.is_running,
           "has_running_descendant": attention.has_running_descendant,
           "question_attention": attention.question_attention,
@@ -178,8 +172,8 @@ impl ViewerService {
           let Ok(indexed_key) = index_session_key(locator) else {
             continue;
           };
-          // An available committed provider catalog proves deletion. A source
-          // read failure or unavailable external catalog does not.
+          // An available committed provider catalog proves deletion. A read
+          // failure or an unfinished catalog cannot establish absence.
           if indexed.get(&indexed_key).is_none_or(|row| !row.present) {
             notifications.insert(
               key.clone(),

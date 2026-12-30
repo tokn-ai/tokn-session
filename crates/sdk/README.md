@@ -116,8 +116,8 @@ An invalid predecessor causes the feed to reopen. After transport EOF
 reconnect the client and follow again. Explicitly close finished subscriptions.
 Abandoned leases expire on the host.
 
-For a shared event loop use `Event::SessionUpdated`, `Event::HistoryReset`
-and `Event::LiveOutputChanged`. The baseline from
+For a shared event loop use `Event::SessionUpdated`, `Event::HistoryChanged`,
+`Event::HistoryReset` and `Event::LiveOutputChanged`. The baseline from
 `client.viewer().open_session(request)` and later timeline events both carry
 `SessionDelta`. Call `SessionView::for_request(None, &request, baseline)` on open and
 `SessionView::project(Some(&current), update)` as changes arrive. Maintain one
@@ -203,7 +203,14 @@ that was already published. `Event::SessionNotification` carries the
 opaque session key and latest indexed message preview. Use
 `Session::control_status` for the current runtime, cancellation target
 and bounded live output. The read window exposes `view.state().history_source`
-as `HistorySource::Storage`, `Native` or `Relay`. Reading opens no agent.
+as `HistorySource::Storage` or `Native`. Reading opens no agent.
+
+The [pet client](../../apps/pet/client/src/observe.rs) shows how a local
+observer can subscribe before reading the active catalog. Session notifications
+carry an opaque key, update time and removal flag. Use `Session::context`
+on the local connection for admitted identity and project metadata. Treat
+`HistoryChanged` and `HistoryReset` as invalidations and read the committed
+window again. Use `Session::follow` for revision delivery on one session.
 Other clients can change a conversation while the feed remains open. `Session::input_status` reports live input
 availability. `Session::send` accepts a `Message` with a caller-generated
 UUID and optional provider delivery mode. `Session::input_receipt` reads the

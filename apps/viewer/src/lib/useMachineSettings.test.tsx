@@ -1,14 +1,13 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandInvoker, EventSubscriber } from "./transport";
-import type { MachineSettingsSnapshot, RelayStatus } from "./types";
+import type { MachineSettingsSnapshot, ReaderStatus } from "./types";
 import { useMachineSettings } from "./useMachineSettings";
 
 afterEach(cleanup);
 
-function status(endpoint = "tcp://127.0.0.1:5557"): RelayStatus {
-  return { settings: { mode: "automatic", endpoint, include_native: false }, active_endpoint: null,
-    phase: "live", native: false, error: null };
+function status(include_native = false): ReaderStatus {
+  return { settings: { include_native }, phase: "live", error: null };
 }
 
 function snapshot(): MachineSettingsSnapshot {
@@ -18,16 +17,16 @@ function snapshot(): MachineSettingsSnapshot {
 }
 
 function connection(response = Promise.resolve(snapshot())) {
-  let event!: (event: { payload: RelayStatus }) => void;
+  let event!: (event: { payload: ReaderStatus }) => void;
   const stop = vi.fn();
   const invoke = vi.fn(async (command: string, payload?: Record<string, unknown>) => {
     if (command === "get_machine_settings") return response;
-    if (command === "configure_relay") return { ...status(), settings: payload?.settings };
+    if (command === "configure_reader") return { ...status(), settings: payload?.settings };
     throw new Error(`Unexpected command ${command}`);
   });
   const listen = vi.fn(async (_name: string, handler: typeof event) => { event = handler; return stop; });
   return { transport: { invoke: invoke as CommandInvoker, listen: listen as EventSubscriber }, invoke, stop,
-    emit: (payload: RelayStatus) => event({ payload }) };
+    emit: (payload: ReaderStatus) => event({ payload }) };
 }
 
 describe("machine settings ownership", () => {
@@ -44,10 +43,10 @@ describe("machine settings ownership", () => {
     const { result, unmount } = renderHook(() => useMachineSettings(true, host.transport));
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(host.invoke).toHaveBeenCalledExactlyOnceWith("get_machine_settings");
-    const draft = { mode: "external" as const, endpoint: " tcp://127.0.0.1:7777 ", include_native: false };
+    const draft = { include_native: true };
     await act(async () => { await result.current.applyReader(draft); });
-    expect(host.invoke).toHaveBeenLastCalledWith("configure_relay", { settings: { ...draft, endpoint: draft.endpoint.trim() } });
-    expect(result.current.settings?.reader.status.settings.endpoint).toBe("tcp://127.0.0.1:7777");
+    expect(host.invoke).toHaveBeenLastCalledWith("configure_reader", { settings: draft });
+    expect(result.current.settings?.reader.status.settings.include_native).toBe(true);
     unmount();
     expect(host.stop).toHaveBeenCalledOnce();
   });
@@ -67,20 +66,20 @@ describe("machine settings ownership", () => {
     const host = connection(new Promise((accept) => { resolve = accept; }));
     const { result } = renderHook(() => useMachineSettings(true, host.transport));
     await waitFor(() => expect(host.invoke).toHaveBeenCalledOnce());
-    act(() => host.emit(status("tcp://127.0.0.1:8888")));
+    act(() => host.emit(status(true)));
     await act(async () => { resolve(snapshot()); });
-    expect(result.current.settings?.reader.status.settings.endpoint).toBe("tcp://127.0.0.1:8888");
+    expect(result.current.settings?.reader.status.settings.include_native).toBe(true);
   });
 
   it("does not let an old machine snapshot overwrite a successor", async () => {
     let resolve!: (value: MachineSettingsSnapshot) => void;
     const old = connection(new Promise((accept) => { resolve = accept; }));
-    const next = connection(Promise.resolve({ ...snapshot(), reader: { ...snapshot().reader, status: status("next") } }));
+    const next = connection(Promise.resolve({ ...snapshot(), reader: { ...snapshot().reader, status: status(true) } }));
     const { result, rerender } = renderHook(({ transport }) => useMachineSettings(true, transport), { initialProps: { transport: old.transport } });
     rerender({ transport: next.transport });
-    await waitFor(() => expect(result.current.settings?.reader.status.settings.endpoint).toBe("next"));
+    await waitFor(() => expect(result.current.settings?.reader.status.settings.include_native).toBe(true));
     await act(async () => { resolve(snapshot()); });
-    expect(result.current.settings?.reader.status.settings.endpoint).toBe("next");
+    expect(result.current.settings?.reader.status.settings.include_native).toBe(true);
     expect(old.stop).toHaveBeenCalledOnce();
   });
 
@@ -97,19 +96,19 @@ describe("machine settings ownership", () => {
   });
 
   it("rejects a late Apply result after switching machine lifetimes", async () => {
-    let applied!: (status: RelayStatus) => void;
+    let applied!: (status: ReaderStatus) => void;
     const old = connection();
     old.invoke.mockImplementation(async (command) => command === "get_machine_settings"
-      ? snapshot() : new Promise<RelayStatus>((resolve) => { applied = resolve; }));
-    const next = connection(Promise.resolve({ ...snapshot(), reader: { ...snapshot().reader, status: status("next") } }));
+      ? snapshot() : new Promise<ReaderStatus>((resolve) => { applied = resolve; }));
+    const next = connection(Promise.resolve({ ...snapshot(), reader: { ...snapshot().reader, status: status(true) } }));
     const { result, rerender } = renderHook(({ transport }) => useMachineSettings(true, transport), { initialProps: { transport: old.transport } });
     await waitFor(() => expect(result.current.loading).toBe(false));
-    const pending = result.current.applyReader(status("old").settings);
+    const pending = result.current.applyReader(status(false).settings);
     const rejected = expect(pending).rejects.toThrow("changed while applying");
     rerender({ transport: next.transport });
-    await waitFor(() => expect(result.current.settings?.reader.status.settings.endpoint).toBe("next"));
-    await act(async () => { applied(status("old")); await rejected; });
-    expect(result.current.settings?.reader.status.settings.endpoint).toBe("next");
+    await waitFor(() => expect(result.current.settings?.reader.status.settings.include_native).toBe(true));
+    await act(async () => { applied(status(false)); await rejected; });
+    expect(result.current.settings?.reader.status.settings.include_native).toBe(true);
   });
 
   it("reports unsupported hosts without requesting history or attempting writes", async () => {

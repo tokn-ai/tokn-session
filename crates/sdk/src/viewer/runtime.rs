@@ -8,7 +8,7 @@ pub use tokn_viewer_core::{
     BodyIndexProgress, CatalogIndexProgress, CatalogRefreshScope, IndexActivity, IndexWorkerError, ProviderBody,
     SessionIndexProgress,
   },
-  relay::{RelayMode, RelaySettings, RelayStatus},
+  reader::{ReaderSettings, ReaderStatus},
   rpc_profiles::{
     RpcProfileValidation, RpcProfileValidationIssue, RpcRemoveProfileRequest, RpcRuntimeProfile,
     RpcRuntimeProfileInput, RpcRuntimeProfilesSnapshot, RpcSaveProfileRequest,
@@ -34,14 +34,14 @@ impl ViewerClient<'_> {
     self.client.command("retry_session_index", json!({})).await
   }
 
-  pub async fn get_relay_status(&self) -> Result<RelayStatus, Error> {
-    self.client.command("get_relay_status", json!({})).await
+  pub async fn get_reader_status(&self) -> Result<ReaderStatus, Error> {
+    self.client.command("get_reader_status", json!({})).await
   }
 
-  pub async fn configure_relay(&self, settings: RelaySettings) -> Result<RelayStatus, Error> {
+  pub async fn configure_reader(&self, settings: ReaderSettings) -> Result<ReaderStatus, Error> {
     self
       .client
-      .command("configure_relay", json!({ "settings": settings }))
+      .command("configure_reader", json!({ "settings": settings }))
       .await
   }
 

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 pub use tokn_session_core::{Provider, SessionHistoryStatus as HistoryStatus};
+pub use tokn_session_source::{ProjectContext, SessionContext};
 
 /// Where the committed window came from. This describes observation only.
 /// A native reader can be read-only, and a storage reader can queue input.
@@ -11,7 +12,6 @@ pub use tokn_session_core::{Provider, SessionHistoryStatus as HistoryStatus};
 pub enum HistorySource {
   Storage,
   Native,
-  Relay,
 }
 
 pub mod images {

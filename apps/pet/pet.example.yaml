@@ -9,7 +9,7 @@ workers:
     config: ~/.tokn/pet/discord.yaml
 
 rules:
-  # Terminal receives the complete Relay event stream so it can infer state.
+  # Terminal receives activity and session state from the daemon.
   - forward_to: [terminal]
 
   # Discord receives root user prompts from repositories named volty*.

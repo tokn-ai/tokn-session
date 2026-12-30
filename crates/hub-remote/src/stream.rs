@@ -156,12 +156,12 @@ mod tests {
   #[test]
   fn event_parser_preserves_split_unicode_and_handles_multiple_frames() {
     let mut parser = EventParser::default();
-    let bytes = "event: ready\ndata: {\"text\":\"你好\"}\n\nevent: relay-changed\ndata: {}\n\n".as_bytes();
+    let bytes = "event: ready\ndata: {\"text\":\"你好\"}\n\nevent: history-changed\ndata: {}\n\n".as_bytes();
     let split = bytes.iter().position(|byte| *byte == 0xe4).unwrap() + 1;
     assert!(parser.feed(&bytes[..split]).unwrap().is_empty());
     let events = parser.feed(&bytes[split..]).unwrap();
     assert_eq!(events[0], ("ready".into(), json!({"text":"你好"})));
-    assert_eq!(events[1], ("relay-changed".into(), json!({})));
+    assert_eq!(events[1], ("history-changed".into(), json!({})));
   }
 
   #[test]

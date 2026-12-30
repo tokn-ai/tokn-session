@@ -1,0 +1,10 @@
+{
+  "name": "@tokn/pet-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./session.ts",
+    "./protocol": "./protocol.ts"
+  }
+}

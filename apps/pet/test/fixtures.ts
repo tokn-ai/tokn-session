@@ -1,9 +1,10 @@
-import type { RelayEvent } from "@tokn/discord-pet/protocol";
+import type { PetEvent } from "@tokn/pet-client/protocol";
 
-export function relayEvent(
-  overrides: Partial<RelayEvent> = {}
-): RelayEvent {
+export function petEvent(
+  overrides: Partial<PetEvent> = {}
+): PetEvent {
   return {
+    session_key: "verified-key",
     topic: "codex.session",
     session: {
       provider: "codex",

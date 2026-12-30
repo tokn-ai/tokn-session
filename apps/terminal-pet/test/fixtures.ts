@@ -1,11 +1,11 @@
-import type { AgentEvent, RelayEvent } from "../src/protocol";
+import type { AgentEvent, PetEvent } from "@tokn/pet-client/protocol";
 
-export function relayEvent(
+export function petEvent(
   event: AgentEvent,
   topic = "codex.session-1"
-): RelayEvent {
+): PetEvent {
   return {
-    path: "/tmp/session.jsonl",
+    session_key: "key-" + topic,
     topic,
     session: {
       provider: topic.split(".", 1)[0],

@@ -12,7 +12,7 @@ passkeys at `/admin` remain separate from host content authorization.
 ```text
 Browser or app ⇄ Hub ⇄ outbound host connector → loopback viewer-api
        └──── end-to-end encrypted payloads ────┘           ↓
-                                                 viewer-core / Relay
+                                                 viewer-core / session-service
 ```
 
 The Hub sees enrollment metadata, IP addresses, connection timing, and

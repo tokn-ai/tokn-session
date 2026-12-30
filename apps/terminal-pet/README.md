@@ -1,12 +1,8 @@
 # Terminal Pet
 
-`@tokn/terminal-pet` is a Bun prototype that turns `tokn-session-relay`
-events into a small animated terminal companion.
-
-The shared reader consumes [Relay records](../../docs/relay.md), dispatching
-each `events` array in order. Native data is optional and ignored; empty
-batches do not activate sessions. Custom stdin producers must migrate from
-the old single-`event` envelope.
+`@tokn/terminal-pet` turns live activity from the local Tokn daemon into
+an animated terminal companion. It shares the [pet SDK client](../pet/README.md#session-access)
+with the supervisor and Discord worker.
 
 It follows the Codex pet state vocabulary:
 
@@ -16,7 +12,7 @@ It follows the Codex pet state vocabulary:
 - `blocked`
 - `idle` when no current state lease is active
 
-The pet keeps one state per Relay topic. Its roster shows every active session
+The pet keeps one state per observed daemon session. Its roster shows every active session
 that fits, followed by sessions inferred Ready during the last five minutes.
 The highest-priority session drives the large pet in automatic mode. Priority
 is `needs_input`, `blocked`, `ready`, then `running`; overflow is reported
@@ -33,50 +29,26 @@ bun install
 bun run start
 ```
 
-By default the app runs an incremental workspace Relay build, then spawns the
-resulting binary. This keeps the normalizer current while leaving stdin
-available for keyboard controls:
+The app builds the Rust pet client and session CLI with Cargo, then joins
+the local daemon. To use prebuilt binaries, specify both paths.
 
-- `q` or Escape quits and stops the child Relay.
+```sh
+bun run start -- --client-bin /path/to/tokn-pet-client --session-bin /path/to/tokn-session
+```
+
+- `q` or Escape quits the pet and leaves the daemon running.
 - Up/Down or `j`/`k` selects a session, including recently completed work.
 - `a` returns to automatic highest-priority focus.
-- `c` clears the selected session's notification.
-- `Enter` opens a composer for the focused Pi or root Codex session; type a message and press
-  `Enter` again to submit it, or press `Escape` to cancel.
+- `c` clears the selected session's notification locally.
+- Enter opens the composer for an observed session. Press Enter again to send
+  or Escape to cancel. A focus change keeps the draft pinned to its original key.
 
-Pi input requires the Pi input bridge in the active TUI:
-
-```sh
-pi --extension /absolute/path/to/tokn-session/extensions/pi/input-bridge.ts
-```
-
-The pet uses the observed Relay session path to discover the bridge descriptor,
-then submits the message over the owning Pi process's Unix socket. Input starts
-immediately when Pi is idle and enters Pi's follow-up queue when it is busy.
-The pet never opens a second Pi process or writes the JSONL directly.
-
-For root Codex sessions, the pet first asks the existing Codex App owner to
-start the turn through its private local IPC router. If the router is absent or
-no App window owns the session, the pet runs one non-interactive
-`codex exec resume <session-id> -` turn and sends the prompt over stdin. It does
-not fall back after timeouts, malformed responses, or owner rejection because
-the App may already have accepted the message. The CLI path restores the latest
-model and reasoning effort recorded in the rollout. Set `TOKN_CODEX_BIN` to an
-explicit Codex executable when `codex` is not on `PATH`.
-
-Codex subagents remain read-only because their parent session may own input.
-All providers require an observed absolute session path, and Relay observing
-the resulting user message remains the authoritative confirmation.
-
-To consume an existing JSONL pipeline:
-
-```sh
-cargo run -q -p tokn-session-relay -- stdout --format json \
-  | bun run start -- --stdin
-```
-
-In pipeline mode, exit with Ctrl-C because stdin belongs to Relay and keyboard
-input is disabled.
+Send checks the daemon's current input capability for that key. An explicit
+request may start or resume the provider through the session service. The
+terminal has no provider socket, bridge or fallback command. The host decides
+which sessions are writable. A missing acknowledgement triggers one receipt
+lookup with the same request ID. Check the conversation before trying again
+when delivery remains unknown.
 
 For fast art and animation iteration:
 
@@ -98,13 +70,12 @@ Zellij; the explicit Kitty overrides do not bypass that safety fallback.
 Wide terminals use one graphical pet beside a focused-session detail panel and
 the session roster. The panel shows why the focused session is in its current
 state, the latest structured detail (such as a command, question, or error),
-the activity age, and its working directory when Relay provides one. Narrow
+the activity age, and its working directory when available. Narrow
 terminals suppress the artwork and spend the available rows on the roster.
 Each row includes a state glyph, compact provider badge, session identity,
 latest activity, and age, so the display remains useful without color. The
 glyph carries the row state; the focus panel retains the full state wording
-and explanation. Project identity prefers the Codex Desktop `project_name`,
-then `folder_name`, `repository_name`, and the legacy inferred Relay name.
+and explanation. Project labels use the working folder or recorded repository name.
 
 Override detection with:
 
@@ -114,19 +85,13 @@ bun run start -- --protocol kitty
 bun run start -- --protocol kitty_file
 ```
 
-## Current state inference
+## Activity
 
-Relay does not yet normalize Codex `task_started` and `task_complete` records,
-so this prototype derives status from messages, tool calls, reasoning, errors,
-goals, and preserved input-request events. The reducer is deliberately isolated
-in `src/state.ts` so explicit lifecycle events can replace those heuristics.
-
-Recently Ready work stays in the roster for five minutes, or until `c`
-acknowledges the focused notification. This is observed-run history, not an
-authoritative provider completion log: an assistant message finishing or a
-goal reporting completion is used as a fallback signal. Relay starts existing
-files at their snapshotted EOF, so the pet does not reconstruct earlier
-completion history at startup.
+The engine reports running state and outstanding questions. The terminal
+uses normalized messages, tool calls, reasoning and errors for activity
+labels and local notification timing. Recent completions remain visible for
+five minutes or until `c` acknowledges the selected notification. Startup
+and reconnect establish a baseline without restoring old notifications.
 
 ## Artwork
 

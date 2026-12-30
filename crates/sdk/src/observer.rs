@@ -235,7 +235,7 @@ fn matches_session(request_id: Option<Uuid>, session_key: Option<&str>, event: &
     }
     Event::RuntimesChanged => session_key.is_some(),
     // Only the scoped window can accept and validate timeline updates.
-    Event::Ready | Event::SessionUpdated(_) | Event::HistoryReset { .. } => false,
+    Event::Ready | Event::SessionUpdated(_) | Event::HistoryChanged { .. } | Event::HistoryReset { .. } => false,
   }
 }
 

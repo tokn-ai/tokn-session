@@ -1,10 +1,10 @@
-import type { RelayEvent } from "@tokn/discord-pet/protocol";
+import type { PetEvent } from "@tokn/pet-client/protocol";
 
 import type { MatchConfig, RouteConfig } from "./config";
 
 interface CompiledRoute {
   forward_to: string[];
-  matches: (event: RelayEvent) => boolean;
+  matches: (event: PetEvent) => boolean;
 }
 
 export class RuleEngine {
@@ -17,7 +17,7 @@ export class RuleEngine {
     }));
   }
 
-  targets(event: RelayEvent): string[] {
+  targets(event: PetEvent): string[] {
     const targets = new Set<string>();
     for (const route of this.#routes) {
       if (route.matches(event)) {
@@ -30,7 +30,7 @@ export class RuleEngine {
   }
 }
 
-function compileMatch(match?: MatchConfig): (event: RelayEvent) => boolean {
+function compileMatch(match?: MatchConfig): (event: PetEvent) => boolean {
   if (!match) {
     return () => true;
   }

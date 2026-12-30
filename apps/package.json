@@ -1,0 +1,10 @@
+{
+  "name": "@tokn/pets",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "discord-pet",
+    "terminal-pet",
+    "pet"
+  ]
+}

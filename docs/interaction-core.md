@@ -204,7 +204,7 @@ policy, concrete factories, authorization, project/index integration and display
 projection. Core modules never import providers or viewer types. Existing wire
 fields remain compatible. The old viewer `managed_pi` module is removed.
 `ViewerService::interaction_service` remains a host-only composition point,
-unavailable to shares or External reader mode.
+unavailable to shares.
 
 Selected-machine runtime profiles compose the adapters through managed and, where
 supported, attached factories, with separately authorized configuration/lifecycle

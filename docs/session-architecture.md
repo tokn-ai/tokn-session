@@ -71,7 +71,7 @@ cannot publish half a batch. A new stream, a replay gap requiring a new
 baseline, or a switch between storage and the native stream creates a new
 generation. Old bookmarks cannot seek the replacement. A displayed window
 pins its committed records for inspection while the live follower advances.
-The Viewer and SDK report `history_source` as `storage`, `native` or `relay`.
+The Viewer and SDK report `history_source` as `storage` or `native`.
 
 **Interaction.** The [action API](../crates/session-service/src/interaction.rs)
 checks access and resolves a verified target. An explicit Send can activate
@@ -90,13 +90,28 @@ rejection is `not_sent`. Lost acknowledgement can leave the result
 An accepted message can be queued. Only source observations add it to the
 timeline. Reconnecting a reader never resends input.
 
+## Other clients
+
+The [pet supervisor](../apps/pet/README.md) and standalone pet apps use the
+same local daemon as Desktop. A private Rust client subscribes to the SDK
+event stream, reads indexed session context and opens committed windows
+for active and changed sessions. The terminal pins the selected session key
+when editing begins and checks input status on Send. Discord is read-only.
+Neither worker watches provider storage or connects to an agent directly.
+
+Remote Viewer clients reach the same host through SSH, the hosted API or an
+encrypted [Hub tunnel](hub.md). Hub transport choice is independent of the
+session's history source. A machine's reader settings control native details
+in Inspector. The optional [snapshot endpoint](session-snapshots.md)
+exposes a local read-only protocol for tools that need record transactions.
+
 ## Codex today
 
 Native history requires a verified, already active local binding. Unbound
 threads and externally configured endpoints use saved rollouts. The native
 reader uses app-server notifications and pages older turns through
 `thread/turns/list`. Recovery cannot reproduce every evicted streaming
-fragment. Explicit Relay feeds keep their own source.
+fragment.
 
 Run `bun scripts/test-codex-daemon.ts` on a Unix host with the stock CLI.
 The [shared connection test](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)

@@ -11,8 +11,8 @@ mod incremental_tests;
 impl Projector for ViewerService {
   fn prepare(&self, key: &str, opening: bool) -> Result<(), String> {
     let locator = self.validated_session(key, opening)?;
-    if self.relay.covers(locator.provider) {
-      self.relay.load(&locator)?;
+    if self.reader.configured() {
+      self.reader.load(&locator)?;
     }
     Ok(())
   }
@@ -189,11 +189,11 @@ mod tests {
         store.seed(id, key, guest, dormant);
       }
     }
-    let change = |session_key| crate::relay::RelayChange {
+    let change = |session_key| crate::reader::HistoryChange {
       session_key,
       reset: true,
     };
-    crate::runtime::publish_relay_change(service.clone(), &events, change(Some("replaced".into()))).await;
+    crate::runtime::publish_history_change(service.clone(), &events, change(Some("replaced".into()))).await;
     let guest = received.try_recv().unwrap();
     assert_eq!(guest.event, "session-subscription-invalidated");
     assert_eq!(
@@ -201,15 +201,15 @@ mod tests {
       json!({"subscription_id":"guest","session_key":"replaced"})
     );
     let owner = received.try_recv().unwrap();
-    assert_eq!(owner.event, "relay-changed");
+    assert_eq!(owner.event, "history-changed");
     assert_eq!(*owner.payload, json!({"session_key":"replaced","reset":true}));
     assert!(received.try_recv().is_err());
     {
       let store = service.updates.lock().unwrap();
       assert_eq!(store.ids(), (vec!["other"], vec!["other-away"]));
     }
-    crate::runtime::publish_relay_change(service.clone(), &events, change(None)).await;
-    assert_eq!(received.try_recv().unwrap().event, "relay-changed");
+    crate::runtime::publish_history_change(service.clone(), &events, change(None)).await;
+    assert_eq!(received.try_recv().unwrap().event, "history-changed");
     assert!(received.try_recv().is_err());
     let store = service.updates.lock().unwrap();
     assert_eq!(store.ids(), (Vec::new(), Vec::new()));

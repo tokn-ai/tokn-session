@@ -19,7 +19,7 @@ const preferences: ViewerPreferences = {
 const snapshot: MachineSettingsSnapshot = {
   version: 1,
   reader: {
-    status: { settings: { mode: "automatic", endpoint: "tcp://127.0.0.1:5557", include_native: false }, active_endpoint: null, phase: "live", native: false, error: null },
+    status: { settings: { include_native: false }, phase: "live", error: null },
     editable: true,
     edit_reason: null,
   },
@@ -143,7 +143,6 @@ describe("SettingsPage", () => {
     openSources();
     expect(screen.getByRole("heading", { name: "Sources & reader" })).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "Sources & reader" })).getByText("Dev machine", { selector: ".settings-page__scope" })).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toBeDisabled();
     expect(screen.getByRole("checkbox", { name: "Native inspection records" })).toBeDisabled();
     expect(screen.getByText("Remote reader configuration is read-only.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Apply reader settings" })).not.toBeInTheDocument();
@@ -159,57 +158,50 @@ describe("SettingsPage", () => {
     const current = props();
     const view = render(<SettingsPage {...current} />);
     openSources();
-    fireEvent.change(screen.getByRole("combobox", { name: "Reader mode" }), { target: { value: "external" } });
-    fireEvent.change(screen.getByRole("textbox", { name: "Relay endpoint" }), { target: { value: "tcp://127.0.0.1:9000" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Native inspection records" }));
     expect(current.on_reader_apply).not.toHaveBeenCalled();
-    const updated: MachineSettingsSnapshot = { ...snapshot, reader: { ...snapshot.reader, status: { ...snapshot.reader.status, settings: { ...snapshot.reader.status.settings, mode: "automatic" }, phase: "reconnecting" } } };
+    const updated: MachineSettingsSnapshot = { ...snapshot, reader: { ...snapshot.reader, status: { ...snapshot.reader.status, phase: "starting" } } };
     view.rerender(<SettingsPage {...current} settings={updated} />);
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("external");
-    expect(screen.getByRole("textbox", { name: "Relay endpoint" })).toHaveValue("tcp://127.0.0.1:9000");
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).toBeChecked();
     openPreferences(); openSources();
-    expect(screen.getByRole("textbox", { name: "Relay endpoint" })).toHaveValue("tcp://127.0.0.1:9000");
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).toBeChecked();
     view.rerender(<SettingsPage {...current} settings={updated} settings_error="Status refresh failed." />);
-    expect(screen.getByRole("textbox", { name: "Relay endpoint" })).toHaveValue("tcp://127.0.0.1:9000");
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("automatic");
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).not.toBeChecked();
     expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
   });
 
-  it("validates an external endpoint and retains the draft after a rejected Apply", async () => {
-    const apply = vi.fn().mockRejectedValue(new Error("The Relay endpoint is not supported."));
+  it("retains a changed inspection setting after a rejected Apply", async () => {
+    const apply = vi.fn().mockRejectedValue(new Error("Could not save reader settings."));
     render(<SettingsPage {...props({ on_reader_apply: apply })} />);
     openSources();
-    fireEvent.change(screen.getByRole("combobox", { name: "Reader mode" }), { target: { value: "external" } });
-    const endpoint = screen.getByRole("textbox", { name: "Relay endpoint" });
-    fireEvent.change(endpoint, { target: { value: "   " } });
-    expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
-    fireEvent.change(endpoint, { target: { value: "  ipc:///tmp/relay.ipc  " } });
+    const native = screen.getByRole("checkbox", { name: "Native inspection records" });
+    fireEvent.click(native);
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Apply reader settings" })));
-    expect(apply).toHaveBeenCalledExactlyOnceWith({ mode: "external", endpoint: "ipc:///tmp/relay.ipc", include_native: false });
-    expect(screen.getByRole("alert")).toHaveTextContent("The Relay endpoint is not supported.");
-    expect(endpoint).toHaveValue("  ipc:///tmp/relay.ipc  ");
+    expect(apply).toHaveBeenCalledExactlyOnceWith({ include_native: true });
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not save reader settings.");
+    expect(native).toBeChecked();
     expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeEnabled();
   });
 
-  it("follows new saved settings after edits are undone or confirmed by a live snapshot", () => {
+  it("follows saved settings after edits are undone or confirmed by a live snapshot", () => {
     const current = props();
     const view = render(<SettingsPage {...current} />);
     openSources();
-    fireEvent.change(screen.getByRole("combobox", { name: "Reader mode" }), { target: { value: "external" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "Reader mode" }), { target: { value: "automatic" } });
+    const native = screen.getByRole("checkbox", { name: "Native inspection records" });
+    fireEvent.click(native);
+    fireEvent.click(native);
     expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
-    const external: MachineSettingsSnapshot = { ...snapshot, reader: { ...snapshot.reader, status: { ...snapshot.reader.status, settings: { mode: "external", endpoint: "tcp://127.0.0.1:9000", include_native: false } } } };
-    view.rerender(<SettingsPage {...current} settings={external} />);
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("external");
-    expect(screen.getByRole("textbox", { name: "Relay endpoint" })).toHaveValue("tcp://127.0.0.1:9000");
+    const saved: MachineSettingsSnapshot = { ...snapshot, reader: { ...snapshot.reader, status: { ...snapshot.reader.status, settings: { include_native: true } } } };
+    view.rerender(<SettingsPage {...current} settings={saved} />);
+    expect(native).toBeChecked();
     expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
-    fireEvent.change(screen.getByRole("textbox", { name: "Relay endpoint" }), { target: { value: "tcp://127.0.0.1:9001" } });
-    const confirmed: MachineSettingsSnapshot = { ...external, reader: { ...external.reader, status: { ...external.reader.status, settings: { ...external.reader.status.settings, endpoint: "tcp://127.0.0.1:9001" } } } };
-    view.rerender(<SettingsPage {...current} settings={confirmed} />);
-    expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
+    fireEvent.click(native);
     view.rerender(<SettingsPage {...current} settings={snapshot} />);
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("automatic");
-    expect(screen.queryByRole("textbox", { name: "Relay endpoint" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
+    view.rerender(<SettingsPage {...current} settings={saved} />);
+    expect(native).toBeChecked();
     expect(current.on_reader_apply).not.toHaveBeenCalled();
   });
 
@@ -221,15 +213,14 @@ describe("SettingsPage", () => {
     openSources();
     fireEvent.click(screen.getByRole("checkbox", { name: "Native inspection records" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply reader settings" }));
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Applying…" })).toBeDisabled();
     await act(async () => resolve());
     expect(screen.getByText("Reader settings applied.")).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("combobox", { name: "Reader mode" }), { target: { value: "external" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Native inspection records" }));
     view.rerender(<SettingsPage {...current} machine_key="hub:other" machine_label="Other machine" settings={{ ...snapshot, reader: { ...snapshot.reader, editable: false } }} />);
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("automatic");
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toBeDisabled();
-    expect(screen.queryByRole("textbox", { name: "Relay endpoint" })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Native inspection records" })).toBeDisabled();
   });
 
   it("keeps device preferences usable while machine settings load or fail and offers retry", () => {
@@ -240,7 +231,7 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Loading machine settings…");
     view.rerender(<SettingsPage {...current} settings_loading={false} settings_error="Machine settings require owner access." />);
     expect(screen.getByRole("alert")).toHaveTextContent("Machine settings require owner access.");
-    expect(screen.queryByRole("combobox", { name: "Reader mode" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Native inspection records" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry machine settings" }));
     expect(current.on_settings_retry).toHaveBeenCalledOnce();
     openPreferences();

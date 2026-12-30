@@ -245,7 +245,7 @@ export interface ToolOutputPreview {
   source_event_key: string;
 }
 
-export type HistorySource = "storage" | "native" | "relay";
+export type HistorySource = "storage" | "native";
 export type SessionHistoryStatus =
   | "complete"
   | "filtered_subagent"
@@ -600,20 +600,17 @@ export interface SessionIndexChangedEvent {
   attention_session_keys: string[];
 }
 
-export type RelayMode = "automatic" | "external";
-export interface RelaySettings { mode: RelayMode; endpoint: string; include_native: boolean; }
-export interface RelayStatus {
-  settings: RelaySettings;
-  active_endpoint: string | null;
-  phase: "starting" | "connecting" | "live" | "reconnecting" | "retrying" | "failed";
-  native: boolean;
+export interface ReaderSettings { include_native: boolean; }
+export interface ReaderStatus {
+  settings: ReaderSettings;
+  phase: "starting" | "live" | "failed" | "stopped";
   error: string | null;
 }
 
 /** Machine-owned metadata, never viewer preferences or pairing credentials. */
 export interface MachineSettingsSnapshot {
   version: 1;
-  reader: { status: RelayStatus; editable: boolean; edit_reason: string | null };
+  reader: { status: ReaderStatus; editable: boolean; edit_reason: string | null };
   sources: {
     provider: ViewerProvider;
     locations: { path: string; kind: "directory" | "database"; exists: boolean }[];
@@ -623,7 +620,7 @@ export interface MachineSettingsSnapshot {
   sources_edit_reason: string | null;
   hosting: { available: boolean; editable: boolean; reason: string | null };
 }
-export interface RelayChange { session_key: string | null; reset: boolean; }
+export interface HistoryChange { session_key: string | null; reset: boolean; }
 
 export type RuntimeKind = "pi" | "reader" | "hosting" | "hub_connection" | "background_api" | "background_connector";
 export interface RuntimeInfo {

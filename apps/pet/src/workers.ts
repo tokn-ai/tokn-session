@@ -5,7 +5,7 @@ import {
 } from "@tokn/discord-pet/config";
 import { DiscordClient } from "@tokn/discord-pet/discord";
 import { DiscordPet } from "@tokn/discord-pet/pet";
-import type { RelayEvent } from "@tokn/discord-pet/protocol";
+import type { PetEvent, SendInput } from "@tokn/pet-client/protocol";
 import { TerminalPetWorker } from "@tokn/terminal-pet/worker";
 
 import {
@@ -24,13 +24,14 @@ export interface CreatedWorker {
 export async function createWorker(
   name: string,
   config: WorkerConfig,
-  onQuit: () => void
+  onQuit: () => void,
+  send: SendInput
 ): Promise<CreatedWorker> {
   switch (config.type) {
     case "terminal":
       return {
         type: "terminal",
-        worker: await createTerminalWorker(config, onQuit)
+        worker: await createTerminalWorker(config, onQuit, send)
       };
     case "discord":
       return {
@@ -42,14 +43,16 @@ export async function createWorker(
 
 async function createTerminalWorker(
   config: TerminalWorkerConfig,
-  onQuit: () => void
+  onQuit: () => void,
+  send: SendInput
 ): Promise<TerminalPetWorker> {
   return TerminalPetWorker.create({
     ...(config.color === undefined ? {} : { color: config.color }),
     ...(config.name === undefined ? {} : { name: config.name }),
     ...(config.protocol === undefined ? {} : { protocol: config.protocol }),
     keyboard: true,
-    source_label: "pet router",
+    source_label: "Connecting to Tokn",
+    send,
     on_quit: onQuit
   });
 }
@@ -85,7 +88,7 @@ class DiscordWorker implements PetWorker {
     );
   }
 
-  async handle(event: RelayEvent): Promise<void> {
+  async handle(event: PetEvent): Promise<void> {
     if (!this.#pet) {
       throw new Error(`Discord worker ${this.#name} is not started`);
     }

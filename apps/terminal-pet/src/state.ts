@@ -4,9 +4,9 @@ import {
   asString,
   type AgentEvent,
   type JsonObject,
-  type RelayEvent,
-  type RelaySession
-} from "./protocol";
+  type PetEvent,
+  type PetSession
+} from "@tokn/pet-client/protocol";
 
 export const PET_STATES = [
   "idle",
@@ -50,6 +50,7 @@ export interface PetPolicy {
 }
 
 export interface PetFocus {
+  session_key?: string;
   topic: string;
   parent_topic?: string;
   root_topic: string;
@@ -97,8 +98,9 @@ export function effectiveStateChangedAt(focus: PetFocus): number {
 }
 
 interface SessionActivity {
+  session_key?: string;
   topic: string;
-  session: RelaySession;
+  session: PetSession;
   parent_topic?: string;
   is_provisional: boolean;
   last_event_at: number;
@@ -171,39 +173,65 @@ export class PetStore {
     };
   }
 
-  ingest(relay: RelayEvent, nowMs = Date.now()): void {
+  ingest(update: PetEvent, nowMs = Date.now()): void {
     // Passive accounting/context records do not renew activity. A validated
     // response cancellation is terminal even when its provider has no turn ID.
     if (
-      relay.event.type === "usage"
-      || relay.event.type === "compaction"
-      || (relay.event.type === "metadata" && !isResponseCancelled(relay.event))
-      || isHiddenZcodeError(relay.event)
-      || asObject(relay.event.provenance)?.display === false
+      update.event.type === "usage"
+      || update.event.type === "compaction"
+      || (update.event.type === "metadata" && !isResponseCancelled(update.event))
+      || isHiddenZcodeError(update.event)
+      || asObject(update.event.provenance)?.display === false
       || (
-        relay.event.provider === "pi"
-        && asObject(relay.event.native)?.type === "custom_message"
-        && asObject(relay.event.native)?.display === false
+        update.event.provider === "pi"
+        && asObject(update.event.native)?.type === "custom_message"
+        && asObject(update.event.native)?.display === false
       )
     ) {
       return;
     }
-    const eventAt = eventOccurredAt(relay.event, nowMs);
-    const activity = this.sessions.get(relay.topic)
-      ?? newSessionActivity(relay, eventAt);
-    activity.session = mergeSession(activity.session, relay.session);
-    const resolvedParent = parentTopic(relay.topic, activity.session);
-    activity.parent_topic = relay.session.parent_session_id === undefined
+    // Two admitted roots can contain the same provider-native ID. Preserve
+    // distinct selections without exposing the (potentially long) daemon key.
+    const baseTopic = update.topic;
+    for (let suffix = 2; ; suffix++) {
+      const key = this.sessions.get(update.topic)?.session_key;
+      if (!key || key === update.session_key) break;
+      update = { ...update, topic: baseTopic + "#" + suffix };
+    }
+    const eventAt = eventOccurredAt(update.event, nowMs);
+    const activity = this.sessions.get(update.topic)
+      ?? newSessionActivity(update, eventAt);
+    activity.session_key = update.session_key;
+    activity.session = mergeSession(activity.session, update.session);
+    const resolvedParent = parentTopic(update.topic, activity.session);
+    activity.parent_topic = update.session.parent_session_id === undefined
       ? resolvedParent ?? activity.parent_topic
       : resolvedParent;
     activity.is_provisional = false;
     this.#expireLeases(activity, nowMs);
-    this.sessions.set(relay.topic, activity);
+    this.sessions.set(update.topic, activity);
     this.#ensureParent(activity, eventAt);
 
-    if (relay.event.type === "agent_activity") {
-      if (!this.#isDuplicateAgentActivity(activity, relay.event)) {
-        this.#applyAgentActivity(activity, relay.event, eventAt);
+    if (update.event.type === "session_state") {
+      // The committed engine state resolves any stale tool and question
+      // heuristics. Keep the last useful event's label and completion time.
+      if (update.event.requires_input === true) {
+        this.#markNeedsInput(activity, update.event, eventAt, "session_state");
+      } else {
+        activity.pending_interactions.clear();
+        if (update.event.is_running === true) {
+          this.#markProgress(activity, eventAt);
+        } else {
+          activity.open_tools.clear();
+          activity.running_until = Math.min(activity.running_until, eventAt);
+        }
+      }
+      return;
+    }
+
+    if (update.event.type === "agent_activity") {
+      if (!this.#isDuplicateAgentActivity(activity, update.event)) {
+        this.#applyAgentActivity(activity, update.event, eventAt);
       }
       return;
     }
@@ -211,7 +239,7 @@ export class PetStore {
     if (eventAt < activity.last_event_at) {
       return;
     }
-    const described = describeActivity(relay.event);
+    const described = describeActivity(update.event);
     recordActivity(
       activity,
       described.label,
@@ -219,7 +247,7 @@ export class PetStore {
       described.kind,
       described.detail
     );
-    this.#applyEvent(activity, relay.event, eventAt);
+    this.#applyEvent(activity, update.event, eventAt);
   }
 
   snapshot(nowMs = Date.now()): PetSnapshot {
@@ -776,6 +804,7 @@ export class PetStore {
 
     return {
       topic: activity.topic,
+      session_key: activity.session_key,
       parent_topic: activity.parent_topic,
       root_topic: activity.topic,
       depth: 0,
@@ -806,7 +835,7 @@ export class PetStore {
   }
 }
 
-function displayProjectName(project: RelaySession["project"]): string | undefined {
+function displayProjectName(project: PetSession["project"]): string | undefined {
   return project?.project_name
     ?? project?.folder_name
     ?? project?.repository_name
@@ -1095,16 +1124,16 @@ function cancellationLabel(event: AgentEvent): string {
   return event.provider === "codex" ? "Interrupted" : "Cancelled";
 }
 
-function newSessionActivity(relay: RelayEvent, nowMs: number): SessionActivity {
+function newSessionActivity(update: PetEvent, nowMs: number): SessionActivity {
   return {
-    topic: relay.topic,
-    session: relay.session,
-    parent_topic: parentTopic(relay.topic, relay.session),
+    topic: update.topic,
+    session: update.session,
+    parent_topic: parentTopic(update.topic, update.session),
     is_provisional: false,
     last_event_at: nowMs,
-    label: relay.event.type === "agent_activity"
+    label: update.event.type === "agent_activity"
       ? "Session observed"
-      : describeEvent(relay.event),
+      : describeEvent(update.event),
     running_until: nowMs,
     open_tools: new Map(),
     pending_interactions: new Map()
@@ -1146,9 +1175,9 @@ function newProvisionalActivity(
 }
 
 function mergeSession(
-  previous: RelaySession,
-  incoming: RelaySession
-): RelaySession {
+  previous: PetSession,
+  incoming: PetSession
+): PetSession {
   return {
     ...previous,
     ...incoming,
@@ -1167,7 +1196,7 @@ function mergeSession(
 
 function parentTopic(
   topic: string,
-  session: RelaySession
+  session: PetSession
 ): string | undefined {
   const parentSessionId = session.parent_session_id ?? undefined;
   const provider = session.provider ?? providerFromTopic(topic);
@@ -1326,6 +1355,9 @@ function eventOccurredAt(event: AgentEvent, receivedAt: number): number {
 }
 
 export function describeEvent(event: AgentEvent): string {
+  if (event.type === "session_state") {
+    return event.requires_input ? "Waiting for input" : event.is_running ? "Working" : "Session updated";
+  }
   switch (event.type) {
     case "message": {
       const role = asString(event.role) ?? "message";

@@ -49,7 +49,7 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/grok`: read-only Grok Build session summaries and update logs.
 - `crates/{qoder,grok}-adapter`: managed ACP runtimes with provider-specific session and permission handling.
 - `crates/workbuddy`: read-only WorkBuddy SQLite catalog and JSONL session source.
-- `crates/relay`: stdout and ZeroMQ transports for standalone provider feeds.
+- `apps/pet/client`: private Rust SDK client for `apps/pet`, `apps/terminal-pet` and `apps/discord-pet`. The daemon owns session observation and explicit input.
 - `crates/hub`: account-owned machines, host-verified authenticator pairing, saved device trust, encrypted client/host tunnels, and optional passkey administration.
 - `crates/hub-client-core`: shared native/WASM pairing and Noise encryption without networking.
 - `crates/hub-transport`: bounded ordered record interface and native WebRTC carrier.

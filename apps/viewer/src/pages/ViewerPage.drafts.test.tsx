@@ -20,7 +20,7 @@ vi.mock("../components/SessionDrawer", () => ({ SessionDrawer: ({ children }: { 
 vi.mock("../components/Inspector", () => ({ Inspector: () => null }));
 vi.mock("../components/StatusBar", () => ({ StatusBar: () => null }));
 vi.mock("../components/SettingsDialog", () => ({ SettingsDialog: () => null }));
-vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null }));
+vi.mock("../components/ReaderConnection", () => ({ ReaderConnection: () => null }));
 vi.mock("../components/Conversation", () => ({ Conversation: ({ session }: { session: SessionSummary | null }) =>
   <main aria-label="Saved conversation">{session?.title ?? "Choose a session"}</main> }));
 vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_session, on_draft_select, on_session_select }: {

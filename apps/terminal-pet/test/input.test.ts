@@ -1,22 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-
 import { describe, expect, test } from "bun:test";
+import { TerminalInputEditor } from "../src/input";
 
-import {
-  PiInputBroker,
-  TerminalInputEditor,
-  piInputAdmissionStatus,
-  requestPiBridge,
-} from "../src/input";
-import {
-  descriptorPathForSession,
-  type PiInputBridgeDescriptor,
-  type PiInputBridgeRequest,
-} from "../../../extensions/pi/lib/input-protocol";
-import { relayEvent } from "./fixtures";
+import { inputTarget, sessionInputAdmissionStatus } from "../src/session_input";
+import { PetStore } from "../src/state";
+import { petEvent } from "./fixtures";
 
 const encoder = new TextEncoder();
 
@@ -64,208 +51,36 @@ describe("TerminalInputEditor", () => {
   });
 });
 
-describe("PiInputBroker", () => {
-  test("routes an observed Pi session through its live bridge", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "terminal-pet-input-"));
-    try {
-      const path = join(directory, "session.jsonl");
-      writeFileSync(path, "{}\n");
-      const descriptor = bridgeDescriptor(path);
-      const descriptorPaths: string[] = [];
-      const requests: PiInputBridgeRequest[] = [];
-      const broker = new PiInputBroker({
-        read_descriptor: async (descriptorPath) => {
-          descriptorPaths.push(descriptorPath);
-          return descriptor;
-        },
-        request: async (socketPath, request) => {
-          expect(socketPath).toBe(descriptor.socket_path);
-          requests.push(request);
-          return {
-            protocol: 1,
-            type: "admitted",
-            request_id: "request-1",
-            session_id: "session-1",
-            instance_id: "instance-1",
-            disposition: "started"
-          };
-        },
-        request_id: () => "request-1"
-      });
-      const event = relayEvent({ type: "message", role: "assistant" }, "pi.session-1");
-      event.path = path;
-      broker.observe(event);
-
-      const admission = await broker.submit(event.topic, "  continue the task  ");
-
-      expect(descriptorPaths).toEqual([descriptorPathForSession(path)]);
-      expect(requests).toEqual([{
-        protocol: 1,
-        type: "submit",
-        request_id: "request-1",
-        token: "test-token",
-        session_id: "session-1",
-        session_file: path,
-        instance_id: "instance-1",
-        delivery: "auto",
-        content: [{ type: "text", text: "continue the task" }]
-      }]);
-      expect(admission.disposition).toBe("started");
-      expect(piInputAdmissionStatus(admission)).toBe("Pi accepted input");
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+describe("daemon input", () => {
+  test("editing pins an exact observed key even when a second source has the same native ID", () => {
+    const store = new PetStore();
+    const running = petEvent({ type: "session_state", is_running: true, requires_input: false });
+    store.ingest(running, 10);
+    const first = store.snapshot(11).focus!;
+    const draft = inputTarget(first);
+    expect(draft).toBe(running.session_key);
+    expect(inputTarget({ ...first, is_provisional: true })).toBeUndefined();
+    store.ingest({ ...running, session_key: "another-root", event: { ...running.event, requires_input: true } }, 20);
+    expect(inputTarget(store.snapshot(21).focus)).toBe("another-root");
+    expect(draft).toBe(running.session_key);
+    expect(store.snapshot(21).sessions).toHaveLength(2);
+    store.ingest({ ...running, session_key: "another-root" }, 30);
+    expect(store.snapshot(31).state).toBe("running");
+    expect(store.snapshot(31).total_sessions).toBe(2);
   });
 
-  test("rejects non-Pi sessions", async () => {
-    const broker = new PiInputBroker();
-    const event = relayEvent({ type: "message", role: "assistant" });
-    broker.observe(event);
-
-    await expect(broker.submit(event.topic, "continue")).rejects.toThrow(
-      "observed Pi session"
-    );
+  test("committed activity clears stale questions and tool leases", () => {
+    const store = new PetStore();
+    store.ingest(petEvent({ type: "question_request", request_id: "one", is_blocking: true }), 1);
+    expect(store.snapshot(2).state).toBe("needs_input");
+    store.ingest(petEvent({ type: "session_state", is_running: false, requires_input: false }), 3);
+    expect(store.snapshot(4).state).toBe("idle");
   });
 
-  test("reports a missing live bridge without spawning Pi", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "terminal-pet-input-"));
-    try {
-      const path = join(directory, "session.jsonl");
-      writeFileSync(path, "{}\n");
-      const broker = new PiInputBroker({
-        read_descriptor: async () => {
-          throw new Error("descriptor not found");
-        }
-      });
-      const event = relayEvent({ type: "message", role: "assistant" }, "pi.session-1");
-      event.path = path;
-      broker.observe(event);
-
-      await expect(broker.submit(event.topic, "continue")).rejects.toThrow(
-        "load the extension in the active Pi process"
-      );
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  test("rejects descriptors for another process session", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "terminal-pet-input-"));
-    try {
-      const path = join(directory, "session.jsonl");
-      writeFileSync(path, "{}\n");
-      const descriptor = bridgeDescriptor(path);
-      descriptor.session_id = "another-session";
-      const broker = new PiInputBroker({
-        read_descriptor: async () => descriptor
-      });
-      const event = relayEvent({ type: "message", role: "assistant" }, "pi.session-1");
-      event.path = path;
-      broker.observe(event);
-
-      await expect(broker.submit(event.topic, "continue")).rejects.toThrow(
-        "does not match the observed session"
-      );
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  test("allows only one request per session at a time", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "terminal-pet-input-"));
-    try {
-      const path = join(directory, "session.jsonl");
-      writeFileSync(path, "{}\n");
-      const descriptor = bridgeDescriptor(path);
-      let release!: (value: unknown) => void;
-      const running = new Promise<unknown>((resolve) => {
-        release = resolve;
-      });
-      const broker = new PiInputBroker({
-        read_descriptor: async () => descriptor,
-        request: async () => running,
-        request_id: () => "request-in-flight"
-      });
-      const event = relayEvent({ type: "message", role: "assistant" }, "pi.session-1");
-      event.path = path;
-      broker.observe(event);
-
-      const first = broker.submit(event.topic, "first");
-      await expect(broker.submit(event.topic, "second")).rejects.toThrow(
-        "input in flight"
-      );
-      release({
-        protocol: 1,
-        type: "admitted",
-        request_id: "request-in-flight",
-        session_id: "session-1",
-        instance_id: "instance-1",
-        disposition: "queued_follow_up"
-      });
-      await first;
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+  test("distinguishes an unknown admission from a rejected send", () => {
+    const label = (status: "unknown" | "not_sent") =>
+      sessionInputAdmissionStatus({ request_id: "id", status, message: "reason" });
+    expect(label("unknown")).toBe("Delivery unknown · reason");
+    expect(label("not_sent")).toBe("Not sent · reason");
   });
 });
-
-describe("requestPiBridge", () => {
-  test("exchanges one JSONL request over a Unix socket", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "terminal-pet-input-socket-"));
-    const socketPath = join(directory, "bridge.sock");
-    const server = createServer((socket) => {
-      socket.setEncoding("utf8");
-      socket.once("data", (chunk: string) => {
-        const request = JSON.parse(chunk.trim()) as PiInputBridgeRequest;
-        socket.end(`${JSON.stringify({
-          protocol: 1,
-          type: "admitted",
-          request_id: request.request_id,
-          session_id: request.session_id,
-          instance_id: request.instance_id,
-          disposition: "started"
-        })}\n`);
-      });
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(socketPath, resolve);
-      });
-      const response = await requestPiBridge(socketPath, {
-        protocol: 1,
-        type: "submit",
-        request_id: "socket-request",
-        token: "test-token",
-        session_id: "session-1",
-        session_file: "/sessions/session.jsonl",
-        instance_id: "instance-1",
-        delivery: "auto",
-        content: [{ type: "text", text: "continue" }]
-      });
-
-      expect(response).toMatchObject({
-        type: "admitted",
-        request_id: "socket-request",
-        disposition: "started"
-      });
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-});
-
-function bridgeDescriptor(sessionFile: string): PiInputBridgeDescriptor {
-  return {
-    protocol: 1,
-    provider: "pi",
-    transport: "unix",
-    session_id: "session-1",
-    session_file: sessionFile,
-    instance_id: "instance-1",
-    socket_path: "/tmp/pi-input-test.sock",
-    pid: 1234,
-    token: "test-token"
-  };
-}

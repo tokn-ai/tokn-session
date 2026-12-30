@@ -136,7 +136,7 @@ const TOOL_OUTPUT_TRUNCATION_MARKER: &str = "\n\u{2026} output truncated \u{2026
 #[derive(Clone)]
 pub struct ViewerService {
   runtime_owner: crate::runtimes::RuntimeOwnership,
-  pub relay: Arc<crate::relay::ViewerRelay>,
+  pub reader: Arc<crate::reader::ViewerReader>,
   pub(crate) indexer_lock: Option<crate::indexer::IndexerLock>,
   repository: Arc<dyn ViewerRepository>,
   pub(crate) session_index: Arc<SessionIndex>,
@@ -901,7 +901,7 @@ impl ViewerService {
     )?;
     let service = Self {
       runtime_owner: owner,
-      relay: crate::relay::ViewerRelay::with_host(
+      reader: crate::reader::ViewerReader::with_host(
         session_index.clone(),
         owner,
         Some(sessions.runtimes.history_resolver()),
@@ -967,7 +967,7 @@ impl ViewerService {
   }
 
   fn page_follow_error(&self, locator: &SessionLocator) -> Option<String> {
-    self.relay.follow_error(locator).map(|error| {
+    self.reader.follow_error(locator).map(|error| {
       if self.session_scope.is_some() {
         // Reader diagnostics can include local paths outside the share.
         "Live updates are temporarily unavailable; retrying.".into()
@@ -1062,9 +1062,7 @@ impl ViewerService {
     // Publish before waking an idle scheduler. If work is already active, do
     // not overwrite its truthful catalog/body state; the internal generation
     // still ensures the queued wake cannot be erased by that pass finishing.
-    if self.relay.status().settings.mode != crate::relay::RelayMode::External
-      && let Some(lock) = &self.indexer_lock
-    {
+    if let Some(lock) = &self.indexer_lock {
       lock.request_retry()?;
     }
     self.allow_index_retries();
@@ -1184,11 +1182,6 @@ impl ViewerService {
     self.index_progress.settle_after_latest_refresh(settlement);
   }
 
-  pub(crate) fn pause_native_index(&self) {
-    self.refresh_index_progress_from_index();
-    self.index_progress.update(set_index_progress_idle);
-  }
-
   pub(crate) fn follow_shared_index(&self) -> Result<bool, String> {
     let changed = self.observe_shared_index_change()?;
     // The constructor already recovered the durable progress snapshot. An
@@ -1224,23 +1217,12 @@ impl ViewerService {
     self
       .session_index
       .session_progress()
-      .map(|counts| {
-        counts
-          .into_iter()
-          .filter(|count| {
-            !ViewerProvider::ALL
-              .into_iter()
-              .any(|provider| provider.as_str() == count.provider && self.relay.external_catalog_covers(provider))
-          })
-          .collect()
-      })
       .map_err(|error| format!("failed to read staged session-index progress: {error}"))
   }
 
   fn pending_catalog_providers(&self) -> Result<Vec<ViewerProvider>, String> {
     ViewerProvider::ALL
       .into_iter()
-      .filter(|provider| !self.relay.external_catalog_covers(*provider))
       .map(|provider| {
         self
           .session_index
@@ -1265,11 +1247,10 @@ impl ViewerService {
 
   fn finish_catalog_provider(&self, provider: ViewerProvider, failed: bool, resolves_catalog_error: bool) {
     let available = resolves_catalog_error
-      && (self.relay.external_catalog_covers(provider)
-        || matches!(
-          self.session_index.source_state(&index_catalog_source_key(provider)),
-          Ok(Some(_))
-        ));
+      && matches!(
+        self.session_index.source_state(&index_catalog_source_key(provider)),
+        Ok(Some(_))
+      );
     self.index_progress.update(|progress| {
       progress.catalog.active_provider = None;
       progress.catalog.discovery = None;
@@ -1573,6 +1554,22 @@ impl ViewerService {
     Ok(ListSessionChildrenResponse { sessions, next_cursor })
   }
 
+  /// Exact identity for a local observer. This performs no runtime lookup,
+  /// input admission, attention acknowledgement or catalog discovery.
+  pub async fn session_context(&self, key: String) -> Result<tokn_session_service::model::SessionContext, String> {
+    self.check_session_scope(&key)?;
+    let locator = decode_session_key(&key)?;
+    let index = self.session_index.clone();
+    tokio::task::spawn_blocking(move || {
+      let entry = tokn_session_service::index::snapshot_entry(&index, &locator)?
+        .filter(|entry| entry.locator() == locator)
+        .ok_or("Session is not in this machine's catalog")?;
+      Ok(tokn_session_service::model::SessionContext::for_entry(entry))
+    })
+    .await
+    .map_err(|_| "Session context read interrupted")?
+  }
+
   pub fn validate_session_key(&self, key: &str) -> Result<(), String> {
     self.validated_session(key, false).map(drop)
   }
@@ -1580,47 +1577,22 @@ impl ViewerService {
   pub(crate) fn validated_session(&self, key: &str, opening: bool) -> Result<SessionLocator, String> {
     self.check_session_scope(key)?;
     let locator = decode_session_key(key)?;
-    if !self.relay.external_catalog_covers(locator.provider) {
-      let session = tokn_session_service::index::admitted_session(&self.session_index, &locator)?
-        .ok_or_else(|| "Session is not in this machine's catalog".to_string())?;
-      let header = indexed_session_header(&session)?;
-      if header.path != locator.source_path || header.id != locator.session_id {
-        return Err("Session is not in this machine's catalog".into());
-      }
-      if opening && !session.attention_baselined {
-        self.index_priorities.selected(locator.clone());
-      }
-      return Ok(locator);
+    let session = tokn_session_service::index::admitted_session(&self.session_index, &locator)?
+      .ok_or_else(|| "Session is not in this machine's catalog".to_string())?;
+    let header = indexed_session_header(&session)?;
+    if header.path != locator.source_path || header.id != locator.session_id {
+      return Err("Session is not in this machine's catalog".into());
     }
-    let inventory = self
-      .indexed_session_inventory(locator.provider)?
-      .ok_or("Session catalog is not ready")?;
-    if inventory
-      .headers
-      .iter()
-      .any(|header| locator_for_header(locator.provider, header) == locator)
-    {
-      Ok(locator)
-    } else {
-      Err("Session is not in this machine's catalog".into())
+    if opening && !session.attention_baselined {
+      self.index_priorities.selected(locator.clone());
     }
+    Ok(locator)
   }
 
   /// Returns one provider's complete committed catalog from the durable index.
   /// A missing sentinel is an ordinary cold-start state, not permission to
   /// synchronously inspect provider storage on an IPC request.
   fn indexed_session_inventory(&self, provider: ViewerProvider) -> Result<Option<SessionHeaderInventory>, String> {
-    if self.relay.external_catalog_covers(provider) {
-      return Ok(self.relay.has_catalog().then(|| {
-        self.scope_inventory(
-          provider,
-          SessionHeaderInventory {
-            headers: self.relay.headers(provider),
-            ..Default::default()
-          },
-        )
-      }));
-    }
     let catalog = self
       .session_index
       .source_state(&index_catalog_source_key(provider))
@@ -1658,30 +1630,6 @@ impl ViewerService {
   /// header APIs, so the first viewer screen remains fast and deterministic
   /// even while a provider catalog is still pending.
   fn indexed_session_inventories(&self, providers: &[ViewerProvider]) -> Result<IndexedSessionInventories, String> {
-    if providers
-      .iter()
-      .any(|provider| self.relay.external_catalog_covers(*provider))
-    {
-      let local: Vec<_> = providers
-        .iter()
-        .copied()
-        .filter(|p| !self.relay.external_catalog_covers(*p))
-        .collect();
-      let mut result = self.indexed_session_inventories(&local)?;
-      for provider in providers
-        .iter()
-        .copied()
-        .filter(|p| self.relay.external_catalog_covers(*p))
-      {
-        match self.indexed_session_inventory(provider)? {
-          Some(inventory) => {
-            result.by_provider.insert(provider, inventory);
-          }
-          None => result.pending_providers.push(provider),
-        }
-      }
-      return Ok(result);
-    }
     let mut by_provider = HashMap::new();
     let mut pending_providers = Vec::new();
     for &provider in providers {
@@ -1746,17 +1694,11 @@ impl ViewerService {
   }
 
   fn index_error_for(&self, provider: ViewerProvider) -> Option<String> {
-    if self.relay.external_catalog_covers(provider) {
-      return self.relay.status().error;
-    }
     self.index_errors.lock().ok()?.get(&provider).cloned()
   }
 
   fn attention_revision_for_locator(&self, locator: &SessionLocator) -> Option<String> {
     if self.session_scope.is_some() {
-      return None;
-    }
-    if self.relay.external_catalog_covers(locator.provider) {
       return None;
     }
     let catalog_key = index_catalog_source_key(locator.provider);
@@ -1926,10 +1868,6 @@ impl ViewerService {
     let mut unavailable = HashSet::new();
     let providers = ordered_providers(providers);
     for provider in providers.iter().copied() {
-      if self.relay.external_catalog_covers(provider) {
-        self.finish_catalog_provider(provider, false, true);
-        continue;
-      }
       self.set_catalog_active_provider(provider);
       match self.refresh_provider_catalog(provider) {
         Ok(provider_refresh) => {
@@ -2339,7 +2277,7 @@ impl ViewerService {
       let source_headers = canonical_session_headers(source_headers);
       let source_changed = previous.map(|state| state.cursor.as_str()) != Some(cursor.as_str());
       if provider_ready && previous.is_some() && source_changed {
-        self.relay.changed_source(provider, source_path);
+        self.reader.changed_source(provider, source_path);
       }
       let sessions = source_headers
         .iter()
@@ -2603,9 +2541,6 @@ impl ViewerService {
     provider: ViewerProvider,
     paths: &BTreeSet<PathBuf>,
   ) -> Result<ProviderIndexRefresh, String> {
-    if self.relay.external_catalog_covers(provider) {
-      return Ok(ProviderIndexRefresh::default());
-    }
     if !matches!(provider, ViewerProvider::Codex | ViewerProvider::Pi) {
       return Ok(ProviderIndexRefresh {
         retry_catalog_soon: true,
@@ -2709,7 +2644,7 @@ impl ViewerService {
           continue;
         }
       };
-      // Native watching and Relay can report the same append independently.
+      // Native watching and Reader can report the same append independently.
       // Once that revision is staged, its pending body state is already owned
       // by the body queue; a duplicate hint needs neither a header read nor a
       // catalog replacement.
@@ -2867,7 +2802,7 @@ impl ViewerService {
   ) -> Result<IndexRefresh, String> {
     for (provider, paths) in &changed_paths {
       for path in paths {
-        self.relay.changed_source(*provider, path);
+        self.reader.changed_source(*provider, path);
       }
     }
     let providers = ViewerProvider::ALL
@@ -2953,7 +2888,7 @@ impl ViewerService {
     let provider_for = |key: &SourceKey| {
       ViewerProvider::ALL
         .into_iter()
-        .find(|&p| p.as_str() == key.provider && !unavailable.contains(&p) && !self.relay.external_catalog_covers(p))
+        .find(|&p| p.as_str() == key.provider && !unavailable.contains(&p))
     };
     loop {
       let rows = self
@@ -3279,7 +3214,7 @@ impl ViewerService {
     if key.starts_with("window.v1.")
       && let Some((_, position)) = key.rsplit_once('.')
       && let Ok(index) = usize::from_str_radix(position, 16)
-      && let Some(reading) = self.relay.reading_at(locator, index)
+      && let Some(reading) = self.reader.reading_at(locator, index)
     {
       // As for the tail, the caller validates the full generation and item
       // type before using this absolute position.
@@ -3290,8 +3225,8 @@ impl ViewerService {
 
   fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     self.check_session_scope(&encode_session_key(locator)?)?;
-    if self.relay.covers(locator.provider) {
-      return self.relay.load(locator);
+    if self.reader.configured() {
+      return self.reader.load(locator);
     }
     #[cfg(test)]
     return self.fixture_window(locator);
@@ -5604,21 +5539,7 @@ mod tests {
   /// Install a verified row without scanning the developer's provider roots.
   fn indexed_reader(locator: &SessionLocator) -> ViewerService {
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
-    let key = index_session_key(locator).unwrap();
-    let source = key.source_key();
-    for (key, rows) in [
-      (
-        source,
-        vec![SessionMetadata::new(key, locator.source_path.to_str().unwrap())],
-      ),
-      (index_catalog_source_key(locator.provider), Vec::new()),
-    ] {
-      service
-        .session_index
-        .replace_source(SourceReplacement::baseline(SourceState::new(key, "one", 0), rows))
-        .unwrap();
-    }
-    service.relay.configure(Default::default()).unwrap();
+    service.reader.configure_fixture(locator, false);
     service
   }
 
@@ -11038,7 +10959,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn automatic_listing_and_snapshots_use_durable_index_even_when_feed_fails() {
+  async fn listing_and_snapshots_use_durable_index_even_when_reader_fails() {
     let repository = indexing_repository(Vec::new());
     let service = service_with_indexed_headers(
       repository.clone(),
@@ -11047,25 +10968,21 @@ mod tests {
         vec![session_header("indexed", None, "/project", "2026-09-01T00:00:00Z")],
       )],
     );
-    service.relay.configure(crate::relay::RelaySettings::default()).unwrap();
-    service.relay.configuration_failed("fixture feed unavailable".into());
-    assert!(service.relay.covers(ViewerProvider::Codex));
+    service
+      .reader
+      .configure(crate::reader::ReaderSettings::default())
+      .unwrap();
+    service.reader.configuration_failed("fixture reader unavailable".into());
+    assert!(service.reader.configured());
     let inventory = service
       .indexed_session_inventory(ViewerProvider::Codex)
       .unwrap()
       .unwrap();
     assert_eq!(inventory.headers[0].id, "indexed");
     assert!(service.index_error_for(ViewerProvider::Codex).is_none());
-    // Stop the scheduled child before yielding; this test needs only its mode.
-    service
-      .relay
-      .configure(crate::relay::RelaySettings {
-        mode: crate::relay::RelayMode::Automatic,
-        ..Default::default()
-      })
-      .unwrap();
+    service.reader.shutdown().await;
     let snapshots = tokn_session_service::server::HistoryServer::from_index(
-      tokn_session_source::FeedConfig::new(Vec::new()),
+      tokn_session_source::SourceConfig::new(Vec::new()),
       service.session_index.clone(),
       None,
     )
@@ -11167,66 +11084,11 @@ mod tests {
     drop(second);
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn external_handshake_resumes_only_the_remaining_local_providers() {
-    use tokn_session_source::{FeedConfig, ProviderRoot};
-    let root = tempfile::tempdir().unwrap();
-    let config = FeedConfig::new(vec![ProviderRoot::new(ViewerProvider::Pi, root.path().into())]);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let repository = indexing_repository(Vec::new());
-    let service = ViewerService::new(repository.clone());
-    service
-      .relay
-      .configure(crate::relay::RelaySettings {
-        endpoint,
-        mode: crate::relay::RelayMode::External,
-        ..Default::default()
-      })
-      .unwrap();
-    assert!(!service.relay.needs_local_index());
-    let runtime = crate::runtime::ViewerRuntime::start(service.clone());
-    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-      loop {
-        if repository
-          .header_calls_by_provider
-          .lock()
-          .unwrap()
-          .contains_key(&ViewerProvider::Codex)
-        {
-          break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-      }
-    })
-    .await
-    .expect("a partial handshake must wake local discovery");
-    assert!(service.relay.external_catalog_covers(ViewerProvider::Pi));
-    assert!(
-      !repository
-        .header_calls_by_provider
-        .lock()
-        .unwrap()
-        .contains_key(&ViewerProvider::Pi)
-    );
-    drop(runtime);
-    service.relay.shutdown().await;
-    server.abort();
-  }
-
   #[tokio::test]
-  async fn relay_covered_provider_never_falls_back_to_the_repository() {
+  async fn indexed_reader_never_falls_back_to_the_repository() {
     let loads = Arc::new(AtomicUsize::new(0));
     let service = ViewerService::new(Arc::new(CountingRepository { loads: loads.clone() }));
-    service
-      .relay
-      .configure(crate::relay::RelaySettings {
-        endpoint: "tcp://127.0.0.1:1".into(),
-        mode: crate::relay::RelayMode::External,
-        ..Default::default()
-      })
-      .unwrap();
+    service.reader.configure(Default::default()).unwrap();
     let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Codex,
@@ -11248,14 +11110,7 @@ mod tests {
         .iter()
         .all(|job| job.provider != ViewerProvider::Codex)
     );
-    service
-      .relay
-      .configure(crate::relay::RelaySettings {
-        endpoint: "tcp://127.0.0.1:1".into(),
-        mode: crate::relay::RelayMode::Automatic,
-        ..Default::default()
-      })
-      .unwrap();
+    service.reader.shutdown().await;
   }
 
   #[test]

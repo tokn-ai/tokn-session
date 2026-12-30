@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokn_session_storage::{SessionPaths, runtime_control::RuntimeControlOwner};
 use tokn_viewer_api::{HostedEndpoint, ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
-use tokn_viewer_core::{ViewerService, relay_settings, runtime::ViewerRuntime};
+use tokn_viewer_core::{ViewerService, reader_settings, runtime::ViewerRuntime};
 
 fn random_secret() -> Result<String, String> {
   let mut secret = [0; 32];
@@ -90,14 +90,14 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   let hosted_token = random_secret()?;
   let (service, settings) = tokio::task::spawn_blocking(move || {
     let service = ViewerService::native_daemon(paths.index_path(), review::reviewer(&paths, desktop_binary))?;
-    let settings = relay_settings::native_path(&paths).and_then(|path| relay_settings::load(&path));
+    let settings = reader_settings::load(&reader_settings::native_path(&paths));
     Ok::<_, String>((service, settings))
   })
   .await
   .map_err(|error| error.to_string())??;
   let registration = owner.publish(private_port, token.clone())?;
-  if let Err(error) = settings.and_then(|settings| service.relay.configure(settings)) {
-    service.relay.configuration_failed(error);
+  if let Err(error) = settings.and_then(|settings| service.reader.configure(settings)) {
+    service.reader.configuration_failed(error);
   }
   let shutdown = CancellationToken::new();
   let workers = ViewerRuntime::start(service.clone());
@@ -133,7 +133,7 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   shutdown.cancel();
   drop(workers);
   service.shutdown_managed_sessions().await;
-  service.relay.shutdown().await;
+  service.reader.shutdown().await;
   drop(ssh);
   drop(registration);
   result.map(|_| ())

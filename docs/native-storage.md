@@ -17,7 +17,7 @@ The desktop, CLI, and native services share one default root:
   viewer/
     preferences.json
     machines.json
-    relay.json
+    reader.json
     rpc-runtimes.json
     rpc-leases/
     session-controls.json
@@ -56,8 +56,8 @@ writes by another window, even when both writes contain identical values.
 Independent dev/installed processes read the shared files at startup; this change
 does not watch preference files for live updates between those processes.
 
-Reader configuration imports the old Tauri `relay.json` when the native file is
-missing. Existing desktop client identities stay usable at the old Tauri
+Reader settings default to native inspection off when `reader.json` is missing.
+Existing desktop client identities stay usable at the old Tauri
 `hub-client` directory until offline migration relocates their complete saved
 identity/pins bundle and preserves compatibility paths. Legacy client fallback
 opens an existing identity only; it never creates replacement keys.

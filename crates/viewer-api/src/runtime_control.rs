@@ -162,7 +162,7 @@ mod tests {
       "get_hosted_endpoint",
       "get_tool_inventory",
       "stop_daemon",
-      "configure_relay",
+      "configure_reader",
       "register_project",
     ] {
       assert_eq!(

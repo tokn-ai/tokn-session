@@ -575,20 +575,20 @@ async fn live_session_list_publication_follows_commits_and_directory_switches() 
 
   record.title = Some("directory changed".to_owned());
   replace(&service, &record, true);
-  crate::runtime::publish_relay_change(
+  crate::runtime::publish_history_change(
     service.clone(),
     &events,
-    crate::relay::RelayChange {
+    crate::reader::HistoryChange {
       session_key: Some(open.sessions[0].session.session_key.clone()),
       reset: false,
     },
   )
   .await;
   service.publish_session_lists(|_| panic!("a timeline-only update queried the directory"));
-  crate::runtime::publish_relay_change(
+  crate::runtime::publish_history_change(
     service.clone(),
     &events,
-    crate::relay::RelayChange {
+    crate::reader::HistoryChange {
       session_key: None,
       reset: false,
     },

@@ -80,7 +80,7 @@ pub enum Frame {
     record: Box<SourceRecord>,
   },
   /// The embedded Viewer already verified the page's common session identity.
-  /// It can move compact records without individual Relay envelopes.
+  /// It can move compact records without individual snapshot envelopes.
   #[serde(skip)]
   DisplayBatch {
     rows: Vec<(tokn_session_core::NormalizedRecord, usize)>,
@@ -108,11 +108,11 @@ fn compact_rows_never_cross_the_socket() {
 pub fn local_endpoint(endpoint: &str) -> Result<SocketAddr, String> {
   let address: SocketAddr = endpoint
     .strip_prefix("tcp://")
-    .ok_or("Relay endpoint must use tcp:// with a numeric loopback address")?
+    .ok_or("Snapshot endpoint must use tcp:// with a numeric loopback address")?
     .parse()
-    .map_err(|_| "Invalid Relay endpoint; use tcp://127.0.0.1:5557")?;
+    .map_err(|_| "Invalid snapshot endpoint; use tcp://127.0.0.1:5557")?;
   if !address.ip().is_loopback() {
-    return Err("Relay snapshot service only permits loopback addresses".into());
+    return Err("Snapshot service only permits loopback addresses".into());
   }
   Ok(address)
 }
@@ -126,19 +126,19 @@ pub(crate) async fn read_sized_frame<T: serde::de::DeserializeOwned>(
 ) -> Result<(T, usize), String> {
   let length = reader.read_u32().await.map_err(|err| err.to_string())? as usize;
   if length == 0 || length > MAX_FRAME_BYTES {
-    return Err("Relay frame exceeds the protocol size limit".into());
+    return Err("Snapshot frame exceeds the protocol size limit".into());
   }
   let mut bytes = vec![0; length];
   reader.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
   serde_json::from_slice(&bytes)
     .map(|frame| (frame, length))
-    .map_err(|err| format!("Invalid Relay frame: {err}"))
+    .map_err(|err| format!("Invalid snapshot frame: {err}"))
 }
 
 pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<(), String> {
   let bytes = serde_json::to_vec(value).map_err(|err| err.to_string())?;
   if bytes.len() > MAX_FRAME_BYTES {
-    return Err("Relay record exceeds the protocol size limit".into());
+    return Err("Snapshot record exceeds the protocol size limit".into());
   }
   writer
     .write_u32(bytes.len() as u32)

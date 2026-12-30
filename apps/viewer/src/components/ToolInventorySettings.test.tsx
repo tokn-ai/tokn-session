@@ -25,7 +25,7 @@ function inventory(copies: ToolCopy[], install_changes_default = false): ToolInv
 it("orders tools by purpose, identifies the default copy and lists read-only MCP servers with common tools", async () => {
   const snapshot = inventory([managed, bundled, external]);
   snapshot.tools.push({ id: "agent", name: "Agent CLI", group: "agents", installable: true, copies: [external] });
-  snapshot.tools.push({ id: "relay", name: "Tokn Relay", group: "tokn", installable: false, copies: [] });
+  snapshot.tools.push({ id: "tokn_session", name: "Tokn Session", group: "tokn", installable: false, copies: [] });
   snapshot.tools.push({ id: "unavailable", name: "Other utility", group: "common", installable: false, copies: [] });
   snapshot.tools.push({ id: "formatter", name: "Formatter", group: "common", installable: false, copies: [{ ...external, path: "/opt/tools/format", selected: false }] });
   snapshot.endpoints = [{ name: "Docs server", url: "https://tools.example.test/mcp" }];
@@ -33,7 +33,7 @@ it("orders tools by purpose, identifies the default copy and lists read-only MCP
   render(<ToolInventorySettings active />);
   const common = within(await screen.findByRole("region", { name: "Common tools" }));
   expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual(["Tokn", "Agents", "Common tools"]);
-  expect(within(screen.getByRole("region", { name: "Tokn" })).getByRole("article", { name: "Tokn Relay" })).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "Tokn" })).getByRole("article", { name: "Tokn Session" })).toBeVisible();
   expect(within(screen.getByRole("region", { name: "Agents" })).getByRole("article", { name: "Agent CLI" })).toBeVisible();
   const tool = within(common.getByRole("article", { name: "Search" }));
   const toggle = tool.getByRole("button", { name: "Search" });

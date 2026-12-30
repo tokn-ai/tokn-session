@@ -150,10 +150,9 @@ must never identify cached content. Inspector/native requests remain tied to
 the same displayed snapshot. Malformed or interrupted updates cannot replace
 the last committed window.
 
-## Modes and limits
+## Reading and limits
 
-Automatic mode uses the embedded service. External mode uses protocol 4
-for the providers advertised by the selected endpoint. Both use `follow`
+The Viewer uses the host's embedded session service. It uses `follow`
 for the live edge and `read_window` for history. The active follower owns
 the source generation. Browsing an earlier range never changes its scope.
 An explicit CLI report can scan the full history independently.
@@ -200,7 +199,7 @@ preceding revision. Readers commit a complete batch of replacements and
 appends atomically. The source journal keeps at most 128 compatible edits
 and 4 MiB in its overlay. The shared index budget accounts for the encoded
 edits until the last reader drops them. Structural changes rebuild the journal.
-See [source delivery](relay.md#local-snapshotfollow-service).
+See [source delivery](session-snapshots.md).
 
 Initial reads and some source rewrites may transiently normalize the entire
 selected source. Codex/Pi normalizers keep

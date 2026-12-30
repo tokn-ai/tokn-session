@@ -309,7 +309,7 @@ fn missing_root_is_empty_and_prefixes_must_be_unambiguous() {
 }
 
 #[test]
-fn relay_batches_match_history_and_retain_packed_native_in_compressed_logs() {
+fn source_batches_match_history_and_retain_packed_native_in_compressed_logs() {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join("session.jsonl.zstd");
   let midpoint = FIXTURE.find("{\"type\":\"tool/result\"").unwrap();

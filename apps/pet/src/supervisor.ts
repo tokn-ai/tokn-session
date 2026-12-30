@@ -1,12 +1,12 @@
-import type { RelayEvent } from "@tokn/discord-pet/protocol";
-import { followRelay, type RelayOptions } from "@tokn/discord-pet/relay";
+import type { PetEvent } from "@tokn/pet-client/protocol";
+import { PetClient, withShutdown, type ClientOptions } from "@tokn/pet-client";
 
 import type { PetConfig } from "./config";
 import { RuleEngine } from "./rules";
 import { WorkerRuntime } from "./runtime";
 import { createWorker } from "./workers";
 
-export interface SupervisorOptions extends Omit<RelayOptions, "signal"> {
+export interface SupervisorOptions extends ClientOptions {
   queue_capacity?: number;
 }
 
@@ -20,11 +20,16 @@ export async function runSupervisor(
   config: PetConfig,
   options: SupervisorOptions
 ): Promise<void> {
-  const abort = new AbortController();
+  return withShutdown((shutdown) => supervise(config, options, shutdown));
+}
+
+async function supervise(config: PetConfig, options: SupervisorOptions, abort: AbortController) {
+  const sessions = new PetClient(options);
+
   const rules = new RuleEngine(config.rules);
   const workers = new Map<string, NamedRuntime>();
   for (const [name, workerConfig] of Object.entries(config.workers)) {
-    const created = await createWorker(name, workerConfig, () => abort.abort());
+    const created = await createWorker(name, workerConfig, () => abort.abort(), sessions.submit);
     workers.set(name, {
       name,
       type: created.type,
@@ -50,23 +55,14 @@ export async function runSupervisor(
       await worker.runtime.start();
       started.push(worker);
     }
-    await followRelay({
-      stdin: options.stdin,
-      ...(options.relay_bin === undefined
-        ? {}
-        : { relay_bin: options.relay_bin }),
-      ...(options.codex_dir === undefined
-        ? {}
-        : { codex_dir: options.codex_dir }),
-      ...(options.pi_dir === undefined
-        ? {}
-        : { pi_dir: options.pi_dir }),
-      diagnostics: ordered.some((worker) => worker.type === "terminal")
-        ? "discard"
-        : "inherit",
+    const terminal = ordered.some((worker) => worker.type === "terminal");
+    await sessions.follow((event) => routeEvent(event, rules, workers), {
+      interactive: terminal,
+      diagnostics: terminal ? "ignore" : "inherit",
+      on_status: (connected) => {
+        for (const worker of started) worker.runtime.connectionChanged(connected);
+      },
       signal: abort.signal
-    }, async (event) => {
-      await routeEvent(event, rules, workers);
     });
   } finally {
     abort.abort();
@@ -77,7 +73,7 @@ export async function runSupervisor(
 }
 
 async function routeEvent(
-  event: RelayEvent,
+  event: PetEvent,
   rules: RuleEngine,
   workers: Map<string, NamedRuntime>
 ): Promise<void> {

@@ -24,7 +24,7 @@ export function RemoteConnection({ name, state, hub_url, method, encrypted = fal
   const label = state === "connected" ? "Connected" : state === "reconnecting" ? "Reconnecting" : "Connecting";
   const path_label = method === "ssh" ? "SSH" : transport?.kind === "direct" ? "Direct" : transport?.kind === "relay" ? "Relayed" : undefined;
   return (
-    <div className="relay-connection">
+    <div className="connection-menu">
       <button
         aria-controls={id}
         aria-expanded={is_open}

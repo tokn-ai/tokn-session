@@ -54,7 +54,6 @@ macro_rules! tool_catalog {
 
 tool_catalog! {
   ToknSession => (Tokn, "tokn-session", "Tokn Session", "tokn-session", None),
-  ToknRelay => (Tokn, "tokn-session-relay", "Tokn Session Relay", "tokn-session-relay", None),
   Codex => (Agents, "codex", "Codex", "codex", Some(tokn_codex_adapter::executable::EXECUTABLE_OVERRIDE)),
   OpenCode => (Agents, "opencode", "OpenCode", "opencode", Some("TOKN_SESSION_OPENCODE_EXECUTABLE")),
   Pi => (Agents, "pi", "Pi", "pi", Some("TOKN_SESSION_PI_EXECUTABLE")),

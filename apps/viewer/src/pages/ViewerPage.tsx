@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Conversation } from "../components/Conversation";
 import { SessionInbox } from "../components/SessionInbox";
 import { providerLabel } from "../lib/state";
-import { RelayConnection } from "../components/RelayConnection";
+import { ReaderConnection } from "../components/ReaderConnection";
 import { Inspector } from "../components/Inspector";
 import { SessionDrawer } from "../components/SessionDrawer";
 import { Sidebar } from "../components/Sidebar";
@@ -307,7 +307,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
         on_background_updates_scope_change={viewer.setBackgroundUpdatesScope}
         on_background_updates_level_change={viewer.setBackgroundUpdatesLevel}
         on_conversation_update_level_change={viewer.setConversationUpdateLevel}
-        connection={remote ? connection : <RelayConnection on_open_machines={on_open_machines} />}
+        connection={remote ? connection : <ReaderConnection on_open_machines={on_open_machines} />}
         error={viewer.sessionIndexProgressError}
         is_loading={viewer.sessionIndexProgressLoading}
         is_retrying={viewer.sessionIndexRetrying}
