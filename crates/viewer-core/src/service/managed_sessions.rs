@@ -812,6 +812,15 @@ for line in sys.stdin:
     }
     let prompts = std::fs::read_to_string(Path::new(&project.folder_path).join("prompts.jsonl")).unwrap();
     assert_eq!(prompts.lines().count(), 2, "a retried follow-up must be delivered once");
+    let worker = service.sessions.managed.active_instance(&key).unwrap();
+    let error = service
+      .sessions
+      .managed
+      .stop_instance(&key, "old-worker")
+      .await
+      .unwrap_err();
+    assert!(!error.may_have_been_sent);
+    assert_eq!(service.sessions.managed.active_instance(&key), Some(worker));
     service.stop_managed_session(identity.clone()).await.unwrap();
     assert_eq!(
       service

@@ -33,7 +33,7 @@ function send() { fireEvent.click(screen.getByRole("button", { name: "Send" }));
 async function ready() { await waitFor(() => expect(textbox()).toBeEnabled()); }
 
 function control(revision: string, blocked = false): SessionControlController {
-  return { owner: "one", provider: "codex", status: { session_key: SESSION.session_key, provider: "codex", transport: "rpc", can_select: true, can_cancel: true,
+  return { owner: "one", provider: "codex", status: { session_key: SESSION.session_key, provider: "codex", transport: "rpc", can_select: true, cancel_target: { type: "rpc", runtime_id: "runtime", instance_id: "instance" },
     available: true, message: "", runtime_id: "runtime", instance_id: "instance" }, checking: false, changing: blocked,
     stopping: false, error: null, notice: null, revision, binding_key: null, enabled: true, blocked,
     choose: vi.fn(), cancel: vi.fn(), refresh: vi.fn() };

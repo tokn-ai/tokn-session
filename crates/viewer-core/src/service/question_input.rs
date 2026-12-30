@@ -2,11 +2,11 @@
 //! never authorize delivery; current pending IDs and owning input target do.
 use super::*;
 use crate::input::{self, InputTarget};
-use crate::model::{
+use tokn_session_core::QuestionRequestEvent;
+use tokn_session_service::interaction::{
   InputDeliveryStatus, SessionQuestionStatus, SessionQuestionStatusRequest, SubmitSessionInputRequest,
   SubmitSessionInputResponse, SubmitSessionQuestionAnswersRequest,
 };
-use tokn_session_core::QuestionRequestEvent;
 
 const MAX_CLAIMS: usize = 1024;
 
@@ -140,7 +140,7 @@ impl ViewerService {
     &self,
     request: SessionQuestionStatusRequest,
   ) -> Result<SessionQuestionStatus, String> {
-    if let Some(status) = self.rpc_question_status(&request).await? {
+    if let Some(status) = self.session_service().question_status(&request).await? {
       return Ok(status);
     }
     let service = self.clone();
@@ -148,6 +148,7 @@ impl ViewerService {
       .await
       .map_err(|_| "Could not check questions")?;
     let unavailable = |message| SessionQuestionStatus {
+      target: None,
       secret_question_ids: Vec::new(),
       available: false,
       message,
@@ -181,6 +182,7 @@ impl ViewerService {
     }
     match input::status(&pending.target).await {
       Ok(_) => Ok(SessionQuestionStatus {
+        target: None,
         secret_question_ids: Vec::new(),
         available: true,
         message: "Choose an option or write an answer.".into(),
@@ -195,7 +197,7 @@ impl ViewerService {
     &self,
     request: SubmitSessionQuestionAnswersRequest,
   ) -> Result<SubmitSessionInputResponse, String> {
-    if let Some(response) = self.submit_rpc_question(&request).await? {
+    if let Some(response) = self.session_service().answer_question(&request).await? {
       return Ok(response);
     }
     let attempt = request.request_id.clone();
@@ -243,7 +245,7 @@ impl ViewerService {
       return Ok(
         self
           .input_broker
-          .control_receipt(&target, &message)
+          .control_receipt(&target.identity(), &message)
           .unwrap_or(SubmitSessionInputResponse {
             model_result: None,
             request_id: attempt,
@@ -260,7 +262,7 @@ impl ViewerService {
     let delivery_text = message.text.clone();
     let result = self
       .input_broker
-      .submit_control(&target, message, async move {
+      .submit_control(&target.identity(), message, async move {
         let result = match service.control_target(delivery_key).await {
           Ok(verified) => {
             service
@@ -344,7 +346,7 @@ fn answer_message(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::SessionQuestionAnswer;
+  use tokn_session_service::interaction::SessionQuestionAnswer;
 
   fn question() -> QuestionRequestEvent {
     serde_json::from_value(json!({ "provider":"codex", "session_id":"s", "request_id":"call", "turn_id":"turn", "is_blocking":false, "phase":"finished", "text":null,
@@ -352,6 +354,7 @@ mod tests {
   }
   fn request(answer: SessionQuestionAnswer) -> SubmitSessionQuestionAnswersRequest {
     SubmitSessionQuestionAnswersRequest {
+      target: None,
       session_key: "s".into(),
       question_request_id: "call".into(),
       request_id: uuid::Uuid::new_v4().to_string(),

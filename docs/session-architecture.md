@@ -1,0 +1,111 @@
+# Tokn as a client of a shared agent daemon
+
+A developer can start a conversation in the Codex CLI, open it in Tokn,
+read earlier turns and send a follow-up. Either client can start a turn.
+Closing Tokn leaves the shared daemon and its other clients running.
+
+The **provider daemon** runs the agent. The **Tokn daemon** serves the Viewer,
+SDK and CLI. The **provider adapter** owns Tokn's native connection and
+understands its protocol. The host can also ask an adapter to launch a
+private process. Reading and acting on a conversation use the same session
+key regardless of how that process started.
+
+```mermaid
+flowchart LR
+  Other["Provider CLI / IDE"] <--> Agent["Provider daemon"]
+  Agent --> Disk["Files / SQLite"]
+  Agent <-->|native protocol| Adapter
+  subgraph Host["Tokn host"]
+    Adapter["Provider adapter"]
+    Source["session-source"]
+    Service["session-service"]
+    Engine["session-engine"]
+    Runtime["interaction-core"]
+    Adapter -->|read-only handle| Source
+    Source -->|records and checkpoints| Service
+    Service -->|observed changes| Engine
+    Engine -->|items, activity, questions| Service
+    Service <-->|verified actions and receipts| Runtime
+    Runtime <-->|commands and callbacks| Adapter
+  end
+  Disk --> Source
+  Clients["Viewer / SDK / CLI"] <-->|read, follow, act| Service
+```
+
+The arrows describe data flow. The host supplies policy, configuration and
+drivers. A standalone CLI can embed the reading path with just local storage.
+Run `bash scripts/check-session-boundaries.sh` to check the transitive Rust
+dependencies of the source, engine and service.
+
+## Responsibilities
+
+| Component | Owns | What crosses the boundary |
+| --- | --- | --- |
+| [Adapter](../crates/codex-adapter/src/app_server/history.rs) | Native connection, negotiation, correlation and bounded notification replay | A passive history handle and separately authorized commands |
+| [Source](../crates/session-source/README.md) | Discovery, physical cursors, watches, replay and normalization | Ordered records, changes, opaque boundaries and reset signals |
+| [Engine](../crates/session-engine/README.md) | Deterministic transactions, logical items, turn and tool dependencies, activity, questions and transient output | Immutable revisions and derived state. No provider calls, storage or input dispatch |
+| [Service](../crates/session-service/README.md) | Session access, journals, generations, windows, inspection, subscriptions, explicit actions and receipt lookup | A committed view or the result of a requested operation |
+| [Interaction core](../crates/interaction-core/src/session_supervisor.rs) | Runtime lifecycle, verified bindings, native ownership, callback routing, admission and bounded receipts | Capabilities, exact targets and delivery outcomes |
+| [Host](../crates/viewer-core/src/service/session_host.rs) | Caller permissions, catalog verification, local resources, runtime configuration, index scheduling and presentation | Verified handles, a projector and the requested driver operations |
+
+## One session, independent capabilities
+
+The SDK's `Session` sends the same conversation key to the host's
+[`SessionService`](../crates/session-service/src/service.rs) for reads and
+actions. A host can install publication, interaction, or both.
+Listing, opening, paging, exporting and following do
+not launch an agent, resume a thread, claim the writer role or register for
+approvals. A private process, a shared connection and a file with no runtime
+can all provide readable history. A Tokn lease coordinates Tokn processes only.
+
+Consider a provider asking a question. The engine can reconstruct the
+question and any recorded answer offline. Two people reading that revision
+see the same question. The service can offer an answer form to one of them
+and a read-only card to the other, depending on their permissions and the
+current callback. Replaying the revision has no effect on the agent.
+
+**Observation.** The [resolver](../crates/session-service/src/reader.rs)
+returns an existing read handle for the exact provider, native ID and path,
+explicit absence, or an error. Absence selects local storage. A failed read
+cannot publish half a batch. A new stream, a replay gap requiring a new
+baseline, or a switch between storage and the native stream creates a new
+generation. Old bookmarks cannot seek the replacement. A displayed window
+pins its committed records for inspection while the live follower advances.
+The Viewer and SDK report `history_source` as `storage`, `native` or `relay`.
+
+**Interaction.** The [action API](../crates/session-service/src/interaction.rs)
+checks access and resolves a verified target. An explicit Send can activate
+a runtime. Stop, bound steering, bound editing and callback responses require
+the existing target. A recorded question describes what happened. An answer
+requires a current request on the selected transport. For a native answer
+the caller echoes the runtime, instance and callback ID it saw. For Stop it
+echoes the observed cancellation target. Codex verifies the active turn ID
+again at dispatch. Providers without a turn identifier can guard only the
+runtime instance. Changing control alone does not reset the reader.
+
+**Admission.** A request UUID and its content identify a retry. A duplicate
+can return `pending` while the first dispatch is in flight. A definite
+rejection is `not_sent`. Lost acknowledgement can leave the result
+`unknown`. Read the retained receipt before deciding what to do next.
+An accepted message can be queued. Only source observations add it to the
+timeline. Reconnecting a reader never resends input.
+
+## Codex today
+
+Native history requires a verified, already active local binding. Unbound
+threads and externally configured endpoints use saved rollouts. The native
+reader uses app-server notifications and pages older turns through
+`thread/turns/list`. Recovery cannot reproduce every evicted streaming
+fragment. Explicit Relay feeds keep their own source.
+
+Run `bun scripts/test-codex-daemon.ts` on a Unix host with the stock CLI.
+The [shared connection test](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
+checks a turn from a second client, independent stream preferences,
+native tools and continued work after Tokn detaches. The
+[external writer test](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
+opens an active thread before Tokn has a runtime. After a definitive writer
+conflict, eligible plain text can be queued for that exact thread and
+rollout. A retry uses the same receipt and the original subscriber sees
+both turns. The [history test](../crates/interaction-tests/tests/sdk_codex/managed_history.rs)
+follows the same key through native reads, detachment, saved history and
+reconnection, including paging back to earlier turns.

@@ -32,8 +32,9 @@ const session: SessionSummary = {
   title: "Session", preview: null, project: null, cwd: null, updated_at_ms: null, timestamp: null,
   agent_path: null, agent_nickname: null, agent_role: null, child_count: 0, has_unread: false,
 };
+const observedTurn = { type: "rpc", runtime_id: "runtime", instance_id: "instance", execution_id: "turn-a" } as const;
 const status = (overrides: Partial<SessionControlStatus> = {}): SessionControlStatus => ({
-  session_key: "one", provider: "codex", transport: "rpc", can_select: true, can_cancel: true, available: true,
+  session_key: "one", provider: "codex", transport: "rpc", can_select: true, cancel_target: observedTurn, available: true,
   message: "", runtime_id: "runtime", instance_id: "instance", ...overrides,
 });
 function deferred<T>() {
@@ -97,7 +98,7 @@ it("leaves a failed switch unconfirmed without selecting another route or retryi
 });
 
 it("hides transport selection for read-only clients and non-Codex sessions", async () => {
-  vi.mocked(getSessionControl).mockResolvedValue(status({ can_select: false, can_cancel: false, available: false, message: "Viewing only" }));
+  vi.mocked(getSessionControl).mockResolvedValue(status({ can_select: false, cancel_target: undefined, available: false, message: "Viewing only" }));
   const view = render(<Controls />);
   await waitFor(() => expect(screen.queryByLabelText("Session control")).not.toBeInTheDocument());
   view.rerender(<Controls selected={{ ...session, provider: "pi" }} />);
@@ -131,7 +132,7 @@ it("clears live routing proof on disconnect and exposes Stop only for active RPC
   const stop = await screen.findByRole("button", { name: "Stop" });
   fireEvent.click(stop);
   await screen.findByText("Stop requested");
-  expect(cancelSessionTurn).toHaveBeenCalledWith({ session_key: "one", request_id: expect.any(String) }, machine.invoke);
+  expect(cancelSessionTurn).toHaveBeenCalledWith({ session_key: "one", request_id: expect.any(String), target: observedTurn }, machine.invoke);
   act(() => { for (const callback of machine.closed) callback(); });
   expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
   expect(screen.getByRole("combobox")).toBeDisabled();
@@ -139,14 +140,14 @@ it("clears live routing proof on disconnect and exposes Stop only for active RPC
 });
 
 it.each(["dsh", "zcode", "qoder", "grok"] as const)("offers native %s cancellation using the host capability", async (provider) => {
-  vi.mocked(getSessionControl).mockResolvedValue(status({ provider, can_select: false, can_cancel: true }));
+  vi.mocked(getSessionControl).mockResolvedValue(status({ provider, can_select: false, cancel_target: observedTurn }));
   vi.mocked(cancelSessionTurn).mockImplementation(async (request) => ({ request_id: request.request_id, status: "accepted", message: "Stop requested" }));
   render(<Controls selected={{ ...session, provider, is_running: true }} />);
   expect(await screen.findByRole("button", { name: "Stop" })).toBeEnabled();
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Stop" }));
   await screen.findByText("Stop requested");
-  expect(cancelSessionTurn).toHaveBeenCalledWith({ session_key: "one", request_id: expect.any(String) }, machine.invoke);
+  expect(cancelSessionTurn).toHaveBeenCalledWith({ session_key: "one", request_id: expect.any(String), target: observedTurn }, machine.invoke);
 });
 
 it("keeps ZCode composer availability independent of its Stop lookup", async () => {
@@ -217,15 +218,15 @@ it("applies authoritative Qoder completion even when refreshing saved messages f
 });
 
 it("refreshes cancellation after activation and explicit input revisions without polling", async () => {
-  vi.mocked(getSessionControl).mockResolvedValue(status({ can_cancel: false }));
+  vi.mocked(getSessionControl).mockResolvedValue(status({ cancel_target: undefined }));
   const { result, rerender } = renderHook(({ running, revision }) => useSessionControl({ ...session, is_running: running }, revision), {
     initialProps: { running: false, revision: 0 },
   });
-  await waitFor(() => expect(result.current.status?.can_cancel).toBe(false));
+  await waitFor(() => expect(result.current.status?.cancel_target).toBeUndefined());
   await waitFor(() => expect(getSessionControl).toHaveBeenCalledTimes(2));
   vi.mocked(getSessionControl).mockResolvedValue(status());
   rerender({ running: true, revision: 0 });
-  await waitFor(() => expect(result.current.status?.can_cancel).toBe(true));
+  await waitFor(() => expect(result.current.status?.cancel_target).toEqual(observedTurn));
   expect(getSessionControl).toHaveBeenCalledTimes(3);
   rerender({ running: true, revision: 1 });
   await waitFor(() => expect(getSessionControl).toHaveBeenCalledTimes(4));
@@ -267,6 +268,23 @@ it("publishes each completed read and coalesces runtime changes during a slow re
   expect(result.current.status?.is_running).toBe(false);
   expect(completed).toHaveBeenCalledExactlyOnceWith("one");
   expect(getSessionControl).toHaveBeenCalledTimes(4);
+});
+
+it("will not redirect a previous Stop button to another turn on the same runtime", async () => {
+  vi.mocked(getSessionControl).mockResolvedValue(status({ is_running: true }));
+  vi.mocked(cancelSessionTurn).mockImplementation(async request => ({ request_id: request.request_id, status: "accepted", message: "" }));
+  const { result } = renderHook(() => useSessionControl(session));
+  await waitFor(() => expect(getSessionControl).toHaveBeenCalledTimes(2));
+  const oldStop = result.current.cancel;
+  const nextTurn = { ...observedTurn, execution_id: "turn-b" };
+  vi.mocked(getSessionControl).mockResolvedValue(status({ is_running: true, cancel_target: nextTurn }));
+  const changed = [...machine.changes][0];
+  await act(async () => changed());
+  expect(result.current.status?.cancel_target).toEqual(nextTurn);
+  await act(oldStop);
+  expect(cancelSessionTurn).not.toHaveBeenCalled();
+  await act(() => result.current.cancel());
+  expect(cancelSessionTurn).toHaveBeenCalledWith({ session_key: "one", request_id: expect.any(String), target: nextTurn }, machine.invoke);
 });
 
 it("recovers on the next runtime change after a transient read failure without using stale Stop permission", async () => {

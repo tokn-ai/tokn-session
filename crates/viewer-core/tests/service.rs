@@ -522,7 +522,8 @@ fn endpoint_requires_numeric_loopback_tcp() {
 
 #[tokio::test]
 async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
-  use tokn_session_client::{AgentClient, Source};
+  use tokn_session_core::Provider as Source;
+  use tokn_session_source::catalog::SessionCatalog;
   use tokn_session_source::{NewFileReplay, SessionTailer};
   for (provider, source, fixture, id) in [
     (
@@ -534,7 +535,7 @@ async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
     (Provider::Dsh, Source::Dsh, "tests/fixtures/dsh", "dsh-fixture"),
   ] {
     let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(fixture);
-    let header = AgentClient::list_session_headers(source, Some(fixtures.clone()))
+    let header = SessionCatalog::list_session_headers(source, Some(fixtures.clone()))
       .unwrap()
       .into_iter()
       .find(|h| h.id == id)
@@ -606,7 +607,7 @@ async fn embedded_snapshots_recover_history_and_wake_on_live_feed_hints() {
   config.include_native = true;
   // A hint, not the polling fallback, must deliver this update.
   config.poll_interval = Duration::from_secs(60);
-  let service = tokn_session_service::server::Service::new(config).unwrap();
+  let service = tokn_session_service::server::HistoryServer::new(config).unwrap();
   let connection = Connection::Embedded(service.clone());
   let catalog = load_catalog_from(&connection).await.unwrap();
   assert!(catalog.warnings.is_empty());
@@ -645,7 +646,7 @@ async fn embedded_catalog_discovers_codex_active_and_archive_roots_without_body_
     roots.push(ProviderRoot::new(Provider::Codex, path));
   }
   // Explicit unrelated roots deliberately do not borrow the current home's titles.
-  let service = tokn_session_service::server::Service::new(FeedConfig::new(roots)).unwrap();
+  let service = tokn_session_service::server::HistoryServer::new(FeedConfig::new(roots)).unwrap();
   let catalog = load_catalog_from(&Connection::Embedded(service)).await.unwrap();
   assert_eq!(catalog.entries.len(), 2);
   assert!(catalog.entries.iter().any(|entry| entry.header.id == "active-title"));
@@ -655,7 +656,7 @@ async fn embedded_catalog_discovers_codex_active_and_archive_roots_without_body_
 #[tokio::test]
 async fn sqlite_assistant_edits_keep_identity_for_local_and_socket_readers() {
   use tokn_session_service::{
-    server::Service,
+    server::HistoryServer,
     subscription::{Connection, load_catalog_from},
   };
   for provider in [Provider::OpenCode, Provider::ZCode] {
@@ -678,7 +679,7 @@ async fn sqlite_assistant_edits_keep_identity_for_local_and_socket_readers() {
       let mut config = FeedConfig::new(vec![ProviderRoot::new(provider, path)]);
       config.include_native = native;
       config.poll_interval = Duration::from_millis(20);
-      let local = Service::new(config).unwrap();
+      let local = HistoryServer::new(config).unwrap();
       let mut readers = Vec::new();
       for connection in [
         Connection::Tcp(network.endpoint.clone()),

@@ -348,14 +348,14 @@ impl SessionSupervisor {
     })
   }
 
-  pub(crate) async fn pending_rpc(&self, target: &VerifiedSession) -> Result<Vec<PendingInteraction>, String> {
-    let binding = self
-      .runtimes
-      .binding(&target.session_key)
-      .ok_or("No connected RPC session owns this request")?;
+  pub(crate) async fn pending_rpc(
+    &self,
+    target: &VerifiedSession,
+    binding: &RpcSessionBinding,
+  ) -> Result<Vec<PendingInteraction>, String> {
     let reply = self
       .runtimes
-      .execute_binding(&binding, uuid::Uuid::new_v4().to_string(), Command::PendingInteractions)
+      .execute_binding(binding, uuid::Uuid::new_v4().to_string(), Command::PendingInteractions)
       .await;
     match reply {
       Ok(Reply::Interactions(interactions)) => Ok(interactions),
@@ -387,33 +387,6 @@ impl SessionSupervisor {
     }
   }
 
-  pub(crate) async fn respond_rpc(
-    &self,
-    target: &VerifiedSession,
-    request_id: String,
-    interaction_id: String,
-    response: tokn_interaction_core::InteractionResponse,
-  ) -> Result<Admission, DeliveryError> {
-    if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
-      return Err(DeliveryError::not_sent("This session's control transport changed"));
-    }
-    let binding = self
-      .runtimes
-      .binding(&target.session_key)
-      .ok_or_else(|| DeliveryError::not_sent("The live request no longer has an RPC owner"))?;
-    self
-      .respond_rpc_binding(
-        target,
-        &binding,
-        request_id,
-        Command::Respond {
-          interaction_id,
-          response,
-        },
-      )
-      .await
-  }
-
   pub(crate) async fn respond_rpc_binding(
     &self,
     target: &VerifiedSession,
@@ -440,28 +413,26 @@ impl SessionSupervisor {
     }
   }
 
-  pub(crate) async fn cancel(&self, target: &VerifiedSession, request_id: String) -> Result<Admission, DeliveryError> {
-    if self.managed.input_status(&target.session_key).is_some() {
-      self
-        .managed
-        .stop(crate::workspace::ManagedSessionRequest {
-          request_id: None,
-          session_key: Some(target.session_key.clone()),
-        })
-        .await
-        .map_err(DeliveryError::uncertain)?;
-      return Ok(Admission::Accepted);
-    }
+  pub(crate) async fn cancel(
+    &self,
+    target: &VerifiedSession,
+    route: tokn_session_service::interaction::CancelRoute,
+    request_id: String,
+  ) -> Result<Admission, DeliveryError> {
+    use tokn_session_service::interaction::CancelRoute;
     if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
       return Err(DeliveryError::not_sent("Stop this turn in Codex Desktop"));
     }
-    let binding = self
-      .runtimes
-      .binding(&target.session_key)
-      .ok_or_else(|| DeliveryError::not_sent("This session has no connected RPC runtime"))?;
+    let (binding, execution_id) = match route {
+      CancelRoute::Managed { instance_id } => {
+        self.managed.stop_instance(&target.session_key, &instance_id).await?;
+        return Ok(Admission::Accepted);
+      }
+      CancelRoute::Rpc { binding, execution_id } => (binding, execution_id),
+    };
     match self
       .runtimes
-      .execute_binding(&binding, request_id, Command::CancelTurn)
+      .execute_binding(&binding, request_id, Command::CancelTurn { execution_id })
       .await
       .map_err(delivery_error)?
     {

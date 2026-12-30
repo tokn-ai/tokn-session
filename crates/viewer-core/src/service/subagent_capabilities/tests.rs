@@ -250,10 +250,10 @@ async fn opencode_support_accepts_current_nested_sessions_and_reports_legacy_as_
   };
   let status = service.get_session_control(control.clone()).await.unwrap();
   assert_eq!(status.session_key, legacy_key);
-  assert!(!status.available && !status.can_select && !status.can_cancel);
+  assert!(!status.available && !status.can_select && status.cancel_target.is_none());
   assert!(status.message.contains("read-only"));
   assert!(status.instance_id.is_none() && status.runtime_id.is_none());
-  let interactions = crate::interactions::SessionInteractionsRequest {
+  let interactions = tokn_session_service::interaction::SessionInteractionsRequest {
     session_key: legacy_key.clone(),
   };
   let pending = service.list_session_interactions(interactions.clone()).await.unwrap();

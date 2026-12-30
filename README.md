@@ -6,11 +6,14 @@ WorkBuddy and DeepSeek Harness sessions in one inbox. Open a conversation,
 follow the current turn, expand tools and earlier work on demand, or inspect
 the source observations behind a reply.
 
-The [source reader](crates/session-source/README.md) follows provider files
-and databases. The [engine](crates/session-engine/README.md) turns normalized
-records into immutable revisions. The [session service](crates/session-service/README.md)
-shares the same subscriptions and history windows across the Viewer,
-[Rust SDK](crates/sdk/README.md) and [CLI](crates/cli/README.md). Read earlier
+Tokn can join a [shared provider daemon](docs/session-architecture.md).
+Open a conversation started in another client without taking over its
+runtime. The [source](crates/session-source/README.md) reads saved records
+or an existing native stream. The [engine](crates/session-engine/README.md)
+turns observations into immutable revisions. The
+[session service](crates/session-service/README.md) shares history across the
+Viewer, [Rust SDK](crates/sdk/README.md) and [CLI](crates/cli/README.md)
+and handles explicit actions through verified connections. Read earlier
 turns without losing the live edge. Use `show --format jsonl` to export
 individual source observations.
 

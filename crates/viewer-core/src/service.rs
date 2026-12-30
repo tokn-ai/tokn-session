@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
-use tokn_session_client::SessionHeader;
+use tokn_session_core::SessionHeader;
 #[cfg(test)]
 use tokn_session_core::assemble_tool_operations;
 use tokn_session_core::{
@@ -28,7 +28,7 @@ use tokn_session_index::{
   SessionMetadata, SessionProgress, SourceCursorPrecondition, SourceKey, SourceReplacement, SourceState,
 };
 use tokn_session_render::render_event_summary;
-use tokn_session_source::window::{Inspection, SessionWindow, encoded_size};
+use tokn_session_service::reading::{Inspection, SessionWindow, encoded_size};
 
 use crate::model::{
   AcknowledgeSessionAttentionRequest, AcknowledgeSessionAttentionResponse, AgentActivityCardSummary,
@@ -67,13 +67,13 @@ mod model_projection;
 mod notifications;
 mod question_display;
 mod question_input;
-mod rpc_questions;
-pub use bound_input::BoundInputRequest;
 mod rpc_runtimes;
 mod runtimes;
 mod session_app_tools;
 pub use session_app_tools::{RespondSessionAppToolCallRequest, SessionAppToolCalls};
 mod session_control;
+mod session_host;
+pub(crate) use session_host::SessionHost;
 mod session_control_support;
 pub use session_control_support::{SessionControlAvailability, SessionControlRuntime};
 mod session_extensions;
@@ -853,10 +853,8 @@ impl ViewerService {
     )?;
     service.indexer_lock = Some(crate::indexer::IndexerLock::new(index_path)?);
     if owner == crate::runtimes::RuntimeOwnership::Daemon {
-      service.input_broker = crate::input::InputBroker(
-        tokn_interaction_core::admission::InputBroker::with_message_receipt_journal(
-          session_directory.join("input-receipts/receipts.sqlite3"),
-        ),
+      service.input_broker = crate::input::InputBroker::with_message_receipt_journal(
+        session_directory.join("input-receipts/receipts.sqlite3"),
       );
     }
     let _ = service.creation_manager();
@@ -903,7 +901,11 @@ impl ViewerService {
     )?;
     let service = Self {
       runtime_owner: owner,
-      relay: crate::relay::ViewerRelay::with_host(session_index.clone(), owner, Some(sessions.runtimes.codex_lookup())),
+      relay: crate::relay::ViewerRelay::with_host(
+        session_index.clone(),
+        owner,
+        Some(sessions.runtimes.history_resolver()),
+      ),
       indexer_lock: None,
       repository,
       session_index,
@@ -3092,7 +3094,7 @@ impl ViewerService {
     if self.index_cursor(job.provider, &job.locator.source_path)? != job.source.cursor {
       return self.classify_body_source_change(job);
     }
-    let managed = self.sessions.runtimes.managed_codex_source(&job.locator);
+    let managed = self.sessions.runtimes.native_history(&job.locator)?;
     let policy = if managed.is_some() {
       SessionBodyIndexing::Ready
     } else {
@@ -3139,7 +3141,7 @@ impl ViewerService {
     }
     let header = indexed_session_header(existing)?;
     let activity = if let Some(thread) = managed {
-      self.codex_sources.activity(&job.locator, &header, thread)?
+      self.codex_sources.readers.read(&job.locator, &header, thread)?
     } else {
       self.repository.load_activity(&job.locator, &header)?
     };
@@ -3313,7 +3315,7 @@ impl ViewerService {
     }
 
     let revision_before = source_revision(locator);
-    let loaded = Arc::new(SessionWindow::new(self.repository.load_fixture(locator)?.into(), None));
+    let loaded = Arc::new(SessionWindow::detached(self.repository.load_fixture(locator)?.into()));
     if loaded.reference.id != locator.session_id {
       return Err("session key no longer matches its source record".to_string());
     }
@@ -11062,9 +11064,10 @@ mod tests {
         ..Default::default()
       })
       .unwrap();
-    let snapshots = tokn_session_service::server::Service::from_index(
+    let snapshots = tokn_session_service::server::HistoryServer::from_index(
       tokn_session_source::FeedConfig::new(Vec::new()),
       service.session_index.clone(),
+      None,
     )
     .unwrap();
     let catalog = tokn_session_service::subscription::load_catalog_from(

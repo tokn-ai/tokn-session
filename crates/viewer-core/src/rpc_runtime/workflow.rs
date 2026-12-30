@@ -7,18 +7,14 @@ use tokn_interaction_core::runtime::{PreparedSessionMcpApply, SessionMcpApplySta
 
 impl RpcRuntimeManager {
   pub(crate) fn app_tool_binding(&self, key: &str) -> Result<Option<RpcSessionBinding>, InteractionError> {
-    self
-      .0
-      .runtimes
-      .app_tool_binding(key)
-      .map(|binding| binding.map(Into::into))
+    self.0.runtimes.app_tool_binding(key)
   }
 
   pub(crate) async fn pending_app_tool_calls(
     &self,
     binding: &RpcSessionBinding,
   ) -> Result<Vec<AppToolCall>, InteractionError> {
-    self.0.runtimes.pending_app_tool_calls(&binding.into()).await
+    self.0.runtimes.pending_app_tool_calls(binding).await
   }
 
   pub(crate) async fn respond_to_app_tool_call(
@@ -31,7 +27,7 @@ impl RpcRuntimeManager {
     self
       .0
       .runtimes
-      .respond_to_app_tool_call(&binding.into(), call_id, request_id, result)
+      .respond_to_app_tool_call(binding, call_id, request_id, result)
       .await
   }
 
@@ -45,7 +41,7 @@ impl RpcRuntimeManager {
     self
       .0
       .runtimes
-      .app_tool_receipt(&binding.into(), call_id, request_id, result)
+      .app_tool_receipt(binding, call_id, request_id, result)
       .await
   }
   pub(crate) async fn run_zcode_mcp_apply(
@@ -67,7 +63,7 @@ impl RpcRuntimeManager {
     &self,
     binding: &RpcSessionBinding,
   ) -> Result<u64, InteractionError> {
-    self.0.runtimes.inspect_zcode_mcp_activation(&binding.into()).await
+    self.0.runtimes.inspect_zcode_mcp_activation(binding).await
   }
 
   pub(crate) async fn apply_zcode_mcp_configuration(
@@ -79,7 +75,7 @@ impl RpcRuntimeManager {
     self
       .0
       .runtimes
-      .apply_zcode_mcp_configuration(&binding.into(), expected_generation, servers)
+      .apply_zcode_mcp_configuration(binding, expected_generation, servers)
       .await
   }
 
@@ -91,7 +87,7 @@ impl RpcRuntimeManager {
     self
       .0
       .runtimes
-      .with_managed_session(&binding.into(), Provider::ZCode, |handle| {
+      .with_managed_session(binding, Provider::ZCode, |handle| {
         let adapter = factory::zcode_adapter(handle)?;
         if let Some(saved) = saved {
           adapter.publish_session_subagent_configuration(&binding.target, saved.revision, &saved.configuration)
@@ -115,7 +111,6 @@ impl RpcRuntimeManager {
       .runtimes
       .ensure_session(request_id, session_key, provider, native_id, cwd)
       .await
-      .map(Into::into)
   }
 
   pub(crate) async fn ensure_verified_session(
@@ -130,7 +125,6 @@ impl RpcRuntimeManager {
       .runtimes
       .ensure_session_with_plan(request_id, session_key, plan, descriptor)
       .await
-      .map(Into::into)
   }
 
   pub(crate) async fn activate_for_input(
@@ -154,11 +148,7 @@ impl RpcRuntimeManager {
     request_id: String,
     command: Command,
   ) -> Result<Reply, InteractionError> {
-    self
-      .0
-      .runtimes
-      .execute_binding(&binding.into(), request_id, command)
-      .await
+    self.0.runtimes.execute_binding(binding, request_id, command).await
   }
 
   pub(crate) fn binding_snapshot(&self, key: &str) -> Option<RuntimeSnapshot> {
@@ -166,7 +156,7 @@ impl RpcRuntimeManager {
   }
 
   pub(crate) async fn recover_binding_baseline(&self, binding: &RpcSessionBinding) -> Result<(), InteractionError> {
-    self.0.runtimes.recover_binding_baseline(&binding.into()).await
+    self.0.runtimes.recover_binding_baseline(binding).await
   }
 
   pub(crate) async fn recover_suspended_session(
@@ -180,7 +170,6 @@ impl RpcRuntimeManager {
       .runtimes
       .recover_suspended_session(key, provider, native_id)
       .await
-      .map(|binding| binding.map(Into::into))
   }
 
   pub(crate) fn subagent_cancellation_receipt(
@@ -202,11 +191,7 @@ impl RpcRuntimeManager {
     binding: &RpcSessionBinding,
     server_name: &str,
   ) -> Result<CodexMcpServerState, InteractionError> {
-    self
-      .0
-      .runtimes
-      .codex_mcp_server_status(&binding.into(), server_name)
-      .await
+    self.0.runtimes.codex_mcp_server_status(binding, server_name).await
   }
 
   /// The viewer has already verified that this native ID belongs to the

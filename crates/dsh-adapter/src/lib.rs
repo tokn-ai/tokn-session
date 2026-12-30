@@ -503,7 +503,10 @@ impl DshAdapter {
       Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
         "This adapter does not expose live subagent management",
       )),
-      Command::CancelTurn => {
+      Command::CancelTurn { execution_id: Some(_) } => Err(InteractionError::unsupported(
+        "This runtime does not support execution-specific cancellation",
+      )),
+      Command::CancelTurn { execution_id: None } => {
         let session_id = require_session(session_id)?;
         inner.ensure_live()?;
         let result: Value = inner

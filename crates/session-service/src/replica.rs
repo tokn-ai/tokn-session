@@ -1,7 +1,7 @@
 //! Immutable replicas of committed reading windows. Apply each update atomically.
 use crate::{
   delivery::{MessageDeliveryMode, OpenSessionRequest, OrderEdit, SessionResume, UpdateLevel, UpdateScope},
-  model::{EventDetail, HistoryStatus, OutstandingQuestion, TimelineItem},
+  model::{EventDetail, HistorySource, HistoryStatus, OutstandingQuestion, TimelineItem},
 };
 use imbl::{HashMap, Vector};
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,7 @@ pub struct ViewState {
   pub total_events: usize,
   pub next_cursor: Option<String>,
   pub previous_cursor: Option<String>,
+  pub history_source: HistorySource,
   pub history_status: HistoryStatus,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub source_revision: Option<String>,

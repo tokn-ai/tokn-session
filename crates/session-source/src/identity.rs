@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 
 const MAX_SESSION_KEY_BYTES: usize = 64 * 1024;
 

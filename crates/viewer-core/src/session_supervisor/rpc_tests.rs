@@ -60,11 +60,7 @@ async fn send(
   request: SubmitSessionInputRequest,
 ) -> crate::model::SubmitSessionInputResponse {
   let target = target(directory);
-  let identity = InputTarget {
-    provider: target.input.provider,
-    session_id: target.input.session_id.clone(),
-    session_file: target.input.session_file.clone(),
-  };
+  let identity = target.input.identity();
   let supervisor = supervisor.clone();
   let delivery = request.clone();
   broker
@@ -300,7 +296,7 @@ async fn lost_rpc_acknowledgement_stays_unknown_without_replay_or_desktop_fallba
     send(&broker, &supervisor, directory.path(), request).await.status,
     InputDeliveryStatus::Unknown
   );
-  assert!(broker.has_unresolved(&target(directory.path()).input));
+  assert!(broker.has_unresolved(&target(directory.path()).input.identity()));
   assert_eq!(
     peer
       .methods()
@@ -326,23 +322,23 @@ async fn control_receipt_cannot_alias_an_identical_message_request() {
     message.text = "session-control:cancel-turn".into();
     let first = if control_first {
       broker
-        .submit_control(&target, message.clone(), async { Ok(Admission::Accepted) })
+        .submit_control(&target.identity(), message.clone(), async { Ok(Admission::Accepted) })
         .await
     } else {
       broker
-        .submit_custom(&target, message.clone(), async { Ok(Admission::Accepted) })
+        .submit_custom(&target.identity(), message.clone(), async { Ok(Admission::Accepted) })
         .await
     };
     assert_eq!(first.status, InputDeliveryStatus::Accepted);
     let other = if control_first {
       broker
-        .submit_custom(&target, message, async {
+        .submit_custom(&target.identity(), message, async {
           panic!("a control receipt must not authorize a message")
         })
         .await
     } else {
       broker
-        .submit_control(&target, message, async {
+        .submit_control(&target.identity(), message, async {
           panic!("a message receipt must not authorize cancellation")
         })
         .await
@@ -360,11 +356,15 @@ async fn a_control_can_unblock_native_message_admission_without_waiting_for_its_
     let broker = broker.clone();
     tokio::spawn(async move {
       broker
-        .submit_custom(&target(std::path::Path::new("/tmp")).input, request(), async move {
-          started.send(()).unwrap();
-          wait_answered.await.unwrap();
-          Ok(Admission::Accepted)
-        })
+        .submit_custom(
+          &target(std::path::Path::new("/tmp")).input.identity(),
+          request(),
+          async move {
+            started.send(()).unwrap();
+            wait_answered.await.unwrap();
+            Ok(Admission::Accepted)
+          },
+        )
         .await
     })
   };
@@ -373,16 +373,20 @@ async fn a_control_can_unblock_native_message_admission_without_waiting_for_its_
   answer.text = "recorded-control-answer".into();
   let result = tokio::time::timeout(
     std::time::Duration::from_secs(1),
-    broker.submit_control(&target(std::path::Path::new("/tmp")).input, answer, async move {
-      answered.send(()).unwrap();
-      Ok(Admission::Accepted)
-    }),
+    broker.submit_control(
+      &target(std::path::Path::new("/tmp")).input.identity(),
+      answer,
+      async move {
+        answered.send(()).unwrap();
+        Ok(Admission::Accepted)
+      },
+    ),
   )
   .await
   .expect("answer waited behind the message it must unblock");
   assert_eq!(result.status, InputDeliveryStatus::Accepted);
   assert_eq!(worker.await.unwrap().status, InputDeliveryStatus::Accepted);
-  assert!(!broker.has_unresolved(&target(std::path::Path::new("/tmp")).input));
+  assert!(!broker.has_unresolved(&target(std::path::Path::new("/tmp")).input.identity()));
 }
 
 #[tokio::test]
@@ -397,20 +401,24 @@ async fn pending_control_blocks_new_message_and_route_change_without_duplicate_c
     let control = control.clone();
     tokio::spawn(async move {
       broker
-        .submit_control(&target(std::path::Path::new("/tmp")).input, control, async move {
-          started.send(()).unwrap();
-          wait_complete.await.unwrap();
-          Ok(Admission::Accepted)
-        })
+        .submit_control(
+          &target(std::path::Path::new("/tmp")).input.identity(),
+          control,
+          async move {
+            started.send(()).unwrap();
+            wait_complete.await.unwrap();
+            Ok(Admission::Accepted)
+          },
+        )
         .await
     })
   };
   wait_started.await.unwrap();
   let target = target(std::path::Path::new("/tmp")).input;
-  assert!(broker.has_unresolved(&target));
+  assert!(broker.has_unresolved(&target.identity()));
   assert_eq!(
     broker
-      .submit_custom(&target, request(), async {
+      .submit_custom(&target.identity(), request(), async {
         panic!("new message raced pending cancellation")
       })
       .await
@@ -419,12 +427,14 @@ async fn pending_control_blocks_new_message_and_route_change_without_duplicate_c
   );
   assert_eq!(
     broker
-      .submit_control(&target, control, async { panic!("duplicate control was delivered") })
+      .submit_control(&target.identity(), control, async {
+        panic!("duplicate control was delivered")
+      })
       .await
       .status,
     InputDeliveryStatus::Pending
   );
   complete.send(()).unwrap();
   assert_eq!(worker.await.unwrap().status, InputDeliveryStatus::Accepted);
-  assert!(!broker.has_unresolved(&target));
+  assert!(!broker.has_unresolved(&target.identity()));
 }

@@ -117,7 +117,7 @@ async fn creates_deferred_sessions_and_dispatches_only_honest_v4_modes() {
       .execute(InteractionRequest {
         request_id: "stop-1".into(),
         target,
-        command: Command::CancelTurn,
+        command: Command::CancelTurn { execution_id: None },
       })
       .await
       .unwrap(),

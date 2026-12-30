@@ -651,7 +651,11 @@ impl CreationHost for Host {
     Box::pin(async move {
       match self
         .runtimes
-        .execute_created(created, uuid::Uuid::new_v4().to_string(), Command::CancelTurn)
+        .execute_created(
+          created,
+          uuid::Uuid::new_v4().to_string(),
+          Command::CancelTurn { execution_id: None },
+        )
         .await?
       {
         Reply::Acknowledged => Ok(()),

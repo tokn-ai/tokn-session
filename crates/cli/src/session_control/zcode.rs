@@ -160,7 +160,11 @@ async fn edit_and_wait(
     }
     Err(reason) => {
       let stopped = adapter
-        .execute(request(&target, Uuid::new_v4(), Command::CancelTurn))
+        .execute(request(
+          &target,
+          Uuid::new_v4(),
+          Command::CancelTurn { execution_id: None },
+        ))
         .await;
       let detail = if matches!(stopped, Ok(Reply::Acknowledged)) {
         "the CLI stopped the owned ZCode session"

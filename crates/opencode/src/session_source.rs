@@ -7,7 +7,7 @@ pub use blob::{OpenCodeBlob, media_reference_hash};
 mod cache;
 mod zcode_branch;
 mod zcode_path;
-pub use cache::{CompactRecord, CompactSessionRecords, OpenCodeCompactCache};
+pub use cache::{CompactSessionRecords, OpenCodeCompactCache};
 
 use crate::normalize::OpenCodeNormalizer;
 use crate::row::{OpenCodeMessageRow, OpenCodePartRow, OpenCodeSessionEntryRow, OpenCodeSessionRow};

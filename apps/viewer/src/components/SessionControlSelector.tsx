@@ -6,10 +6,10 @@ export function SessionControlSelector({ control, input_busy = false, running = 
   control: SessionControlController; input_busy?: boolean; running?: boolean;
   shared_connection?: { status_id?: string; checking: boolean; retry: (button: HTMLButtonElement) => void };
 }) {
-  if (!control.enabled || control.status && !control.status.can_select && !control.status.can_cancel) return null;
+  if (!control.enabled || control.status && !control.status.can_select && !control.status.cancel_target) return null;
   const busy = control.checking || control.changing || control.stopping;
   const selectable = control.status?.can_select ?? control.provider === "codex";
-  const can_stop = control.status?.transport === "rpc" && control.status.can_cancel
+  const can_stop = control.status?.transport === "rpc" && control.status.cancel_target
     && control.status.available && (control.status.is_running ?? running);
   const status_text = control.checking ? "Checking control…" : control.changing ? "Changing control…"
     : control.error ?? control.notice ?? (!control.status?.available && !shared_connection?.checking ? control.status?.message : null);

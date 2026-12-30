@@ -369,7 +369,10 @@ impl InteractionAdapter for QoderAdapter {
         Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
           "This adapter does not expose live subagent management",
         )),
-        Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
+        Command::CancelTurn { execution_id: Some(_) } => Err(InteractionError::unsupported(
+          "This runtime does not support execution-specific cancellation",
+        )),
+        Command::CancelTurn { execution_id: None } => self.inner.cancel(required_session(id)?).await,
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),
         )),

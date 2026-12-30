@@ -253,6 +253,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           window_cursor={viewer.windowCursor}
           has_older={viewer.olderCursor !== null}
           history_status={viewer.historyStatus}
+          history_source={viewer.historySource}
           initial_page_loaded={viewer.initialPageLoaded}
           inspector_open={viewer.inspectorOpen}
           is_loading={viewer.eventsLoading}

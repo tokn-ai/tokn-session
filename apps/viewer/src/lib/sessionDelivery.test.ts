@@ -25,7 +25,9 @@ it("keeps session transport selection and cancellation on the captured machine w
   calls.mockResolvedValue({});
   const target = { session_key: "one" };
   const selection = { ...target, request_id: "choice", transport: "desktop" as const };
-  const cancel = { ...target, request_id: "stop" };
+  const cancel = { ...target, request_id: "stop", target: {
+    type: "rpc" as const, runtime_id: "agent", instance_id: "connection", execution_id: "turn",
+  } };
   await getSessionControl(target, send);
   await setSessionControl(selection, send);
   await cancelSessionTurn(cancel, send);
@@ -61,7 +63,7 @@ it("routes model reads and mutation through the captured session machine without
 });
 const request: OpenSessionRequest = { subscription_id: "modern", session_key: "one", level: "steps", scope: { history: "latest_turn", group_keys: [] } };
 const update: SessionUpdate = { ...request, generation: "source", revision: "1", snapshot: true, base_revision: null, base_state_hash: null, state_hash: "1".repeat(64),
-  items: [], groups: [], removed_items: [], item_order: [], semantic_order: [], event_order: [], state: { total_events: 0, previous_cursor: null, next_cursor: null, history_status: "complete" } };
+  items: [], groups: [], removed_items: [], item_order: [], semantic_order: [], event_order: [], state: { total_events: 0, previous_cursor: null, next_cursor: null, history_source: "storage", history_status: "complete" } };
 
 it("opens cold and retained projections in one request each on their captured machine", async () => {
   const { send, calls } = machineInvoker();

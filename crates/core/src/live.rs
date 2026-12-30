@@ -27,3 +27,15 @@ pub struct LiveSessionFinished {
   pub exit_code: Option<i32>,
   pub timestamp: Option<String>,
 }
+
+/// Transient output observed during a live operation. This is separate from
+/// the provider's transcript and carries no evidence of command admission.
+pub enum OutputDelta<'a> {
+  Text(&'a str),
+  Reasoning(&'a str),
+  Tool {
+    id: &'a str,
+    title: Option<&'a str>,
+    status: Option<&'a str>,
+  },
+}

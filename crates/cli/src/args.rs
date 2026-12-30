@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 
 use crate::session_control::{ControlKind, ControlOptions};
 

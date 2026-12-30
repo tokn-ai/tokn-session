@@ -1,5 +1,6 @@
 //! Semantic delivery levels. Source history stays authoritative; this bounded
 //! store holds only subscribed display objects and replaces snapshots on gaps.
+use crate::window::SessionWindow;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,7 +11,6 @@ use std::{
   time::{Duration, Instant},
 };
 use tokn_session_index::IndexRevision;
-use tokn_session_source::window::SessionWindow;
 
 mod order;
 use order::Order;
@@ -57,7 +57,7 @@ pub struct WorkMember<'a> {
 
 /// Materialize display bodies lazily. Selection, leases, ordering and deltas
 /// are shared. The projector owns labels, formatting and link resolution.
-pub trait Projector {
+pub trait Projector: Sync {
   fn prepare(&self, key: &str, opening: bool) -> Result<(), String>;
   fn project(
     &self,
@@ -78,11 +78,7 @@ pub trait DeferredMember: Send + Sync {
   fn summary(&self) -> Value;
 }
 
-pub struct SessionDelivery<'a> {
-  pub updates: &'a Mutex<UpdateStore>,
-  pub session_scope: SessionScope,
-  pub source: &'a dyn Projector,
-}
+use crate::SessionService;
 
 const MAX_SUBSCRIPTIONS: usize = 24;
 const MAX_DORMANT: usize = 8;
@@ -836,7 +832,7 @@ impl Projection {
   }
 }
 
-impl SessionDelivery<'_> {
+impl<H> SessionService<H, crate::Publication<'_>> {
   /// Grant adapters namespace subscription identities before dispatch.
   /// Unrestricted clients must never publish under one of their return addresses.
   pub fn valid_subscription_id(&self, id: &str) -> bool {
@@ -877,7 +873,7 @@ impl Projection {
   }
 }
 
-impl SessionDelivery<'_> {
+impl<H> SessionService<H, crate::Publication<'_>> {
   pub fn release_session(&self, request: SessionReleaseRequest) -> Result<SessionReleaseResponse, String> {
     if !self.valid_subscription_id(&request.subscription_id) {
       return Err("Invalid session subscription identity".into());
@@ -889,7 +885,11 @@ impl SessionDelivery<'_> {
     {
       return Err("Session is not included in this share".into());
     }
-    let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+    let mut store = self
+      .publication
+      .updates
+      .lock()
+      .map_err(|_| "Update store lock poisoned")?;
     let id = &request.subscription_id;
     if store
       .opening
@@ -915,7 +915,11 @@ impl SessionDelivery<'_> {
     if ids.len() > MAX_SUBSCRIPTIONS || ids.iter().any(|id| !self.valid_subscription_id(id)) {
       return Err("Invalid session subscription renewal".into());
     }
-    let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+    let mut store = self
+      .publication
+      .updates
+      .lock()
+      .map_err(|_| "Update store lock poisoned")?;
     let now = Instant::now();
     store.expire_leases(now);
     let mut renewal = SessionSubscriptionRenewal::default();
@@ -968,7 +972,11 @@ impl SessionDelivery<'_> {
     // Reserve the identity before the cold source read. Release or a newer
     // request can cancel this ticket without waiting for another session's I/O.
     let (ticket, gate, opening) = {
-      let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+      let mut store = self
+        .publication
+        .updates
+        .lock()
+        .map_err(|_| "Update store lock poisoned")?;
       (
         store.begin_open(&request, &self.session_scope)?,
         store.gate(&request.session_key),
@@ -976,13 +984,17 @@ impl SessionDelivery<'_> {
       )
     };
     let id = request.subscription_id.clone();
-    let prepared = self.source.prepare(&request.session_key, opening);
+    let prepared = self.publication.projector.prepare(&request.session_key, opening);
     // Never wait for a source while holding the registry. Publication also
     // acquires this source's gate before selecting a revision to diff against.
     let _guard = gate.lock().map_err(|_| "Session update lock poisoned")?;
     let result = prepared.and_then(|()| {
       let (mut subscription, cursor) = {
-        let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+        let mut store = self
+          .publication
+          .updates
+          .lock()
+          .map_err(|_| "Update store lock poisoned")?;
         store.expire_leases(Instant::now());
         store.baseline(&request, &self.session_scope, resume.as_ref())
       };
@@ -994,7 +1006,7 @@ impl SessionDelivery<'_> {
           subscription.request.scope.as_ref()?.window_cursor.as_deref()
         })
       });
-      let projection = self.source.project(
+      let projection = self.publication.projector.project(
         &self.session_scope,
         &request.session_key,
         request.level == UpdateLevel::All,
@@ -1008,7 +1020,11 @@ impl SessionDelivery<'_> {
       let update = subscription.apply_projection(projection, reset, cursor.as_deref());
       Ok::<_, String>((subscription, update))
     });
-    let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+    let mut store = self
+      .publication
+      .updates
+      .lock()
+      .map_err(|_| "Update store lock poisoned")?;
     store.finish_open(&id, &ticket)?;
     let (mut subscription, update) = result?;
     store.expire_leases(Instant::now());
@@ -1036,7 +1052,7 @@ impl SessionDelivery<'_> {
     // reset invalidates the prepared source itself, including pending opens.
     let gate = match key {
       Some(key) => {
-        let Ok(mut store) = self.updates.lock() else {
+        let Ok(mut store) = self.publication.updates.lock() else {
           return Vec::new();
         };
         Some(store.gate(key))
@@ -1046,7 +1062,7 @@ impl SessionDelivery<'_> {
     let Ok(_guard) = gate.as_ref().map(|gate| gate.lock()).transpose() else {
       return Vec::new();
     };
-    let Ok(mut store) = self.updates.lock() else {
+    let Ok(mut store) = self.publication.updates.lock() else {
       return Vec::new();
     };
     store.expire_leases(Instant::now());
@@ -1074,7 +1090,7 @@ impl SessionDelivery<'_> {
 
   pub fn publish_session_updates(&self, key: Option<&str>) -> Vec<SessionUpdate> {
     let keys: HashSet<_> = {
-      let Ok(mut store) = self.updates.lock() else {
+      let Ok(mut store) = self.publication.updates.lock() else {
         return Vec::new();
       };
       store.expire_leases(Instant::now());
@@ -1099,6 +1115,7 @@ impl SessionDelivery<'_> {
   #[cfg(feature = "test-support")]
   pub fn all_displays_current(&self, key: &str) -> bool {
     let subscriptions = self
+      .publication
       .updates
       .lock()
       .unwrap()
@@ -1127,17 +1144,21 @@ impl SessionDelivery<'_> {
           .image
           .as_ref()
           .is_some_and(|other| image.targets == other.targets && Weak::ptr_eq(&image.source, &other.source))
-    }) && self.source.current(key, image, attention)
+    }) && self.publication.projector.current(key, image, attention)
   }
 
   fn publish_one_session(&self, key: &str, result: &mut Vec<SessionUpdate>) {
     let gate = {
-      let Ok(mut store) = self.updates.lock() else { return };
+      let Ok(mut store) = self.publication.updates.lock() else {
+        return;
+      };
       store.gate(key)
     };
     let Ok(_guard) = gate.lock() else { return };
     let subscriptions: Vec<_> = {
-      let Ok(mut store) = self.updates.lock() else { return };
+      let Ok(mut store) = self.publication.updates.lock() else {
+        return;
+      };
       store.expire_leases(Instant::now());
       store
         .subscriptions
@@ -1162,7 +1183,7 @@ impl SessionDelivery<'_> {
       // Permission-scoped reads must use the original visibility rules. Only
       // unrestricted readers at the live edge share the same prepared page.
       let projection = if subscription.session_scope.is_some() || subscription.reading.is_some() {
-        self.source.project(
+        self.publication.projector.project(
           &subscription.session_scope,
           key,
           subscription.request.level == UpdateLevel::All,
@@ -1170,8 +1191,12 @@ impl SessionDelivery<'_> {
           subscription.projection_cursor().as_ref(),
         )
       } else {
-        let page =
-          unrestricted.get_or_insert_with(|| self.source.project(&None, key, include_all, None, cursor.as_ref()));
+        let page = unrestricted.get_or_insert_with(|| {
+          self
+            .publication
+            .projector
+            .project(&None, key, include_all, None, cursor.as_ref())
+        });
         remaining -= 1;
         if remaining == 0 {
           unrestricted.take().unwrap()
@@ -1195,7 +1220,9 @@ impl SessionDelivery<'_> {
         prepared.push((subscription, update));
       }
     }
-    let Ok(mut store) = self.updates.lock() else { return };
+    let Ok(mut store) = self.publication.updates.lock() else {
+      return;
+    };
     store.expire_leases(Instant::now());
     for (mut subscription, update) in prepared {
       let Some(active) = store.subscriptions.get_mut(&subscription.request.subscription_id) else {
@@ -1277,7 +1304,7 @@ mod tests {
   }
 
   fn page(events: Vec<Value>, questions: Vec<Value>) -> Value {
-    json!({"events":events,"total_events":0,"outstanding_questions":questions,"previous_cursor":null,"next_cursor":null,"history_status":"complete","attention_revision":null,"is_running":false})
+    json!({"events":events,"total_events":0,"outstanding_questions":questions,"previous_cursor":null,"next_cursor":null,"history_source":"storage","history_status":"complete","attention_revision":null,"is_running":false})
   }
 
   #[test]
@@ -1322,11 +1349,7 @@ mod tests {
   #[test]
   fn renewal_acknowledges_present_and_missing_ids_without_reading_source_history() {
     let store = Mutex::new(UpdateStore::default());
-    let service = SessionDelivery {
-      updates: &store,
-      session_scope: None,
-      source: &NoReads,
-    };
+    let service = SessionService::new(None).with_publication(&NoReads, &store);
     let mut active = subscription(UpdateLevel::Steps);
     // This identity cannot load a body. Renewal still succeeds because it
     // inspects only the existing lease, preserving its accepted projection.
@@ -1335,12 +1358,7 @@ mod tests {
     active.state = json!({"is_running":true});
     active.accessed = Instant::now() - LEASE / 2;
     let previous_access = active.accessed;
-    service
-      .updates
-      .lock()
-      .unwrap()
-      .subscriptions
-      .insert("view".into(), active);
+    store.lock().unwrap().subscriptions.insert("view".into(), active);
 
     let renewal = service
       .renew_session_subscriptions(&["view".into(), "missing".into(), "view".into(), "missing".into()])
@@ -1349,7 +1367,7 @@ mod tests {
       serde_json::to_value(renewal).unwrap(),
       json!({"renewed_ids":["view"],"missing_ids":["missing"]})
     );
-    let store = service.updates.lock().unwrap();
+    let store = store.lock().unwrap();
     let renewed = &store.subscriptions["view"];
     assert!(renewed.accessed > previous_access);
     assert_eq!(renewed.revision, 42);
@@ -1361,17 +1379,12 @@ mod tests {
   #[test]
   fn renewal_expires_leases_before_lookup_and_never_resurrects_them() {
     let store = Mutex::new(UpdateStore::default());
-    let service = SessionDelivery {
-      updates: &store,
-      session_scope: None,
-      source: &NoReads,
-    };
+    let service = SessionService::new(None).with_publication(&NoReads, &store);
     let mut expired = subscription(UpdateLevel::Steps);
     expired.accessed = Instant::now() - LEASE;
     let mut other_expired = subscription(UpdateLevel::Steps);
     other_expired.accessed = expired.accessed;
-    service
-      .updates
+    store
       .lock()
       .unwrap()
       .subscriptions
@@ -1380,7 +1393,7 @@ mod tests {
     let renewal = service.renew_session_subscriptions(&["expired".into()]).unwrap();
     assert_eq!(renewal.renewed_ids, Vec::<String>::new());
     assert_eq!(renewal.missing_ids, ["expired"]);
-    assert!(service.updates.lock().unwrap().subscriptions.is_empty());
+    assert!(store.lock().unwrap().subscriptions.is_empty());
     assert_eq!(
       service.renew_session_subscriptions(&["expired".into()]).unwrap(),
       renewal
@@ -1390,11 +1403,7 @@ mod tests {
   #[test]
   fn changing_a_reader_during_open_keeps_the_ticket_only_on_the_same_connection() {
     let store = Mutex::new(UpdateStore::default());
-    let service = SessionDelivery {
-      updates: &store,
-      session_scope: None,
-      source: &NoReads,
-    };
+    let service = SessionService::new(None).with_publication(&NoReads, &store);
     let request = subscription(UpdateLevel::Steps).request;
     let open = || store.lock().unwrap().begin_open(&request, &None).unwrap();
     let ticket = open();
@@ -1420,20 +1429,16 @@ mod tests {
   #[test]
   fn releasing_an_open_in_progress_prevents_late_registration() {
     let store = Mutex::new(UpdateStore::default());
-    let service = SessionDelivery {
-      updates: &store,
-      session_scope: None,
-      source: &NoReads,
-    };
+    let service = SessionService::new(None).with_publication(&NoReads, &store);
     let request = subscription(UpdateLevel::Steps).request;
-    let first = service.updates.lock().unwrap().begin_open(&request, &None).unwrap();
+    let first = store.lock().unwrap().begin_open(&request, &None).unwrap();
     service
       .release_session(SessionReleaseRequest {
         subscription_id: request.subscription_id.clone(),
         session_key: request.session_key.clone(),
       })
       .unwrap();
-    let mut store = service.updates.lock().unwrap();
+    let mut store = store.lock().unwrap();
     let successor = store.begin_open(&request, &None).unwrap();
     assert!(store.finish_open(&request.subscription_id, &first).is_err());
     assert!(store.finish_open(&request.subscription_id, &successor).is_ok());

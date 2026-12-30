@@ -279,7 +279,9 @@ async fn exercise(adapter: PiAdapter, gate: Option<ModelGate>) -> TestResult<()>
   });
   working(&mut events).await?;
   assert!(matches!(
-    adapter.execute(request(&target, "cancel", Command::CancelTurn)).await?,
+    adapter
+      .execute(request(&target, "cancel", Command::CancelTurn { execution_id: None }))
+      .await?,
     Reply::Acknowledged
   ));
   assert!(matches!(cancelled.await??, Reply::Admission(_)));

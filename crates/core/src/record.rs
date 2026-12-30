@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::{AgentEvent, SessionHistoryStatus, SessionRef};
 
@@ -21,6 +22,13 @@ impl NormalizedRecord {
       self.native = None;
     }
   }
+}
+
+/// Position in a reconciled snapshot. Unchanged records are addressed by
+/// their ordinal in the previous committed image, even after reordering.
+pub enum SnapshotRecord {
+  Reused(usize),
+  Changed(Arc<NormalizedRecord>),
 }
 
 /// A normalized batch. For an incremental read this covers the suffix from

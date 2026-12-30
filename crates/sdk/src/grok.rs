@@ -6,10 +6,10 @@ use crate::{Client, Error, Provider, RuntimeMode, RuntimeProfileInput, RuntimePr
 use tokn_grok_protocol::subagents::{
   GrokSubagent as NativeDefinition, SESSION_SUBAGENT_PLUGIN_NAME, SubagentError, validate_session_subagents,
 };
+use tokn_session_service::interaction::SessionControlRequest;
 use tokn_viewer_core::{
   rpc_profiles::{RpcSaveGrokProfileRequest, RpcSetGrokWebPolicyRequest},
   service::{CompareSessionGrokSubagentsRequest, SetSessionGrokSubagentsRequest},
-  session_supervisor::SessionControlRequest,
 };
 
 pub use project::{GrokProjectSubagentConfiguration, GrokProjectSubagentConfigurationMatch, GrokProjectSubagentState};

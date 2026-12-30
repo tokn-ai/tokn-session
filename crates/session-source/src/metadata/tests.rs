@@ -1,7 +1,7 @@
 use super::*;
 use std::{fs, io::Write, path::Path};
 use tempfile::TempDir;
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 
 const HEADER: &str = "{\"type\":\"session\",\"id\":\"pi-session\",\"timestamp\":\"2026-01-01\",\"cwd\":\"/tmp\"}\n";
 const MESSAGE: &str = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n";
@@ -14,7 +14,7 @@ fn fixture(root: &Path) -> SourceEntry {
   SourceEntry {
     key: root.display().to_string(),
     provider: Provider::Pi,
-    header: AgentClient::list_session_headers(Source::Pi, Some(root.into()))
+    header: SessionCatalog::list_session_headers(Source::Pi, Some(root.into()))
       .unwrap()
       .remove(0),
   }

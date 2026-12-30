@@ -56,6 +56,9 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-targets
 
+      - name: Check session crate boundaries
+        run: bash scripts/check-session-boundaries.sh
+
       - name: Test workspace
         run: cargo test --workspace
 

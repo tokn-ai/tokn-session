@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
-pub const VIEWER_API_VERSION: u64 = 7;
+pub const VIEWER_API_VERSION: u64 = 8;
 pub const MAX_BODY: usize = 1024 * 1024;
 pub const CHUNK_SIZE: usize = 32 * 1024;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -214,7 +214,7 @@ pub fn read_only_session_control_response(path: &str, body: &[u8], reason: &str)
   }
   Some(serde_json::json!({
     "session_key":session_key,"provider":"codex","transport":"rpc",
-    "available":false,"can_select":false,"can_cancel":false,"message":reason,
+    "available":false,"can_select":false,"message":reason,
     "runtime_id":null,"instance_id":null
   }))
 }
@@ -250,7 +250,7 @@ mod tests {
     assert_eq!(response["session_key"], "one");
     assert_eq!(response["available"], false);
     assert_eq!(response["can_select"], false);
-    assert_eq!(response["can_cancel"], false);
+    assert!(response.get("cancel_target").is_none());
     assert!(response["runtime_id"].is_null());
     assert!(response["instance_id"].is_null());
     let interactions = "/api/v1/list_session_interactions";

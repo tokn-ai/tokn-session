@@ -1,13 +1,16 @@
 //! Provider-backed session reads, independent of presentation and transport.
-pub mod activity;
+pub mod acp;
+pub mod catalog;
+pub mod codex;
 pub mod discovery;
+pub mod encoding;
 pub mod identity;
-pub mod journal;
 pub mod metadata;
+pub mod native;
+pub mod projection;
 pub mod reader;
 pub mod timing;
 pub mod watcher;
-pub mod window;
 
 use serde::{Deserialize, Serialize};
 use tokn_session_core::{Provider, SessionHeader};
@@ -36,13 +39,8 @@ pub fn default_config(native: bool) -> Result<FeedConfig, String> {
   Ok(config)
 }
 
-pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Bound record encoding before assembling a separately bounded wire frame.
-pub const MAX_NORMALIZED_RECORD_BYTES: usize = MAX_FRAME_BYTES;
-/// Catalog clients currently retain the entire decoded response.
-pub const MAX_CATALOG_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
-/// Clients retain the selected window, including live appends.
-pub const MAX_RETAINED_WINDOW_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_NORMALIZED_RECORD_BYTES: usize = 8 * 1024 * 1024;
 /// Legacy readers that still materialize a complete source/selected range.
 /// Streaming readers must bound records and work instead of source length.
 pub const MAX_MATERIALIZED_SOURCE_BYTES: usize = 128 * 1024 * 1024;
@@ -86,11 +84,4 @@ impl SourceEntry {
     let key = serde_json::to_string(&(provider, &header.path, &header.id)).map_err(|e| e.to_string())?;
     Ok(Self { key, provider, header })
   }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowSeek {
-  Before(usize),
-  At(usize),
 }

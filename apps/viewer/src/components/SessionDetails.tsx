@@ -1,11 +1,18 @@
 import { useId, useRef, useState } from "react";
 import { modelLabel } from "../lib/sessionModels";
 import { formatTimestamp, providerLabel, sessionDisplayTitle, subagentDetail } from "../lib/state";
-import type { SessionModelState, SessionSummary } from "../lib/types";
+import type { HistorySource, SessionModelState, SessionSummary } from "../lib/types";
 import { useFloatingPanel } from "../lib/useFloatingPanel";
 import { ChevronIcon } from "./Icons";
 
+const historyLabels: Record<HistorySource, string> = {
+  storage: "Saved records",
+  native: "Agent connection",
+  relay: "Relay",
+};
+
 interface SessionDetailsProps {
+  history_source: HistorySource | null;
   session: SessionSummary;
   model?: SessionModelState | null;
   count_label: string;
@@ -14,7 +21,7 @@ interface SessionDetailsProps {
   on_lifecycle_change: (show: boolean) => void;
 }
 
-export function SessionDetails({ session, model, count_label, hidden_label, show_lifecycle, on_lifecycle_change }: SessionDetailsProps) {
+export function SessionDetails({ session, model, history_source, count_label, hidden_label, show_lifecycle, on_lifecycle_change }: SessionDetailsProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useFloatingPanel(open, () => setOpen(false), trigger);
@@ -42,6 +49,7 @@ export function SessionDetails({ session, model, count_label, hidden_label, show
         <dt>Session</dt><dd>{session.session_id}</dd>
         {timestamp && <><dt>Updated</dt><dd><time dateTime={timestamp}>{formatTimestamp(timestamp)}</time></dd></>}
         <dt>History</dt><dd>{count_label}</dd>
+        {history_source && <><dt>History source</dt><dd>{historyLabels[history_source]}</dd></>}
       </dl>
       <label className="session-details__filter">
         <input type="checkbox" aria-describedby={`${id}-events-description`} checked={show_lifecycle}

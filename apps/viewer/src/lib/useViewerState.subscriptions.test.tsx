@@ -50,7 +50,7 @@ function baseline(request: OpenSessionRequest, running: boolean, revision: numbe
   return { ...request, generation: "delivery", revision: String(revision), base_revision: null, base_state_hash: null, state_hash: String(revision).padStart(64, "0"), snapshot: true,
     items: [{ item_id: "reply", kind: "assistant_message", level: "final", summary }], groups: [],
     removed_items: [], item_order: ["reply"], semantic_order: ["reply"], event_order: [], state: { total_events: 1, previous_cursor: null, next_cursor: null,
-      history_status: "complete", is_running: running, source_revision: `source:${revision}` } };
+      history_source: "storage", history_status: "complete", is_running: running, source_revision: `source:${revision}` } };
 }
 
 function host(initial: boolean, session_keys = ["live", "other"]) {

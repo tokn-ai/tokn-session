@@ -206,7 +206,11 @@ async fn recover_both(
     .ok_or("ZCode runtime disappeared on overflow")?;
   assert!(fenced.connected && fenced.recovery_required);
   let error = runtime
-    .execute_binding(target, Uuid::new_v4().to_string(), Command::CancelTurn)
+    .execute_binding(
+      target,
+      Uuid::new_v4().to_string(),
+      Command::CancelTurn { execution_id: None },
+    )
     .await
     .expect_err("Suspended ZCode binding accepted cancellation");
   assert_eq!(error.kind, ErrorKind::StaleTarget);

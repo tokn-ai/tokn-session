@@ -19,7 +19,12 @@ The [Rust engine](../../crates/session-engine/README.md) assembles messages,
 tools, turns and activity on the host. The Viewer opens recent turns
 and pages automatically in either direction. Adjacent pages overlap to
 keep the current row in place while each tab follows live status. Use a
-matching Viewer protocol 7 host.
+matching Viewer protocol 8 host.
+
+Open **Session details** to see the current history source. Saved records,
+an agent connection and Relay all support reading. The composer checks
+available actions independently. Stop sends the target from the displayed
+control status, and live questions retain the observed callback identity.
 
 [sessionReplica.ts](src/lib/sessionReplica.ts) applies a complete update to
 persistent item and order maps. It verifies the generation, predecessor,

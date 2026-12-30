@@ -245,6 +245,7 @@ export interface ToolOutputPreview {
   source_event_key: string;
 }
 
+export type HistorySource = "storage" | "native" | "relay";
 export type SessionHistoryStatus =
   | "complete"
   | "filtered_subagent"
@@ -380,13 +381,19 @@ export interface SetSessionControlRequest extends SessionControlRequest {
   request_id: string;
   transport: SessionTransport;
 }
-export interface CancelSessionTurnRequest extends SessionControlRequest { request_id: string }
+export type TurnTarget =
+  | { type: "managed"; instance_id: string }
+  | { type: "rpc"; runtime_id: string; instance_id: string; execution_id?: string };
+export interface CancelSessionTurnRequest extends SessionControlRequest {
+  request_id: string;
+  target: TurnTarget;
+}
 export interface SessionControlStatus {
   session_key: string;
   provider: ViewerProvider;
   transport: SessionTransport;
   can_select: boolean;
-  can_cancel: boolean;
+  cancel_target?: TurnTarget;
   is_running?: boolean;
   live_output?: SessionLiveOutput;
   available: boolean;
@@ -992,6 +999,7 @@ export interface SessionWindowState {
   next_cursor: string | null;
   previous_cursor: string | null;
   total_events: number;
+  history_source: HistorySource;
   history_status: SessionHistoryStatus;
   /** Last follow failure while the server keeps its previous good snapshot. */
   follow_error?: string | null;
@@ -1234,7 +1242,13 @@ export interface SessionQuestionStatusRequest {
   session_key: string;
   question_request_id: string;
 }
+export interface QuestionTarget {
+  runtime_id: string;
+  instance_id: string;
+  interaction_id: string;
+}
 export interface SessionQuestionStatus {
+  target?: QuestionTarget;
   available: boolean;
   message: string;
   question_ids: string[];
@@ -1248,6 +1262,7 @@ export interface SessionQuestionAnswer {
   text?: string;
 }
 export interface SubmitSessionQuestionAnswersRequest extends SessionQuestionStatusRequest {
+  target?: QuestionTarget;
   request_id: string;
   answers: SessionQuestionAnswer[];
 }

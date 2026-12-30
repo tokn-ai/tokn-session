@@ -160,7 +160,13 @@ for line in sys.stdin:
   .unwrap();
   tokio::time::timeout(
     Duration::from_secs(2),
-    sessions.cancel(&target(), uuid::Uuid::new_v4().to_string()),
+    sessions.cancel(
+      &target(),
+      tokn_session_service::interaction::CancelRoute::Managed {
+        instance_id: manager.active_instance(&key).unwrap(),
+      },
+      uuid::Uuid::new_v4().to_string(),
+    ),
   )
   .await
   .expect("Stop must not wait behind the prompt needing extension input")

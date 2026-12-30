@@ -356,7 +356,7 @@ impl ViewerRuntime {
     let interaction_events = events.clone();
     tasks.push(tokio::spawn(async move {
       use tokn_interaction_core::RuntimeEventKind;
-      let mut outputs = crate::live_output::PendingOutputs::default();
+      let mut outputs = tokn_session_service::live_output::PendingOutputs::default();
       let mut tick = tokio::time::interval(Duration::from_millis(100));
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {

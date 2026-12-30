@@ -1,12 +1,12 @@
 //! The raw feed retains record coordinates and fixed-size digests. The same
 //! decoder checkpoints as the windowed reader handle changes to active files.
-use crate::{RecordOperation, SessionContext, SourceRecord, journal::History};
+use crate::{RecordOperation, SessionContext, SourceRecord, encoding::fingerprint};
 use std::{
   collections::{HashMap, VecDeque},
   sync::Arc,
 };
+use tokn_session_core::SnapshotRecord;
 use tokn_session_core::{NormalizedRecord, Provider, SessionRef};
-use tokn_session_opencode::CompactRecord;
 
 #[derive(Default)]
 pub(crate) struct RecordIndex(Vec<(String, [u8; 32])>);
@@ -17,7 +17,7 @@ impl RecordIndex {
     provider: Provider,
     reference: &SessionRef,
     first: usize,
-    records: impl IntoIterator<Item = CompactRecord>,
+    records: impl IntoIterator<Item = SnapshotRecord>,
     publish: bool,
   ) -> Result<Vec<SourceRecord>, String> {
     let Some(prior) = self.0.get(first..) else {
@@ -37,13 +37,13 @@ impl RecordIndex {
     };
     for record in records {
       match record {
-        CompactRecord::Reused(position) => {
+        SnapshotRecord::Reused(position) => {
           let row = self.0.get(position).ok_or("Missing feed row")?;
           old.remove(row.0.as_str());
           next.push(row.clone());
         }
-        CompactRecord::Changed(row) => {
-          let digest = History::fingerprint(&row)?;
+        SnapshotRecord::Changed(row) => {
+          let digest = fingerprint(&row)?;
           let previous = old.remove(row.record_id.as_str());
           next.push((row.record_id.clone(), digest));
           if publish && previous != Some(digest) {

@@ -9,22 +9,22 @@ use tokio::{
   sync::{Mutex, OnceCell, Semaphore, watch},
 };
 use tokio_util::sync::CancellationToken;
-use tokn_session_client::AgentClient;
 use tokn_session_core::Provider;
 use tokn_session_engine::RecordEdit;
+use tokn_session_source::catalog::SessionCatalog;
 
 use crate::{
   FeedConfig,
   protocol::*,
   subscription::{Delivery, PayloadMode},
 };
-use tokn_session_source::{
+use crate::{
+  HistoryResolver,
   journal::SizedRecord,
-  metadata::PresentationCache,
-  reader::{NativePayloads, PresentationSource, ReadMode, SessionReader, Snapshot, managed_codex},
-  watcher::SourceWatch,
+  reader::{NativePayloads, PresentationSource, ReadMode, SessionReader, Snapshot},
   window::WindowSource,
 };
+use tokn_session_source::{SourceEntry, metadata::PresentationCache, watcher::SourceWatch};
 
 struct FollowedSession {
   current: OnceCell<watch::Sender<Arc<Snapshot>>>,
@@ -78,10 +78,10 @@ struct DiscoveredSessions {
   warnings: Vec<String>,
 }
 
-pub struct Service {
+pub struct HistoryServer {
   selected: Option<SourceEntry>,
   index: Option<Arc<tokn_session_index::SessionIndex>>,
-  managed_codex: Option<managed_codex::Lookup>,
+  history_resolver: Option<HistoryResolver>,
   config: FeedConfig,
   // Share the reader only with subscribers that need the same native rows.
   sessions: Mutex<HashMap<(String, NativePayloads), Weak<FollowedSession>>>,
@@ -107,7 +107,7 @@ pub async fn serve_listener(listener: TcpListener, config: FeedConfig) -> Result
   if !listener.local_addr().map_err(|e| e.to_string())?.ip().is_loopback() {
     return Err("Relay service listener must be loopback-only".into());
   }
-  let service = Service::new(config)?;
+  let service = HistoryServer::new(config)?;
   let connections = Arc::new(Semaphore::new(64));
   // Dropping the service future closes its client sockets as well as its
   // listener, so consumers actually reconnect after a service shutdown.
@@ -135,20 +135,16 @@ pub async fn serve_listener(listener: TcpListener, config: FeedConfig) -> Result
   }
 }
 
-impl Service {
+impl HistoryServer {
   pub fn new(config: FeedConfig) -> Result<Arc<Self>, String> {
     Self::create(config, None, None, None)
   }
 
-  pub fn from_index(config: FeedConfig, index: Arc<tokn_session_index::SessionIndex>) -> Result<Arc<Self>, String> {
-    Self::from_index_with_codex(config, index, None)
-  }
-
-  /// Only an embedded host can resolve an indexed session to its live owner.
-  pub fn from_index_with_codex(
+  /// Only the embedded host can supply a verified native history stream.
+  pub fn from_index(
     config: FeedConfig,
     index: Arc<tokn_session_index::SessionIndex>,
-    lookup: Option<managed_codex::Lookup>,
+    lookup: Option<HistoryResolver>,
   ) -> Result<Arc<Self>, String> {
     Self::create(config, Some(index), None, lookup)
   }
@@ -158,7 +154,7 @@ impl Service {
   pub(crate) fn selected(
     entry: SourceEntry,
     root: std::path::PathBuf,
-    lookup: Option<managed_codex::Lookup>,
+    lookup: Option<HistoryResolver>,
   ) -> Result<Arc<Self>, String> {
     let mut config = FeedConfig::new(vec![tokn_session_source::ProviderRoot::new(entry.provider, root)]);
     if lookup.is_some() {
@@ -171,7 +167,7 @@ impl Service {
     config: FeedConfig,
     index: Option<Arc<tokn_session_index::SessionIndex>>,
     selected: Option<SourceEntry>,
-    managed_codex: Option<managed_codex::Lookup>,
+    history_resolver: Option<HistoryResolver>,
   ) -> Result<Arc<Self>, String> {
     if config.poll_interval.is_zero() {
       return Err("Poll interval must be positive".into());
@@ -179,7 +175,7 @@ impl Service {
     let service = Arc::new(Self {
       index,
       selected,
-      managed_codex,
+      history_resolver,
       config,
       sessions: Mutex::new(HashMap::new()),
       discovery: Mutex::new(None),
@@ -255,7 +251,7 @@ impl Service {
           continue;
         }
         let source = root.provider;
-        match AgentClient::list_session_headers(source, Some(root.path)) {
+        match SessionCatalog::list_session_headers(source, Some(root.path)) {
           Ok(headers) => {
             for header in headers {
               match SourceEntry::new(source, header) {
@@ -410,7 +406,7 @@ impl Service {
     let cancel = cancel.clone();
     let indexed = self.index.is_some();
     let watch_source = self.selected.is_some();
-    let lookup = self.managed_codex.clone();
+    let lookup = self.history_resolver.clone();
     tokio::task::spawn_blocking(move || {
       if indexed || watch_source {
         let presentation = if indexed {
@@ -444,7 +440,7 @@ impl Service {
     let interval = self.config.poll_interval;
     let metadata = self.metadata.clone();
     let index = self.index.clone();
-    let lookup = self.managed_codex.clone();
+    let lookup = self.history_resolver.clone();
     tokio::spawn(async move {
       loop {
         if !wait_for_reader_poll(&mut wake, &cancel, interval).await {
@@ -469,13 +465,13 @@ impl Service {
           let reader = &mut *reader;
           let result = (|| {
             if let Some(lookup) = &lookup {
-              if reader.reselect_codex(lookup, notify.clone(), &mut watcher)? {
+              if reader.reselect(lookup, notify.clone(), &mut watcher)? {
                 return Ok(true);
               }
               let polled = poll_reader(reader, index.as_deref(), &metadata);
               // A close can race an in-flight read. Recover only if the
               // exact owner changed, never by ignoring a native read error.
-              if polled.is_err() && reader.reselect_codex(lookup, notify, &mut watcher)? {
+              if polled.is_err() && reader.reselect(lookup, notify, &mut watcher)? {
                 return Ok(true);
               }
               return polled;
@@ -691,6 +687,7 @@ impl Service {
             );
             if display_only {
               delivery.source = Some(Box::new(WindowSource {
+                history_source: snapshot.history_source,
                 history: snapshot.records.clone(),
                 offset: local_offset,
                 include_native: self.config.include_native,
@@ -787,7 +784,7 @@ fn poll_reader(
     }
     return Ok(changed);
   }
-  if reader.uses_managed_codex() {
+  if reader.uses_native_history() {
     return Ok(changed);
   }
   // Refresh even when a metadata-only source row produced no events.
@@ -884,7 +881,7 @@ mod tests {
     }
   }
 
-  fn gate(service: &Service, key: &str) -> Arc<LoadGate> {
+  fn gate(service: &HistoryServer, key: &str) -> Arc<LoadGate> {
     let gate = Arc::new(LoadGate {
       entered: AtomicUsize::new(0),
       release: Semaphore::new(0),
@@ -893,7 +890,7 @@ mod tests {
     gate
   }
 
-  async fn fixture() -> (tempfile::TempDir, Arc<Service>, Vec<String>) {
+  async fn fixture() -> (tempfile::TempDir, Arc<HistoryServer>, Vec<String>) {
     let root = tempfile::TempDir::new().unwrap();
     for id in ["slow", "fast"] {
       std::fs::write(
@@ -907,7 +904,7 @@ mod tests {
     }
     let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.poll_interval = Duration::from_secs(60);
-    let service = Service::new(config).unwrap();
+    let service = HistoryServer::new(config).unwrap();
     let (entries, _) = service.list_sources().await.unwrap();
     let keys = ["slow", "fast"]
       .iter()
@@ -916,7 +913,7 @@ mod tests {
     (root, service, keys)
   }
 
-  async fn session_cancel(service: &Service, key: &str) -> CancellationToken {
+  async fn session_cancel(service: &HistoryServer, key: &str) -> CancellationToken {
     service.sessions.lock().await[&(key.to_owned(), NativePayloads::Disabled)]
       .upgrade()
       .unwrap()
@@ -955,7 +952,7 @@ mod tests {
     let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().to_owned())]);
     config.include_native = true;
     config.poll_interval = Duration::from_secs(60);
-    let service = Service::new(config).unwrap();
+    let service = HistoryServer::new(config).unwrap();
     let key = service.list_sources().await.unwrap().0[0].key.clone();
     let connection = Connection::Embedded(service.clone());
     let mut display = SessionSubscription::follow(&connection, &key).await.unwrap();
@@ -996,7 +993,7 @@ mod tests {
   #[tokio::test]
   async fn indexed_reader_starts_with_current_presentation_and_publishes_later_edits() {
     use crate::index::{index_catalog_source_key, index_source_key_for_path};
-    use tokn_session_client::Source;
+    use tokn_session_core::Provider as Source;
     use tokn_session_index::{SessionIndex, SessionKey, SessionMetadata, SourceReplacement, SourceState};
 
     let root = tempfile::tempdir().unwrap();
@@ -1035,7 +1032,7 @@ mod tests {
     set_presentation("Indexed title", "Indexed preview");
     let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.poll_interval = Duration::from_secs(60);
-    let service = Service::from_index(config, index.clone()).unwrap();
+    let service = HistoryServer::from_index(config, index.clone(), None).unwrap();
     let key = serde_json::to_string(&(Provider::Codex, &path, "history")).unwrap();
     let session = service.follow_mode(&key, NativePayloads::Disabled).await.unwrap();
     let mut changes = session.snapshots().subscribe();

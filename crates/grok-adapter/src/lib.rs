@@ -627,7 +627,10 @@ impl InteractionAdapter for GrokAdapter {
         Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
           "Grok Build adapter does not support editing the last user message",
         )),
-        Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
+        Command::CancelTurn { execution_id: Some(_) } => Err(InteractionError::unsupported(
+          "This runtime does not support execution-specific cancellation",
+        )),
+        Command::CancelTurn { execution_id: None } => self.inner.cancel(required_session(id)?).await,
         Command::ListMcpServers => self
           .inner
           .list_mcp_servers(required_session(id)?)

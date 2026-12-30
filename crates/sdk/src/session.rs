@@ -12,10 +12,9 @@ use tokn_interaction_core::{
 };
 use tokn_opencode_protocol::rpc::SessionToolDenials;
 use tokn_session_daemon::{DaemonEvent, DaemonEvents};
+use tokn_session_service::interaction::{CancelSessionTurnRequest, SessionControlRequest, SessionInputStatusRequest};
 use tokn_viewer_core::{
   images::ImageTarget,
-  model::SessionInputStatusRequest,
-  session_supervisor::{CancelSessionTurnRequest, SessionControlRequest},
   workspace::{
     CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, ListSessionCreationModelsRequest,
     SessionCreationError, SessionCreationModelSelection, SessionCreationModels, validate_codex_dynamic_tools,
@@ -28,12 +27,9 @@ pub use tokn_interaction_core::{
     ListSessionModelsResponse as SessionModels, MessageModelSelection, ModelInputMode, SessionModelStatus,
   },
 };
-pub use tokn_viewer_core::{
-  background::BackgroundAssistantMessage as AssistantMessagePreview,
-  live_output::{SessionLiveOutput, SessionLiveOutputKind, SessionLiveOutputPart},
-  model::SessionInputStatus,
-  session_supervisor::{SessionControlStatus, SessionTransport},
-};
+pub use tokn_session_service::interaction::{SessionControlStatus, SessionInputStatus, SessionTransport, TurnTarget};
+pub use tokn_session_service::live_output::{SessionLiveOutput, SessionLiveOutputKind, SessionLiveOutputPart};
+pub use tokn_viewer_core::background::BackgroundAssistantMessage as AssistantMessagePreview;
 
 /// A launch prepared for a particular project and runtime. Persist it before
 /// sending if the application needs to retry the exact request after a crash.
@@ -789,15 +785,27 @@ impl Session {
     checked_input(message.request_id, receipt)
   }
 
-  /// Request cancellation of the provider's active turn.
-  pub async fn cancel_turn(&self, request_id: Uuid) -> Result<InputReceipt, Error> {
+  /// Stop the turn identified by a previously observed control status.
+  /// Keep the same observation and request ID when checking a retry.
+  pub async fn cancel_turn(&self, request_id: Uuid, observed: &SessionControlStatus) -> Result<InputReceipt, Error> {
+    let session_key = self.session_key().await?;
+    if session_key != observed.session_key {
+      return Err(Error::InvalidRequest(
+        "The observed turn belongs to another session.".into(),
+      ));
+    }
+    let target = observed
+      .cancel_target
+      .clone()
+      .ok_or_else(|| Error::InvalidRequest("This observation has no interruptible turn.".into()))?;
     let receipt = self
       .client
       .request(
         "cancel_session_turn",
         CancelSessionTurnRequest {
           request_id: request_id.to_string(),
-          session_key: self.session_key().await?,
+          session_key,
+          target,
         },
       )
       .await?;
@@ -1553,7 +1561,7 @@ mod tests {
   fn control_lookup_preserves_live_output_and_checks_the_key() {
     let control: SessionControlStatus = serde_json::from_value(json!({
       "session_key": "opaque", "provider": "grok", "transport": "rpc",
-      "can_select": false, "can_cancel": true, "is_running": true,
+      "can_select": false, "cancel_target": {"type":"rpc","runtime_id":"runtime","instance_id":"instance"}, "is_running": true,
       "live_output": {"prompt_id": "prompt", "truncated": false, "parts": [{"kind": "text", "text": "Working"}]},
       "available": true, "message": "Connected", "runtime_id": "runtime", "instance_id": "instance"
     }))
@@ -1563,7 +1571,7 @@ mod tests {
       Err(Error::InvalidResponse(_))
     ));
     let control = checked_control("opaque", control).unwrap();
-    assert!(control.can_cancel);
+    assert!(control.cancel_target.is_some());
     assert_eq!(control.instance_id.as_deref(), Some("instance"));
     assert_eq!(control.live_output.unwrap().parts[0].text, "Working");
   }

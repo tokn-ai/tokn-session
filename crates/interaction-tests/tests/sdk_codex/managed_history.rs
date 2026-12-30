@@ -1,7 +1,7 @@
 use super::*;
 use tokn_session_core::{AgentEvent, Phase, Provider as Source};
 use tokn_session_daemon::DaemonClient;
-use tokn_session_sdk::{HistoryProvider, SessionFeed, SessionQuery, SessionView, UpdateLevel};
+use tokn_session_sdk::{HistoryProvider, HistorySource, SessionFeed, SessionQuery, SessionView, UpdateLevel};
 use tokn_session_service::local::{LocalFollow, LocalSession};
 
 pub(super) const SECOND: &str = "Wait for the local stream gate before finishing.";
@@ -50,8 +50,9 @@ async fn sdk_follows_native_codex_history_across_ownership_changes() -> TestResu
   let id = first.session_id.ok_or("Missing native ID")?;
   let session = client.session_by_key(&key);
   let mut feed = session.follow(UpdateLevel::All).await?;
+  assert_eq!(feed.view().state().history_source, HistorySource::Native);
   let selection = LocalSession::resolve(Source::Codex, None, &id)?
-    .with_codex_reader(DaemonClient::codex_reader(tokio::runtime::Handle::current()));
+    .with_history_resolver(DaemonClient::history_resolver(tokio::runtime::Handle::current()));
   let terminal = selection.follow().await?;
   wait_for(&mut feed, |view| contains(view, "First response.")).await?;
   assert!(
@@ -112,6 +113,7 @@ async fn sdk_follows_native_codex_history_across_ownership_changes() -> TestResu
   })
   .await?;
   assert!(export(&cli, &id).await?.iter().all(|event| event["phase"] != "delta"));
+  assert_eq!(feed.view().state().history_source, HistorySource::Storage);
   let file = terminal_generation(&terminal, Some(&live), "Fourth response.", false).await?;
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
 
@@ -127,6 +129,7 @@ async fn sdk_follows_native_codex_history_across_ownership_changes() -> TestResu
   })
   .await?;
   assert!(feed.load_earlier().await?);
+  assert_eq!(feed.view().state().history_source, HistorySource::Native);
   terminal_generation(&terminal, Some(&file), "Fourth response.", false).await?;
   assert!(contains(feed.view(), PROMPT));
   assert_eq!(

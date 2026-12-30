@@ -259,15 +259,9 @@ impl ViewerService {
       previous.and_then(|p| p.reading.as_ref()),
       |seek| {
         let view = self.relay.viewport(&locator, &tail, info, seek)?;
-        self.relay.remember_window(
-          &locator,
-          &view.display,
-          crate::relay::WindowInfo {
-            event_offset: view.start,
-            has_earlier: view.has_earlier,
-            ..info.clone()
-          },
-        )?;
+        self
+          .relay
+          .remember_window(&locator, &view.display, info.for_viewport(&view))?;
         Ok(view)
       },
     )?;
@@ -313,7 +307,7 @@ impl ViewerService {
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
   ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
-    let mut loaded = SessionWindow::new(super::tests::loaded_session(vec![]).into(), None);
+    let mut loaded = SessionWindow::detached(super::tests::loaded_session(vec![]).into());
     loaded.state.events = events;
     self.project_window(
       RetainedWindow {
@@ -534,6 +528,7 @@ impl ViewerService {
         events,
         next_cursor: None,
         previous_cursor: has_earlier.then(|| identity.history_cursor(start)),
+        history_source: loaded.history_source,
         history_status: loaded.history_status,
         follow_error: self.page_follow_error(&locator),
         attention_revision,

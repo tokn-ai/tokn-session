@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use tokn_session_client::AgentClient;
+use crate::catalog::SessionCatalog;
 use tokn_session_core::Provider;
 
 use crate::{
@@ -33,13 +33,13 @@ impl SnapshotTailer {
   }
 
   pub fn matches_path(&self, path: &std::path::Path) -> bool {
-    !path.file_name().is_some_and(|name| name == "workbuddy.db-shm")
+    path.file_name().is_none_or(|name| name != "workbuddy.db-shm")
       && (path.starts_with(&self.root.path) || self.root.path.starts_with(path))
   }
 
   pub fn scan(&mut self, publish: bool, native: bool, replay: NewFileReplay) -> Result<TailUpdate, String> {
     let mut update = TailUpdate::default();
-    let headers = match AgentClient::list_session_headers(self.root.provider, Some(self.root.path.clone())) {
+    let headers = match SessionCatalog::list_session_headers(self.root.provider, Some(self.root.path.clone())) {
       Ok(headers) => headers,
       Err(error) => {
         update.warnings.push(error);
@@ -83,7 +83,7 @@ impl SnapshotTailer {
           .batch
           .records
           .into_iter()
-          .map(|row| tokn_session_opencode::CompactRecord::Changed(std::sync::Arc::new(row))),
+          .map(|row| tokn_session_core::SnapshotRecord::Changed(std::sync::Arc::new(row))),
         publish,
       )?;
       if new {

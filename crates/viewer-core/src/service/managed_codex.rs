@@ -2,42 +2,16 @@
 //! activation and notification revision in the indexer's existing source
 //! precondition, so closing or replacing an owner invalidates its activity.
 use super::*;
-use std::time::{Duration, Instant};
-use tokn_session_source::reader::managed_codex::{ActivityReader, Thread};
+use std::time::Duration;
+use tokn_session_service::activity::NativeActivityReaders;
 
 #[derive(Default)]
 pub(super) struct Sources {
   revisions: Mutex<HashMap<PathBuf, String>>,
-  readers: Mutex<HashMap<SessionLocator, (Instant, ActivityReader)>>,
+  pub(super) readers: NativeActivityReaders,
 }
 
 impl Sources {
-  pub(super) fn activity(
-    &self,
-    locator: &SessionLocator,
-    header: &SessionHeader,
-    thread: Arc<dyn Thread>,
-  ) -> Result<tokn_session_engine::Activity, String> {
-    let previous = self.readers.lock().unwrap().remove(locator);
-    let mut reader = match previous {
-      Some((_, reader)) if reader.same_owner(thread.as_ref()) => reader,
-      _ => ActivityReader::new(&locator.session_id, thread),
-    };
-    // Never hold either index lock during a native page read.
-    let activity = reader.read(header)?;
-    let mut readers = self.readers.lock().unwrap();
-    if readers.len() >= 32
-      && let Some(oldest) = readers
-        .iter()
-        .min_by_key(|(_, (used, _))| *used)
-        .map(|(id, _)| id.clone())
-    {
-      readers.remove(&oldest);
-    }
-    readers.insert(locator.clone(), (Instant::now(), reader));
-    Ok(activity)
-  }
-
   fn update(&self, next: HashMap<PathBuf, String>) -> BTreeSet<PathBuf> {
     let mut revisions = self.revisions.lock().unwrap();
     let changed = revisions
@@ -46,11 +20,7 @@ impl Sources {
       .filter(|key| revisions.get(*key) != next.get(*key))
       .cloned()
       .collect();
-    self
-      .readers
-      .lock()
-      .unwrap()
-      .retain(|locator, _| next.contains_key(&locator.source_path));
+    self.readers.retain(|locator| next.contains_key(&locator.source_path));
     *revisions = next;
     changed
   }

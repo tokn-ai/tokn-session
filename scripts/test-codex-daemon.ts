@@ -26,6 +26,7 @@ if (!cli || !suite) throw new Error("Missing SDK test executables.");
 for (const test of [
   "cli_daemon::inherits_native_tools_and_follows_a_second_client",
   "external_writer::cli_daemon_queues_once_for_an_external_writer",
+  "managed_history::sdk_follows_native_codex_history_across_ownership_changes",
 ]) {
   // Keep Unix socket paths short, including on macOS.
   const root = mkdtempSync("/tmp/tokn-codex-");

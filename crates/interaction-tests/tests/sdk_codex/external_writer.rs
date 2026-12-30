@@ -1,6 +1,10 @@
 //! Two independent, real app servers share a disposable Codex home. The
 //! writer holds the first turn open until the daemon has acknowledged Send.
-use super::{MODEL, model_config, model_tools, profile_input};
+use super::{
+  MODEL,
+  managed_history::{contains, wait_for},
+  model_config, model_tools, profile_input,
+};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, EndpointOptions, LaunchOptions, ThreadOptions};
 use tokn_interaction_core::{Command, DeliveryMode, InteractionAdapter, InteractionRequest, MessageInput, Reply};
@@ -102,6 +106,18 @@ async fn queue_for_other_writer(cli_daemon: bool) -> TestResult {
   })
   .await??;
   let session = client.session_by_key(key);
+  // Start by observing a thread that Tokn has never activated. Keep the
+  // original subscription through the explicit send and both completions.
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  let mut feed = session.follow(UpdateLevel::Messages).await?;
+  wait_for(&mut feed, |view| contains(view, FIRST)).await?;
+  assert!(!contains(feed.view(), QUEUED));
+  assert_eq!(
+    feed.view().state().history_source,
+    tokn_session_sdk::HistorySource::Storage
+  );
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(model.requests().len(), 1);
   let message = Message::new(Uuid::new_v4(), QUEUED);
   let lookup = session.prepare_input_receipt(&message).await?;
   for _ in 0..2 {
@@ -120,20 +136,8 @@ async fn queue_for_other_writer(cli_daemon: bool) -> TestResult {
   );
   gate.release();
   model_tools(&model, 2, QUEUED).await?;
-  let mut feed = session.follow(UpdateLevel::Messages).await?;
-  tokio::time::timeout(Duration::from_secs(20), async {
-    loop {
-      if feed
-        .view()
-        .timeline()
-        .any(|row| row.summary.contains("Queued local result."))
-      {
-        return Ok::<_, tokn_session_sdk::Error>(());
-      }
-      assert!(feed.next().await?.is_some());
-    }
-  })
-  .await??;
+  wait_for(&mut feed, |view| contains(view, "Queued local result.")).await?;
+  assert!(contains(feed.view(), "First local result."));
   assert_eq!(
     feed
       .view()

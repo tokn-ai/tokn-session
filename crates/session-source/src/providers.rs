@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tokn_session_client::AgentClient;
+use crate::catalog::SessionCatalog;
 use tokn_session_core::Provider;
 use tokn_session_dsh::DshSessionSource;
 use tokn_session_grok::GrokSessionSource;
@@ -23,7 +23,7 @@ pub fn database(provider: Provider, path: Option<PathBuf>) -> OpenCodeSessionSou
 /// Resolve provider-owned storage configuration for the shared reader and standalone feeds.
 pub fn provider_roots(provider: Provider, path: Option<PathBuf>) -> Result<Vec<ProviderRoot>, String> {
   let paths = match provider {
-    Provider::Codex | Provider::Pi => AgentClient::file_session_roots(provider, path)?,
+    Provider::Codex | Provider::Pi => SessionCatalog::file_session_roots(provider, path)?,
     Provider::OpenCode | Provider::ZCode => vec![database(provider, path).database_path()?],
     Provider::WorkBuddy => vec![WorkBuddySessionSource::new(path).config_dir()?],
     Provider::Dsh => vec![DshSessionSource::new(path).session_root()?],

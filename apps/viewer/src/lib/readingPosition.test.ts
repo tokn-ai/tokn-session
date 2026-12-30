@@ -9,7 +9,7 @@ const position: ReadingPosition = {
 };
 const event = (slot_key: string) => ({ event_key: `window.new.${slot_key}`, slot_key, type: "message", timestamp: null } as TimelineItem);
 const page = (events: TimelineItem[], previous_cursor: string | null = null): SessionView => ({
-  timeline: events, previous_cursor, next_cursor: null, total_events: events.length, history_status: "complete", attention_revision: "4",
+  timeline: events, previous_cursor, next_cursor: null, total_events: events.length, history_source: "storage", history_status: "complete", attention_revision: "4",
 });
 
 beforeEach(() => { localStorage.clear(); selectMachine(); });

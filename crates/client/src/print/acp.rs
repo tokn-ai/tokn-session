@@ -126,7 +126,7 @@ pub(super) async fn run_prompt(
               let _ = adapter.execute(InteractionRequest {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 target: target.clone(),
-                command: Command::CancelTurn,
+                command: Command::CancelTurn {execution_id:None},
               }).await;
               return Err(format!("{label} requested an interaction that this non-interactive ACP command cannot approve; the request was denied. Run {label} interactively to continue."));
             }

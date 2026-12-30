@@ -333,7 +333,10 @@ impl PiAdapter {
       Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
         "This adapter does not expose live subagent management",
       )),
-      Command::CancelTurn => {
+      Command::CancelTurn { execution_id: Some(_) } => Err(InteractionError::unsupported(
+        "This runtime does not support execution-specific cancellation",
+      )),
+      Command::CancelTurn { execution_id: None } => {
         self.inner.cancel_interactions().await?;
         self.inner.rpc(wire::Command::Abort, true).await?;
         Ok(Reply::Acknowledged)

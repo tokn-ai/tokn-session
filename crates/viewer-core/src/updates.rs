@@ -42,36 +42,36 @@ impl Projector for ViewerService {
 }
 
 impl ViewerService {
-  fn delivery(&self) -> SessionDelivery<'_> {
-    SessionDelivery {
-      updates: &self.updates,
-      session_scope: self.session_scope.clone(),
-      source: self,
-    }
+  pub(crate) fn session_service(
+    &self,
+  ) -> tokn_session_service::SessionService<crate::service::SessionHost<'_>, tokn_session_service::Publication<'_>> {
+    tokn_session_service::SessionService::new(self.session_scope.clone())
+      .with_publication(self, &self.updates)
+      .with_interactions(crate::service::SessionHost(self))
   }
 
   pub(crate) fn valid_subscription_id(&self, id: &str) -> bool {
-    self.delivery().valid_subscription_id(id)
+    self.session_service().valid_subscription_id(id)
   }
 
   pub fn open_session(&self, request: OpenSessionRequest) -> Result<SessionUpdate, String> {
-    self.delivery().open_session(request)
+    self.session_service().open_session(request)
   }
   pub fn release_session(&self, request: SessionReleaseRequest) -> Result<SessionReleaseResponse, String> {
-    self.delivery().release_session(request)
+    self.session_service().release_session(request)
   }
   pub fn renew_session_subscriptions(&self, ids: &[String]) -> Result<SessionSubscriptionRenewal, String> {
-    self.delivery().renew_session_subscriptions(ids)
+    self.session_service().renew_session_subscriptions(ids)
   }
   pub(crate) fn invalidate_session_subscriptions(&self, key: Option<&str>) -> Vec<SessionReleaseRequest> {
-    self.delivery().invalidate_session_subscriptions(key)
+    self.session_service().invalidate_session_subscriptions(key)
   }
   pub(crate) fn publish_session_updates(&self, key: Option<&str>) -> Vec<SessionUpdate> {
-    self.delivery().publish_session_updates(key)
+    self.session_service().publish_session_updates(key)
   }
   #[cfg(test)]
   pub(crate) fn all_displays_current(&self, key: &str) -> bool {
-    self.delivery().all_displays_current(key)
+    self.session_service().all_displays_current(key)
   }
 }
 /// An All response already owns the bounded JSON bodies. Serialize the

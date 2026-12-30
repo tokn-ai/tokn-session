@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tokn_session_engine::Activity;
-use tokn_session_source::activity::ActivityReaders;
+use tokn_session_service::activity::ActivityReaders;
 
-use tokn_session_client::{AgentClient, SessionHeader};
+use tokn_session_core::SessionHeader;
 use tokn_session_core::{FileSessionCatalog, SessionHeaderCatalog};
+use tokn_session_source::catalog::SessionCatalog;
 
 use crate::model::{SessionLocator, ViewerProvider};
 
@@ -163,35 +164,35 @@ impl ViewerRepository for NativeRepository {
   }
 
   fn session_catalog_roots(&self, provider: ViewerProvider) -> Result<Option<Vec<PathBuf>>, String> {
-    AgentClient::session_catalog_roots(provider, None).map(Some)
+    SessionCatalog::session_catalog_roots(provider, None).map(Some)
   }
 
   fn list_session_header_catalog(&self, provider: ViewerProvider) -> Result<SessionHeaderCatalog, String> {
-    AgentClient::list_session_header_catalog(provider, None)
+    SessionCatalog::list_session_header_catalog(provider, None)
   }
 
   fn file_session_catalog(&self, provider: ViewerProvider) -> Result<FileSessionCatalog, String> {
-    AgentClient::file_session_catalog(provider, None)
+    SessionCatalog::file_session_catalog(provider, None)
   }
 
   fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
-    AgentClient::list_session_headers(provider, None)
+    SessionCatalog::list_session_headers(provider, None)
   }
 
   fn file_session_roots(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
-    AgentClient::file_session_roots(provider, None)
+    SessionCatalog::file_session_roots(provider, None)
   }
 
   fn file_session_paths(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
-    AgentClient::file_session_paths(provider, None)
+    SessionCatalog::file_session_paths(provider, None)
   }
 
   fn apply_catalog_metadata(&self, provider: ViewerProvider, headers: &mut [SessionHeader]) -> Result<(), String> {
-    AgentClient::apply_catalog_metadata(provider, None, headers)
+    SessionCatalog::apply_catalog_metadata(provider, None, headers)
   }
 
   fn session_header_at_path(&self, provider: ViewerProvider, path: &Path) -> Result<SessionHeader, String> {
-    AgentClient::session_header_at_path(provider, None, path)
+    SessionCatalog::session_header_at_path(provider, None, path)
   }
 
   fn session_header_exact(
@@ -305,23 +306,17 @@ mod tests {
         repository.session_body_indexing(&locator).unwrap(),
         SessionBodyIndexing::Ready
       );
-      let header = tokn_session_client::AgentClient::resolve_session(
+      let header = tokn_session_source::catalog::SessionCatalog::resolve_session(
         provider,
         Some(directory.path().into()),
         path.to_str().unwrap(),
       )
       .unwrap();
-      let entry = tokn_session_source::SourceEntry::new(provider, header).unwrap();
-      let loaded = tokn_session_source::reader::SessionReader::open(
-        entry,
-        tokn_session_source::reader::NativePayloads::Disabled,
-        directory.path().into(),
-        None,
-        tokn_session_source::reader::ReadMode::Window,
-        tokn_session_source::reader::PresentationSource::Provider,
-      )
-      .unwrap();
-      assert_eq!(loaded.snapshot.entry.header.id, "unwritten");
+      let report = tokn_session_service::local::LocalSession::selected(provider, Some(directory.path().into()), header)
+        .unwrap()
+        .report()
+        .unwrap();
+      assert_eq!(report.header.id, "unwritten");
     }
   }
 

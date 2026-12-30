@@ -4,6 +4,16 @@ use serde_json::Value;
 use std::borrow::Cow;
 pub use tokn_session_core::{Provider, SessionHistoryStatus as HistoryStatus};
 
+/// Where the committed window came from. This describes observation only.
+/// A native reader can be read-only, and a storage reader can queue input.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySource {
+  Storage,
+  Native,
+  Relay,
+}
+
 pub mod images {
   use serde::{Deserialize, Serialize};
   /// UTF-16 offsets of one complete Markdown image node in canonical message text.

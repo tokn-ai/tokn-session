@@ -344,7 +344,9 @@ async fn exercise(adapter: CodexAdapter, work: &Path, gate: Option<ModelGate>) -
   .await?;
   working(&mut events).await?;
   assert!(matches!(
-    adapter.execute(request(&target, "cancel", Command::CancelTurn)).await?,
+    adapter
+      .execute(request(&target, "cancel", Command::CancelTurn { execution_id: None }))
+      .await?,
     Reply::Acknowledged
   ));
   next_matching(&mut events, |event| {

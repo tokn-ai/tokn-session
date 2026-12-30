@@ -1,8 +1,8 @@
 use super::*;
 use crate::service::tests::{key_for, loaded_session, message_event_with_role, service_with_session, tool_call};
 use tokn_session_engine::RecordEdit;
-use tokn_session_source::journal::History;
-use tokn_session_source::window::WindowSource;
+use tokn_session_service::testing::History;
+use tokn_session_service::testing::WindowSource;
 
 fn record(id: usize, events: Vec<AgentEvent>) -> tokn_session_source::SourceRecord {
   serde_json::from_value(json!({
@@ -135,13 +135,7 @@ fn compact_window_preserves_steps_outputs_and_all_observations() {
   ];
   let mut history = History::new().unwrap();
   history.append_cancellable(&rows, None).unwrap();
-  let source = WindowSource {
-    history,
-    offset: 0,
-    include_native: false,
-    reader: Default::default(),
-    compact_codex: true,
-  };
+  let source = WindowSource::fixture(history, 0, false);
   let mut complete = Events::default().transaction();
   let mut compact = Events::default().transaction();
   for row in rows {
@@ -154,11 +148,11 @@ fn compact_window_preserves_steps_outputs_and_all_observations() {
     compact = compact.apply(RecordEdit::Append, record, bytes).unwrap();
   }
   let service = service_with_session(loaded_session(vec![]));
-  let mut full = SessionWindow::new(loaded_session(vec![]).into(), None);
+  let mut full = SessionWindow::detached(loaded_session(vec![]).into());
   full.state.events = complete.commit();
   let mut state = tokn_session_engine::SessionState::from(loaded_session(vec![]));
   state.events = compact.commit();
-  let display = SessionWindow::new(state, Some(Box::new(source)));
+  let display = source.display(state);
   assert!(display.inspect().native(1).unwrap().is_none());
   assert!(display.events.iter().any(AgentEvent::is_response_cancelled));
   let expected = project(&service, full);
@@ -178,15 +172,9 @@ fn explicit_null_output_clears_previous_progress_on_inspection() {
   ];
   let mut history = History::new().unwrap();
   history.append_cancellable(std::slice::from_ref(&row), None).unwrap();
-  let source = WindowSource {
-    history,
-    offset: 0,
-    include_native: false,
-    reader: Default::default(),
-    compact_codex: true,
-  };
+  let source = WindowSource::fixture(history, 0, false);
   source.compact(&mut row.record).unwrap();
-  let display = SessionWindow::new(loaded_session(row.record.events).into(), Some(Box::new(source)));
+  let display = source.display(loaded_session(row.record.events).into());
   let operation = display.events.tool(0).unwrap();
   assert_eq!(operation.source_event_indices, [0, 1, 2]);
   for mut reader in [display.inspect(), display.inspect_all()] {
@@ -208,17 +196,8 @@ fn detail_keeps_the_original_page_and_redacts_siblings_before_clipping() {
   ];
   let mut history = History::new().unwrap();
   history.append_cancellable(&rows, None).unwrap();
-  let source = WindowSource {
-    history: history.clone(),
-    offset: 1,
-    include_native: true,
-    reader: Default::default(),
-    compact_codex: true,
-  };
-  let display = SessionWindow::new(
-    loaded_session(vec![visible.clone(), visible.clone()]).into(),
-    Some(Box::new(source)),
-  );
+  let source = WindowSource::fixture(history.clone(), 1, true);
+  let display = source.display(loaded_session(vec![visible.clone(), visible.clone()]).into());
   let mut other = History::new().unwrap();
   other
     .append_cancellable(&[record(0, vec![visible.clone()])], None)

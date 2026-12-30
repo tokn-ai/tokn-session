@@ -339,7 +339,10 @@ async fn queue_admission_is_early_and_permissions_follow_native_generations() {
     let description = format!("{event:?}");
     assert!(!description.contains("private queue"));
   }
-  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   let next = event(&mut events, |kind| {
     matches!(kind, RuntimeEventKind::InteractionRequested(_))
   })
@@ -393,7 +396,7 @@ async fn queue_admission_is_early_and_permissions_follow_native_generations() {
     matches!(kind, RuntimeEventKind::State(state) if state.status == ExecutionState::Running && state.pending_inputs == Some(1))
   }).await;
   let unowned = adapter
-    .execute(request(&target, Command::CancelTurn))
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
     .await
     .unwrap_err();
   assert_eq!(unowned.kind, ErrorKind::Conflict);
@@ -418,7 +421,10 @@ async fn foreign_queue_event_and_removed_terminal_do_not_confirm_admission() {
     .await
     .unwrap_err();
   assert_eq!(missing.kind, ErrorKind::Uncertain);
-  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   assert!(active.await.unwrap().is_ok());
 }
 
@@ -794,7 +800,10 @@ async fn refuses_to_change_mcp_servers_during_a_running_turn() {
       .kind,
     ErrorKind::Conflict,
   );
-  adapter.execute(request(target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   let _ = task.await.unwrap();
   let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
   assert!(!trace.lines().any(|method| method == "_x.ai/session/update_mcp_servers"));
@@ -1013,7 +1022,10 @@ async fn stop_cancels_pending_permission_and_waits_for_native_terminal_state() {
     !send.is_finished(),
     "Permission request cannot complete prompt admission"
   );
-  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   send.await.unwrap().unwrap();
   event(
     &mut events,
@@ -1040,7 +1052,10 @@ async fn stop_on_first_running_is_ordered_after_prompt_dispatch() {
     |kind| matches!(kind,RuntimeEventKind::State(state) if state.status==ExecutionState::Running),
   )
   .await;
-  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  adapter
+    .execute(request(&target, Command::CancelTurn { execution_id: None }))
+    .await
+    .unwrap();
   send.await.unwrap().unwrap();
   event(
     &mut events,

@@ -1,6 +1,6 @@
 use rusqlite::Connection;
-use tokn_session_core::{AgentEvent, Phase, Role};
-use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionSource};
+use tokn_session_core::{AgentEvent, Phase, Role, SnapshotRecord};
+use tokn_session_opencode::{OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionSource};
 
 fn fixture() -> (tempfile::TempDir, Connection, OpenCodeSessionSource) {
   let directory = tempfile::tempdir().unwrap();
@@ -191,7 +191,7 @@ fn compact_reads_reconcile_timestamp_free_v2_edits_and_keep_sequence_order() {
   let first = source
     .load_session_records_compact_exact("ses_v2", true, &mut cache)
     .unwrap();
-  assert!(matches!(&first.records[1],CompactRecord::Changed(user) if user.record_id=="v2:msg_user"));
+  assert!(matches!(&first.records[1],SnapshotRecord::Changed(user) if user.record_id=="v2:msg_user"));
   let unchanged = source
     .load_session_records_compact_exact("ses_v2", true, &mut cache)
     .unwrap();
@@ -199,7 +199,7 @@ fn compact_reads_reconcile_timestamp_free_v2_edits_and_keep_sequence_order() {
     unchanged
       .records
       .iter()
-      .all(|record| matches!(record, CompactRecord::Reused(_)))
+      .all(|record| matches!(record, SnapshotRecord::Reused(_)))
   );
   connection
     .execute(
@@ -210,8 +210,8 @@ fn compact_reads_reconcile_timestamp_free_v2_edits_and_keep_sequence_order() {
   let next = source
     .load_session_records_compact_exact("ses_v2", true, &mut cache)
     .unwrap();
-  assert!(matches!(&next.records[1], CompactRecord::Reused(1)));
-  let CompactRecord::Changed(answer) = &next.records[2] else {
+  assert!(matches!(&next.records[1], SnapshotRecord::Reused(1)));
+  let SnapshotRecord::Changed(answer) = &next.records[2] else {
     panic!("expected the edited answer");
   };
   assert!(
