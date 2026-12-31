@@ -155,8 +155,8 @@ impl Activity {
   }
 
   pub fn observe_at(&mut self, event: &AgentEvent, position: usize) {
-    // Keep the last preview, but never join text across an intervening
-    // observation. In particular, a hidden record can end an open fragment.
+    // A goal snapshot is independent of an identified message in the
+    // same session. Other intervening records still end an open fragment.
     let previous = self.assistant_stream.take();
     if event.is_hidden() {
       return;
@@ -166,6 +166,15 @@ impl Activity {
       && message.role == Role::Assistant
     {
       self.observe_assistant(message, previous);
+    } else if let AgentEvent::GoalUpdated(goal) = event
+      && let Some(session) = &goal.session_id
+    {
+      let id: [u8; 32] = Sha256::digest(session.as_bytes()).into();
+      self.assistant_stream = previous.filter(|stream| {
+        stream.identity.message_id.is_some()
+          && stream.identity.provider == goal.provider
+          && stream.identity.session_id == Some(id)
+      });
     }
     self.questions.observe(event, position);
     self.question_attention = self.questions.summary();

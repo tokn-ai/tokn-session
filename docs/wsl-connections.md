@@ -26,9 +26,10 @@ Viewer endpoint of a running daemon or standalone Viewer API. The Linux
 daemon owns the session index, history, provider connections and actions.
 With the same Linux user and Codex home, the [shared Codex profile](viewer-rpc-runtimes.md#codex-cli-daemon)
 lets Tokn and ordinary `codex` commands use the same Codex app-server.
-The Linux host can follow active threads from other clients on that daemon
-without joining them. Windows shows **Following** while the host reads native
-turn pages. Reading never starts or resumes an agent. The Windows connection uses
+The Linux host automatically joins active threads on that daemon for
+streaming events and leaves the subscription when the turn settles.
+Windows shows **Following** for native history without a control binding.
+Opening saved history uses read-only turn pages. The Windows connection uses
 the hosted Viewer permissions. [Private Codex command review](viewer-rpc-runtimes.md#private-codex-command-review)
 requires a trusted Desktop process on the Linux host.
 

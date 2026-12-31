@@ -231,8 +231,9 @@ impl Events {
     self.get_display(anchor).expect("invalid item anchor")
   }
 
-  pub fn text_sources(&self, anchor: usize) -> Option<std::ops::Range<usize>> {
-    self.projection.text.get(&anchor).map(|block| anchor..block.end)
+  pub fn text_sources(&self, anchor: usize) -> Option<impl DoubleEndedIterator<Item = usize> + '_> {
+    let end = self.projection.text.get(&anchor)?.end;
+    Some((anchor..end).filter(move |index| self.projection.slots[*index].anchor == anchor))
   }
 
   pub fn anchor(&self, index: usize) -> Option<usize> {

@@ -32,7 +32,12 @@ impl RpcRuntimeManager {
   pub(crate) fn history_resolver(&self) -> HistoryResolver {
     let host = Arc::downgrade(&self.0);
     Arc::new(move |locator| match host.upgrade() {
-      Some(inner) => Self(inner).native_history(locator),
+      Some(inner) => {
+        let manager = Self(inner);
+        #[cfg(unix)]
+        manager.prepare_saved(locator);
+        manager.native_history(locator)
+      }
       None => Ok(None),
     })
   }
@@ -50,6 +55,14 @@ impl RpcRuntimeManager {
       manager: Arc::downgrade(&self.0),
       locator: locator.clone(),
     })
+  }
+
+  // Never bypass an explicit external binding or a recovering owner.
+  pub(super) fn can_observe(&self, key: &str, id: &str) -> bool {
+    !self.binding_needs_recovery(key)
+      && self
+        .native_bindings(Provider::Codex, id)
+        .is_ok_and(|bindings| bindings.is_empty())
   }
 
   fn codex_history(&self, locator: &SessionLocator) -> Option<tokn_codex_adapter::ThreadHistory> {
@@ -70,18 +83,19 @@ impl RpcRuntimeManager {
         adapter.managed_history(target)
       })
       .or_else(|| {
-        let history = self.0.observed.borrow().get(&key)?.clone();
-        // Never bypass an explicit external binding or a recovering owner.
-        if history.changes().has_changed().is_err()
-          || self.binding_needs_recovery(&key)
-          || !self
-            .native_bindings(Provider::Codex, &locator.session_id)
-            .ok()?
-            .is_empty()
-        {
-          return None;
-        }
-        Some(history)
+        let observed = self.0.observed.borrow().get(&key).cloned();
+        #[cfg(unix)]
+        let observed = observed.or_else(|| {
+          self
+            .0
+            .saved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .get(&key)
+        });
+        observed
+          .filter(|history| history.changes().has_changed().is_ok() && self.can_observe(&key, &locator.session_id))
       })
   }
 }
@@ -92,6 +106,14 @@ impl crate::ViewerService {
   pub async fn read_managed_codex_history(&self, request: Request) -> Result<Reply, String> {
     self.check_session_scope(&request.session_key)?;
     let locator = decode_session_key(&request.session_key)?;
+    #[cfg(unix)]
+    if matches!(request.read, Read::Owner) {
+      let manager = self.sessions.runtimes.clone();
+      let selected = locator.clone();
+      tokio::task::spawn_blocking(move || manager.prepare_saved(&selected))
+        .await
+        .map_err(|_| "Failed to resolve saved Codex history")?;
+    }
     let Some(thread) = self.sessions.runtimes.native_thread(&locator) else {
       return Ok(Reply::Unowned);
     };
@@ -115,6 +137,13 @@ impl crate::ViewerService {
           .collect::<Result<_, _>>()?;
         Ok(Reply::Events {
           context: batch.context,
+          initial_turn: batch
+            .initial_turn
+            .as_deref()
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|_| "Invalid Codex initial turn")?
+            .map(str::to_owned),
           revision: batch.revision,
           requires_page: batch.requires_page,
           events,
@@ -169,6 +198,7 @@ impl Thread for NativeThread {
     let batch = self.history.events_after(revision).map_err(|e| e.to_string())?;
     Ok(Batch {
       context: batch.context,
+      initial_turn: batch.initial_turn,
       revision: batch.revision,
       requires_page: batch.requires_page,
       events: batch.events,

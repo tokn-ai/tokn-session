@@ -68,6 +68,7 @@ impl Thread for Owner {
     let pos = revision.unwrap_or_default() as usize;
     Ok(Batch {
       context: None,
+      initial_turn: None,
       requires_page: (revision.is_none() && !state.pages.is_empty()) || pos < state.lost,
       revision: state.frames.len() as u64,
       events: state.frames[pos.max(state.lost)..].to_vec(),

@@ -1,5 +1,5 @@
-//! Passive access is a history source only. It never enters the interaction
-//! coordinator, takes a session lease, or supplies a callback or Stop target.
+//! Secondary subscriptions are history sources only. They never enter the
+//! interaction coordinator, take a lease, or supply a callback or Stop target.
 use super::*;
 use crate::model::{SessionLocator, ViewerProvider, encode_session_key};
 use std::{path::Path, time::Duration};
@@ -34,6 +34,7 @@ impl RpcRuntimeManager {
             }
           } => {}
         }
+        self.0.saved.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.publish_observed(BTreeMap::new());
       }
       tokio::time::sleep(RETRY).await;
@@ -68,45 +69,52 @@ impl RpcRuntimeManager {
         .is_ok_and(|bindings| bindings.is_empty())
     };
     let sessions = socket.home().join("sessions");
-    let mut roster = observer.next(bound).await;
-    while let Ok(threads) = roster {
-      let complete = self.publish_verified(&sessions, &threads).await;
-      let next = observer.next(bound);
-      tokio::pin!(next);
-      // A thread can become active before its first header reaches disk.
-      // Keep processing notifications during the short registration retry.
-      if !complete {
-        if let Ok(newer) = tokio::time::timeout(HEADER_RETRY, &mut next).await {
-          roster = newer;
-          continue;
+    *self.0.saved.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(codex_saved::SavedHistory::new(
+      socket.home(),
+      observer.reader(),
+    )));
+    while let Ok(threads) = observer.next(bound).await {
+      for attempt in 0..2 {
+        let sessions = sessions.clone();
+        let roster = threads.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+          roster
+            .into_iter()
+            .filter_map(|thread| {
+              let key = verified_key(&sessions, &thread.path, &thread.id)?;
+              Some((key, thread))
+            })
+            .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let complete = verified.len() == threads.len();
+        let eligible: Vec<ObservedThread> = verified
+          .iter()
+          .filter(|(key, _)| !self.binding_needs_recovery(key))
+          .map(|(_, thread)| thread.clone())
+          .collect();
+        if observer.subscribe_verified(&eligible, bound).await.is_err() {
+          return;
         }
-        self.publish_verified(&sessions, &threads).await;
+        self.publish_observed(
+          verified
+            .into_iter()
+            .map(|(key, thread)| (key, thread.history))
+            .collect(),
+        );
+        // The writer may announce a thread before persisting its header.
+        // The ordered socket pump continues buffering events during retry.
+        if complete || attempt == 1 {
+          break;
+        }
+        tokio::time::sleep(HEADER_RETRY).await;
       }
-      roster = next.await;
     }
   }
 
-  async fn publish_verified(&self, sessions: &Path, threads: &[ObservedThread]) -> bool {
-    let sessions = sessions.to_owned();
-    let roster = threads.to_vec();
-    let verified = tokio::task::spawn_blocking(move || {
-      roster
-        .into_iter()
-        .filter_map(|thread| {
-          let key = verified_key(&sessions, &thread.path, &thread.id)?;
-          Some((key, thread.history))
-        })
-        .collect::<BTreeMap<_, _>>()
-    })
-    .await
-    .unwrap_or_default();
-    let complete = verified.len() == threads.len();
-    self.publish_observed(verified);
-    complete
-  }
-
   fn publish_observed(&self, next: BTreeMap<String, ThreadHistory>) {
-    self.0.observed.send_if_modified(move |current| {
+    let changed = self.0.observed.send_if_modified(move |current| {
       if current.len() == next.len()
         && next.iter().all(|(key, stream)| {
           current
@@ -119,10 +127,14 @@ impl RpcRuntimeManager {
       *current = next;
       true
     });
+    // Wake any saved reader after its replacement has been published.
+    if changed && let Some(saved) = self.0.saved.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+      saved.retire_observed(&self.0.observed.borrow());
+    }
   }
 }
 
-fn verified_key(sessions: &Path, path: &Path, id: &str) -> Option<String> {
+pub(super) fn verified_key(sessions: &Path, path: &Path, id: &str) -> Option<String> {
   let path = path.canonicalize().ok()?;
   if !path.starts_with(sessions) || path.extension()? != "jsonl" || !path.is_file() {
     return None;

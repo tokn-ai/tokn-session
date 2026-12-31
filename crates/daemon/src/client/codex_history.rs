@@ -106,6 +106,7 @@ impl Thread for RemoteThread {
     if after == Some(revision) {
       return Ok(Batch {
         context: None,
+        initial_turn: None,
         revision,
         requires_page: false,
         events: Vec::new(),
@@ -117,6 +118,7 @@ impl Thread for RemoteThread {
     };
     let Reply::Events {
       context,
+      initial_turn,
       revision,
       requires_page,
       events,
@@ -126,6 +128,7 @@ impl Thread for RemoteThread {
     };
     Ok(Batch {
       context,
+      initial_turn: initial_turn.map(|turn| turn.into_bytes().into()),
       revision,
       requires_page,
       events: events.into_iter().map(|text| text.into_bytes().into()).collect(),

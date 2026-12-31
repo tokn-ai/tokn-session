@@ -1,11 +1,15 @@
-//! A read-only connection to an already running Codex CLI daemon. It has no
+//! A secondary client of an already running Codex CLI daemon. It has no
 //! InteractionAdapter, control binding, callback broker or process handle.
 //! Global thread notifications are hints: only the loaded roster plus a
 //! matching metadata read can identify an observable local thread.
 use super::*;
 use futures_util::{StreamExt, stream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use tokio::{sync::watch, time::Instant};
+use std::sync::Weak;
+use tokio::time::Instant;
+
+mod subscription;
+pub(super) use subscription::PeerHistory;
 
 #[cfg(test)]
 mod tests;
@@ -57,11 +61,46 @@ pub struct ObservedThread {
   pub history: ThreadHistory,
 }
 
+/// A weak, read-only route to pages on this particular CLI daemon. Opening
+/// saved history cannot create a subscription, even if activity races it.
+#[derive(Clone)]
+pub struct CliHistoryReader {
+  transport: Weak<Transport>,
+}
+
+impl CliHistoryReader {
+  pub async fn saved(
+    &self,
+    id: &str,
+    expected: &Path,
+    changes: tokio::sync::watch::Receiver<u64>,
+  ) -> Option<ThreadHistory> {
+    if !roster::native_thread_id(id) {
+      return None;
+    }
+    let transport = self.transport.upgrade().filter(|t| !t.is_closed())?;
+    let thread = read_metadata(&transport, id).await?;
+    if !matches!(
+      thread.status,
+      wire::ThreadRosterStatus::NotLoaded | wire::ThreadRosterStatus::Idle
+    ) || thread.path.as_deref() != Some(expected)
+    {
+      return None;
+    }
+    // An imported or legacy thread can have metadata but no pageable
+    // transcript. Do not replace a readable file with an empty timeline.
+    if head(&transport, id).await?.data.is_empty() {
+      return None;
+    }
+    Some(ThreadHistory::saved(&transport, thread.context, changes))
+  }
+}
+
 struct Resident {
   thread: ObservedThread,
-  context: Arc<wire::ThreadHistoryContext>,
-  revision: watch::Sender<u64>,
+  context: wire::ThreadHistoryContext,
   active: bool,
+  attempted: bool,
   head: Option<wire::ThreadRevisionPage>,
 }
 
@@ -92,9 +131,7 @@ impl Notice {
       | "thread/deleted"
       | "thread/archived"
       | "thread/reverted"
-      | "turn/started"
-      | "turn/completed"
-      | "item/completed" => params["threadId"].as_str()?,
+      | "turn/completed" => params["threadId"].as_str()?,
       _ => return None,
     };
     roster::native_thread_id(id).then(|| Self {
@@ -112,6 +149,7 @@ fn unavailable() -> InteractionError {
 /// Dropping it retires all cursors, including in-flight reads.
 pub struct CliHistoryObserver {
   transport: Arc<Transport>,
+  replay: Arc<Mutex<PeerHistory>>,
   notices: mpsc::Receiver<Notice>,
   sessions: PathBuf,
   residents: BTreeMap<String, Resident>,
@@ -120,19 +158,48 @@ pub struct CliHistoryObserver {
 }
 
 impl CliHistoryObserver {
+  pub fn reader(&self) -> CliHistoryReader {
+    CliHistoryReader {
+      transport: Arc::downgrade(&self.transport),
+    }
+  }
+
   /// Never execute a launcher, create a socket, or connect to a profile URL.
   pub async fn connect(socket: &CliHistorySocket) -> Result<Self, InteractionError> {
     let home = socket.home();
     let path = home.join(SOCKET).canonicalize().map_err(|_| unavailable())?;
     let (transport, mut incoming) = Transport::unix_socket(&path, TIMEOUT, Some(socket.uid)).await?;
+    let replay = Arc::new(Mutex::new(PeerHistory::default()));
+    let weak = Arc::downgrade(&replay);
     let (sender, notices) = mpsc::channel(256);
     transport.track(tokio::spawn(async move {
       while let Some(message) = incoming.recv().await {
         match message {
-          Incoming::Response { result, reply, .. } => {
+          Incoming::Response {
+            method,
+            params,
+            result,
+            reply,
+            ..
+          } => {
+            let result = if method == "thread/resume" {
+              result.and_then(|value| {
+                let replay = weak.upgrade().ok_or_else(unavailable)?;
+                replay.lock().unwrap_or_else(|e| e.into_inner()).resumed(&params, value)
+              })
+            } else {
+              result
+            };
             let _ = reply.send(result);
           }
-          Incoming::Notification { method, params, .. } => {
+          Incoming::Notification { method, params, native } => {
+            let Some(replay) = weak.upgrade() else { break };
+            if let Some(id) = params["threadId"].as_str() {
+              replay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .notification(id, &method, native);
+            }
             if let Some(notice) = Notice::parse(&method, &params)
               && sender.try_send(notice).is_err()
             {
@@ -140,9 +207,10 @@ impl CliHistoryObserver {
               break;
             }
           }
-          Incoming::Native(_) => {}
-          // This connection cannot answer or resolve a writer's requests.
-          Incoming::Request { .. } | Incoming::Disconnected { .. } => break,
+          // Codex broadcasts pending approvals to joined clients. Never
+          // answer, decline, log or forward them from this connection.
+          Incoming::Request { .. } | Incoming::Native(_) => {}
+          Incoming::Disconnected { .. } => break,
         }
       }
     }));
@@ -164,6 +232,7 @@ impl CliHistoryObserver {
     transport.notify("initialized", json!({})).await?;
     Ok(Self {
       transport,
+      replay,
       notices,
       sessions: home.join("sessions"),
       residents: BTreeMap::new(),
@@ -186,6 +255,7 @@ impl CliHistoryObserver {
           while let Some(event) = notice {
             if event.retire {
               retired |= self.residents.remove(&event.id).is_some();
+              self.buffer().retire(&event.id);
               dirty.remove(&event.id);
             } else {
               dirty.insert(event.id);
@@ -221,13 +291,17 @@ impl CliHistoryObserver {
         self.reconcile = Instant::now() + RECONCILE;
       }
     }
-    // Codex sends lifecycle notifications to peers and item deltas to
-    // joined clients. Poll just the opaque revision of the newest turn.
+    let finished = self.release_inactive(is_bound).await?;
+    let following = self.following();
+    // Joined turns advance on notifications. Only use revision probes for
+    // passive readers, rejected joins and delayed terminal page commits.
     let due = Instant::now() >= self.probe;
     let reads = self
       .residents
       .iter()
-      .filter(|(id, r)| ((due && r.polling()) || dirty.contains(*id) || r.head.is_none()) && !is_bound(id))
+      .filter(|(id, r)| {
+        !following.contains(*id) && ((due && r.polling()) || dirty.contains(*id) || r.head.is_none()) && !is_bound(id)
+      })
       .map(|(id, _)| id.clone())
       .collect::<Vec<_>>();
     let transport = &self.transport;
@@ -240,13 +314,19 @@ impl CliHistoryObserver {
     while let Some((id, result)) = pending.next().await {
       let Some(page) = result else {
         self.residents.remove(&id);
+        self.buffer().retire(&id);
         publish = true;
         continue;
       };
       let resident = self.residents.get_mut(&id).expect("single observer");
       if resident.head.as_ref() != Some(&page) {
+        // A binding can disappear while the writer keeps the turn active.
+        // Republish it for verification without waiting for another hint.
+        publish |= resident.active && !resident.attempted && resident.head.is_none();
         resident.head = Some(page);
-        resident.revision.send_modify(|value| *value += 1);
+        if !finished.contains(&id) {
+          self.buffer().streams.rebase(&id, None);
+        }
       }
     }
     if due {
@@ -258,7 +338,13 @@ impl CliHistoryObserver {
   async fn refresh(&mut self, full: bool, dirty: &mut BTreeSet<String>) -> Result<bool, InteractionError> {
     let loaded = roster::loaded_thread_ids(&self.transport, MAX_SESSIONS).await?;
     let previous = self.residents.len();
-    self.residents.retain(|id, _| loaded.contains(id));
+    self.residents.retain(|id, _| {
+      if loaded.contains(id) {
+        return true;
+      }
+      self.replay.lock().unwrap_or_else(|e| e.into_inner()).retire(id);
+      false
+    });
     let mut changed = self.residents.len() != previous;
     let transport = &self.transport;
     let sessions = &self.sessions;
@@ -275,15 +361,17 @@ impl CliHistoryObserver {
     while let Some((id, result)) = pending.next().await {
       let Some((context, path, active)) = result else {
         changed |= self.residents.remove(&id).is_some();
+        self.buffer().retire(&id);
         continue;
       };
       if let Some(existing) = self.residents.get_mut(&id)
         && existing.thread.path == path
-        && existing.context.as_ref() == &context
+        && existing.context == context
       {
         if existing.active != active {
           changed = true;
           dirty.insert(id);
+          existing.attempted = false;
         }
         existing.active = active;
         continue;
@@ -291,21 +379,22 @@ impl CliHistoryObserver {
       // A peer can change models between turns. Retire the old reader
       // before publishing the new display context for the same thread ID.
       let replacing = self.residents.remove(&id).is_some();
+      if replacing {
+        self.buffer().retire(&id);
+      }
       // Do not hydrate every dormant thread on startup. A live thread stays
       // readable after completion until Codex unloads it.
       if !replacing && !active && !dirty.contains(&id) {
         continue;
       }
-      let (revision, changes) = watch::channel(0);
-      let context = Arc::new(context);
-      let history = ThreadHistory::observed(transport, context.clone(), changes);
+      let history = ThreadHistory::observed(transport, &self.replay, context.clone());
       changed = true;
       self.residents.insert(
         id.clone(),
         Resident {
           thread: ObservedThread { id, path, history },
           context,
-          revision,
+          attempted: false,
           active,
           head: None,
         },
@@ -315,19 +404,21 @@ impl CliHistoryObserver {
   }
 }
 
-async fn metadata(
-  transport: &Transport,
-  sessions: &Path,
-  id: &str,
-) -> Option<(wire::ThreadHistoryContext, PathBuf, bool)> {
+async fn read_metadata(transport: &Transport, id: &str) -> Option<wire::ObservedThreadMetadata> {
   let mut reply = transport
     .rpc_private("thread/read", json!({"threadId":id,"includeTurns":false}))
     .await
     .ok()?;
   let thread: wire::ObservedThreadMetadata = serde_json::from_value(reply.get_mut("thread")?.take()).ok()?;
-  if thread.ephemeral || thread.context.id != id {
-    return None;
-  }
+  (!thread.ephemeral && thread.context.id == id).then_some(thread)
+}
+
+async fn metadata(
+  transport: &Transport,
+  sessions: &Path,
+  id: &str,
+) -> Option<(wire::ThreadHistoryContext, PathBuf, bool)> {
+  let thread = read_metadata(transport, id).await?;
   let active = match thread.status {
     wire::ThreadRosterStatus::Idle => false,
     wire::ThreadRosterStatus::Active { .. } => true,

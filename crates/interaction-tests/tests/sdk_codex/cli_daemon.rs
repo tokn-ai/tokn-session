@@ -272,10 +272,10 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
 }
 
 // The first thread predates Tokn. The second is announced to an existing
-// observer. Neither ever receives a Tokn Send or activation before inspection.
+// observer. Neither receives a Tokn Send or control binding before inspection.
 #[tokio::test]
 #[ignore = "requires an isolated Codex CLI daemon and local model"]
-async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
+async fn streams_peer_turns_without_taking_control() -> TestResult {
   use super::managed_history::{terminal_generation, wait_for_activity, wait_for_key};
   use tokn_codex_adapter::{CodexAdapter, EndpointOptions, ThreadOptions};
   use tokn_interaction_core::{Command, DeliveryMode, InteractionAdapter, InteractionRequest, MessageInput};
@@ -290,17 +290,42 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
   assert_eq!(home, root.join("codex"));
   let cwd = root.join("observer-project");
   fs::create_dir(&cwd)?;
-  let (first, gate1) = ModelStep::gated_text("peer one.");
-  let (second, gate2) = ModelStep::gated_text("peer two.");
-  let model = ModelServer::start(vec![first, second]).await?;
-  let config = model_config(&cwd, &model, MODEL, "disabled") + "\n[features]\ndaemon_updates = false\n";
+  let (first, gate1, finish1) = ModelStep::gated_delta("live ", "peer one.");
+  let (second, gate2, finish2) = ModelStep::gated_delta("live ", "peer two.");
+  let approval = ModelStep::tool_call(
+    "exec_command",
+    json!({
+      "cmd":"printf fixture-only", "sandbox_permissions":"require_escalated",
+      "justification":"The test writer will cancel this dummy command."
+    }),
+  );
+  let (reopened, resume_gate, resume_finish) = ModelStep::gated_delta("again ", "after restart.");
+  let model = ModelServer::start(vec![first, second, approval, reopened]).await?;
+  let config = model_config(&cwd, &model, MODEL, "disabled").replace(
+    "approval_policy = \"never\"",
+    "approval_policy = \"on-request\"\napprovals_reviewer = \"user\"",
+  ) + "\n[features]\ndaemon_updates = false\n";
   fs::write(home.join("config.toml"), &config)?;
   let writer = CodexAdapter::connect_cli_daemon(EndpointOptions::new("peer"), &codex, &cwd).await?;
+  let message = |target, text: &str| InteractionRequest {
+    request_id: Uuid::new_v4().to_string(),
+    target,
+    command: Command::Message {
+      input: MessageInput {
+        text: text.into(),
+        ..Default::default()
+      },
+      delivery: DeliveryMode::StartOrSteer,
+    },
+  };
   let mut daemon = None;
   let mut last = None;
-  for (index, (gate, prompt, answer)) in [(gate1, PROMPT, "peer one."), (gate2, SECOND, "peer two.")]
-    .into_iter()
-    .enumerate()
+  for (index, (gate, finish, prompt, answer)) in [
+    (gate1, finish1, PROMPT, "peer one."),
+    (gate2, finish2, SECOND, "peer two."),
+  ]
+  .into_iter()
+  .enumerate()
   {
     let target = writer
       .create_thread(ThreadOptions {
@@ -310,19 +335,7 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
       })
       .await?;
     let id = target.session_id.clone().ok_or("Expected a native thread")?;
-    writer
-      .execute(InteractionRequest {
-        request_id: Uuid::new_v4().to_string(),
-        target: target.clone(),
-        command: Command::Message {
-          input: MessageInput {
-            text: prompt.into(),
-            ..Default::default()
-          },
-          delivery: DeliveryMode::StartOrSteer,
-        },
-      })
-      .await?;
+    writer.execute(message(target.clone(), prompt)).await?;
     model_tools(&model, index + 1, prompt).await?;
     if daemon.is_none() {
       daemon = Some(Client::connect_or_start(&cli).await?);
@@ -332,11 +345,13 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
     let session = client.session_by_key(&key);
     let mut feed = session.follow(UpdateLevel::All).await?;
     wait_for(&mut feed, |view| {
-      view.state().history_source == HistorySource::Native && view.state().is_running && contains(view, prompt)
+      view.state().history_source == HistorySource::Native
+        && view.state().is_running
+        && contains(view, prompt)
+        && contains(view, "working")
     })
     .await?;
     wait_for_activity(client, &key, true).await?;
-    assert!(!has_deltas(feed.view()), "A passive peer has no private deltas");
     let control = session.control_status().await?;
     assert!(control.available && !control.connected && control.cancel_target.is_none() && control.runtime_id.is_none());
     let terminal = LocalSession::resolve(tokn_session_core::Provider::Codex, None, &id)?
@@ -350,10 +365,18 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
     writer.verify_resident_session(&target).await?;
     gate.release();
     wait_for(&mut feed, |view| {
+      view.state().is_running && has_deltas(view) && contains(view, "working live")
+    })
+    .await?;
+    terminal_generation(&terminal, None, "live", true).await?;
+    assert!(gate.stream_is_open());
+    finish.release();
+    wait_for(&mut feed, |view| {
       view.state().history_source == HistorySource::Native && !view.state().is_running && contains(view, answer)
     })
     .await?;
     wait_for_activity(client, &key, false).await?;
+    assert!(contains(feed.view(), &format!("working live {answer}")));
     terminal_generation(&terminal, None, answer, false).await?;
     assert_eq!(terminal.current()?.display.history_source, LocalHistorySource::Native);
     assert_eq!(
@@ -374,6 +397,45 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
   let client = daemon.unwrap();
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
   let (target, session, mut feed) = last.unwrap();
+  // A second turn on the same thread must rejoin. Only the writer may
+  // handle its approval, even when Codex replays the request to Tokn.
+  let mut events = writer.subscribe();
+  let request = "Test the writer approval.";
+  writer.execute(message(target.clone(), request)).await?;
+  use tokn_interaction_core::{InteractionKind, InteractionResponse, PermissionDecision, Reply, RuntimeEventKind};
+  let interaction_id = tokio::time::timeout(Duration::from_secs(12), async {
+    loop {
+      if let RuntimeEventKind::InteractionRequested(pending) = events.recv().await?.kind
+        && pending.kind == InteractionKind::Permission
+      {
+        return Ok::<_, tokio::sync::broadcast::error::RecvError>(pending.interaction_id);
+      }
+    }
+  })
+  .await??;
+  wait_for(&mut feed, |view| {
+    view.state().history_source == HistorySource::Native && view.state().is_running && contains(view, request)
+  })
+  .await?;
+  assert!(session.pending_interactions().await?.is_empty());
+  assert!(!session.control_status().await?.connected);
+  assert_eq!(model.requests().len(), 3);
+  assert!(matches!(
+    writer
+      .execute(InteractionRequest {
+        request_id: Uuid::new_v4().to_string(),
+        target: target.clone(),
+        command: Command::Respond {
+          interaction_id,
+          response: InteractionResponse::Permission {
+            decision: PermissionDecision::Cancel
+          },
+        }
+      })
+      .await?,
+    Reply::Acknowledged
+  ));
+  wait_for(&mut feed, |view| !view.state().is_running && contains(view, request)).await?;
   // Explicit control wins with its own generation. Detaching leaves the
   // writer alive, and passive monitoring never recreates a control binding.
   let before = source_generation(feed.view()).unwrap().to_owned();
@@ -402,7 +464,7 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
   .await?;
   assert!(!session.control_status().await?.connected);
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
-  assert_eq!(model.requests().len(), 2);
+  assert_eq!(model.requests().len(), 3);
   assert_eq!(fs::read_to_string(home.join("config.toml"))?, config);
   writer.close().await?;
   let stopped = std::process::Command::new(&codex)
@@ -413,7 +475,84 @@ async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
     view.state().history_source == HistorySource::Storage && contains(view, "peer two.")
   })
   .await?;
+  // A new CLI daemon has no resident threads. The existing feed must
+  // recover native history without bringing either writer back to life.
+  let started = std::process::Command::new(&codex)
+    .args(["app-server", "daemon", "start"])
+    .output()?;
+  assert!(started.status.success());
+  wait_for(&mut feed, |view| {
+    view.state().history_source == HistorySource::Native && contains(view, "peer two.")
+  })
+  .await?;
+  assert_no_loaded_threads(&home).await?;
+  assert!(!session.control_status().await?.connected);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(model.requests().len(), 3);
+  // A client resumes the previously cold conversation. The same open
+  // feed must switch to the peer subscription without a Viewer action.
+  let saved = source_generation(feed.view()).unwrap().to_owned();
+  let next = CodexAdapter::connect_cli_daemon(EndpointOptions::new("next-peer"), &codex, &cwd).await?;
+  let target = next.resume_thread(target.session_id.as_deref().unwrap()).await?;
+  let prompt = "Continue after restart.";
+  next.execute(message(target.clone(), prompt)).await?;
+  model_tools(&model, 4, prompt).await?;
+  wait_for(&mut feed, |view| {
+    view.state().history_source == HistorySource::Native
+      && source_generation(view).is_some_and(|id| id != saved)
+      && view.state().is_running
+      && contains(view, prompt)
+  })
+  .await?;
+  resume_gate.release();
+  wait_for(&mut feed, |view| {
+    view.state().is_running && has_deltas(view) && contains(view, "working again")
+  })
+  .await?;
+  assert!(!session.control_status().await?.connected);
+  assert!(resume_gate.stream_is_open());
+  resume_finish.release();
+  wait_for(&mut feed, |view| {
+    !view.state().is_running && contains(view, "working again after restart.")
+  })
+  .await?;
+  next.verify_resident_session(&target).await?;
+  next.close().await?;
+  assert_eq!(model.requests().len(), 4);
   feed.close().await?;
   client.shutdown().await?;
+  Ok(())
+}
+
+async fn assert_no_loaded_threads(home: &Path) -> TestResult {
+  use futures_util::{SinkExt, StreamExt};
+  use tokio_tungstenite::{client_async, tungstenite::Message};
+  let stream = tokio::net::UnixStream::connect(home.join("app-server-control/app-server-control.sock")).await?;
+  let (mut socket, _) = client_async("ws://localhost/rpc", stream).await?;
+  for request in [
+    json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"test","version":"1"},"capabilities":{"experimentalApi":true}}}),
+    json!({"method":"initialized"}),
+    json!({"id":2,"method":"thread/loaded/list","params":{"limit":16}}),
+  ] {
+    socket.send(Message::Text(request.to_string().into())).await?;
+    if request.get("id").is_none() {
+      continue;
+    }
+    loop {
+      let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await?
+        .ok_or("closed")??;
+      let reply: Value = serde_json::from_str(frame.to_text()?)?;
+      if reply["id"] != request["id"] {
+        continue;
+      }
+      assert!(reply.get("error").is_none(), "{reply}");
+      if request["id"] == 2 {
+        assert_eq!(reply["result"]["data"], json!([]));
+      }
+      break;
+    }
+  }
+  socket.close(None).await?;
   Ok(())
 }

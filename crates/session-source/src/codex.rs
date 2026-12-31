@@ -23,6 +23,8 @@ pub trait Thread: Send + Sync {
 
 pub struct Batch {
   pub context: Option<ThreadHistoryContext>,
+  /// A mid-turn app-server snapshot immediately preceding the first event.
+  pub initial_turn: Option<Arc<[u8]>>,
   pub revision: u64,
   pub requires_page: bool,
   pub events: Vec<Arc<[u8]>>,
@@ -236,6 +238,23 @@ impl Batch {
 /// Never infer identity from prompt text, timestamps or a repeated item ID.
 fn reconcile(page: &mut ThreadTurnsPage, batch: &Batch, before: u64) -> Result<usize, String> {
   let base = batch.base()?;
+  // A normal turns/list page may omit the in-flight assistant item, or
+  // already include some later deltas. The resume snapshot and its complete
+  // suffix share a wire boundary. Use the pair only for that exact live turn.
+  if let Some(bytes) = &batch.initial_turn {
+    let initial: Turn = serde_json::from_slice(bytes).map_err(|_| "Invalid Codex initial turn")?;
+    if let Some(latest) = page.data.first_mut()
+      && latest.status == "inProgress"
+      && latest.id == initial.id
+    {
+      *latest = initial;
+      return Ok(0);
+    }
+    if page.data.is_empty() {
+      page.data.push(initial);
+      return Ok(0);
+    }
+  }
   let mut overlap = None;
   let mut after = 0;
   for (i, bytes) in batch.events.iter().enumerate() {
@@ -263,6 +282,42 @@ fn reconcile(page: &mut ThreadTurnsPage, batch: &Batch, before: u64) -> Result<u
 }
 
 #[test]
+fn resume_snapshot_and_deltas_replace_only_the_same_in_flight_turn() {
+  use serde_json::json;
+  let turn =
+    |id, status, text| json!({"id": id, "status": status, "items":[{"id":"answer","type":"agentMessage","text":text}]});
+  let mut page: ThreadTurnsPage = serde_json::from_value(json!({"data":[
+    turn("A", "inProgress", "hello world"),
+    turn("older", "completed", "before")
+  ]}))
+  .unwrap();
+  let delta = json!({"method":"item/agentMessage/delta","params":{
+    "threadId":"ours","turnId":"A","itemId":"answer","delta":"world"
+  }});
+  let batch = Batch {
+    context: None,
+    initial_turn: Some(serde_json::to_vec(&turn("A", "inProgress", "hello ")).unwrap().into()),
+    revision: 2,
+    requires_page: true,
+    events: vec![serde_json::to_vec(&delta).unwrap().into()],
+  };
+  // The page already includes the delta. Replay it once against the
+  // resume snapshot, keeping older turns in their original order.
+  assert_eq!(reconcile(&mut page, &batch, 2).unwrap(), 0);
+  assert_eq!(page.data[0].items[0]["text"], "hello ");
+  assert_eq!(page.data[1].id, "older");
+
+  page.data[0] = serde_json::from_value(turn("A", "completed", "hello world!")).unwrap();
+  assert_eq!(reconcile(&mut page, &batch, 2).unwrap(), 1);
+  assert_eq!(page.data[0].items[0]["text"], "hello world!");
+  page
+    .data
+    .insert(0, serde_json::from_value(turn("B", "inProgress", "next")).unwrap());
+  assert_eq!(reconcile(&mut page, &batch, 2).unwrap(), 1);
+  assert_eq!(page.data[0].items[0]["text"], "next");
+}
+
+#[test]
 fn completion_during_a_page_read_survives_a_gap_in_the_active_turn() {
   use serde_json::json;
   let prompt = json!({"id":"q","type":"userMessage","content":[{"type":"text","text":"A","text_elements":[]}]});
@@ -283,6 +338,7 @@ fn completion_during_a_page_read_survives_a_gap_in_the_active_turn() {
   .collect();
   let batch = Batch {
     context: None,
+    initial_turn: None,
     revision: 5,
     requires_page: true,
     events,

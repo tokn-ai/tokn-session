@@ -42,18 +42,19 @@ buffer covers output before publication. Resume, missed events and older
 pages use private `thread/turns/list` requests with full items. Those pages
 cannot reproduce transient deltas that have left the buffer. A change of
 owner replaces the reader generation. On Unix, Automatic and shared CLI
-profiles also observe active peer threads through the existing local socket.
-The observer verifies the peer, Codex home, path and rollout ID. Lifecycle
-events and a one-second active turn revision check refresh native pages.
-**Following** grants no control or private deltas. Other daemons, external
-endpoints and offline reads use saved rollouts. Terminal reads never start
-a host or resume a thread. The offline SDK fixture
+profiles use the existing local socket for verified peer history. Activity
+on that daemon triggers a secondary `thread/resume` with an initial turn
+snapshot, then live deltas. The observer ignores callbacks and unsubscribes
+on idle or control handoff. Codex has no atomic loaded-only resume. Recheck
+activity before joining and release stale joins. Opening saved history uses
+read-only RPC pages on demand. Unavailable history falls back to storage.
+Terminal reads never start a host or resume a thread. The offline SDK fixture
 `managed_history::sdk_follows_native_codex_history_across_ownership_changes`
 covers streaming, CLI export, close, reattachment and paging.
 On Unix, `bun scripts/test-codex-daemon.ts` checks the shared daemon with
 a real CLI, local plugin, MCP server, reviewer role and loopback model.
-It covers passive discovery before and after startup, control handoff,
-return to storage on disconnect and retry of a queued follow-up.
+It covers mid-turn joins before and after host startup, writer approvals,
+control handoff, offline fallback, cold reads and retry of a queued follow-up.
 
 ## Current Status
 
@@ -1367,7 +1368,7 @@ inspectable. A failure in one provider is
 reported without preventing the other providers from loading.
 
 The conversation footer sends messages through the session service on the
-selected host. Codex shows **History**, **Connected**, **Running** or
+selected host. Codex shows **History**, **Following**, **Connected**, **Running** or
 **Unavailable** from passive host status. Configure the runtime in Settings.
 First Send can bind a session through the Codex app-server. Stop requires the
 current host-issued target. Viewer, SDK and Hub have no per-thread transport
