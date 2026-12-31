@@ -203,8 +203,9 @@ that was already published. `Event::SessionNotification` carries the
 opaque session key and latest indexed message preview. Use
 `Session::control_status` for the current runtime, cancellation target
 and bounded live output. The read window exposes `view.state().history_source`
-as `HistorySource::Storage` or `Native`. A passive Codex peer can report
-`Native` while `control_status().await?.connected` is false. Reading opens no agent.
+as `HistorySource::Storage` or `Native`. The shared Codex daemon can supply
+saved pages or a live peer stream while `control_status().await?.connected`
+is false. Neither source grants control or exposes a callback.
 
 The [pet client](../../apps/pet/client/src/observe.rs) shows how a local
 observer can subscribe before reading the active catalog. Session notifications

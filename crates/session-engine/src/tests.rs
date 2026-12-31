@@ -153,7 +153,7 @@ fn logical_stream_preserves_observations_and_the_previous_snapshot() {
   assert_eq!(text(first.display_event(0)), "hel");
   assert_eq!(text(next.display_event(0)), "hello");
   assert_eq!(text(&next[1]), "lo");
-  assert_eq!(next.text_sources(0), Some(0..2));
+  assert!(next.text_sources(0).unwrap().eq(0..2));
   assert_eq!(next.items().count(), 1);
   assert!(!next.has_item(1));
   assert_eq!(next.changes_since(&first).unwrap().items_from, 0);
@@ -203,12 +203,38 @@ fn activity_and_items_use_the_same_stream_boundaries() {
 }
 
 #[test]
+fn goal_metadata_does_not_split_an_identified_stream_or_become_its_source() {
+  let goal = |session: &str| {
+    AgentEvent::GoalUpdated(tokn_session_core::GoalUpdated {
+      provider: Provider::OpenCode,
+      session_id: Some(session.into()),
+      goal: None,
+      turn_id: None,
+      timestamp: None,
+    })
+  };
+  let start = message("working ", Phase::Started, TextUpdate::Snapshot);
+  let delta = message("live", Phase::Delta, TextUpdate::Append);
+  let events: Events = vec![start.clone(), goal("s"), delta.clone()].into();
+  assert_eq!(text(events.display_event(0)), "working live");
+  assert_eq!(events.activity().streaming_first_line(), Some("working live"));
+  assert!(events.text_sources(0).unwrap().eq([0, 2]));
+  assert!(events.items().map(|item| item.anchor).eq([0, 1]));
+  let done = append(&events, message("whole", Phase::Finished, TextUpdate::Snapshot));
+  assert_eq!(text(done.display_event(0)), "whole");
+  assert!(done.text_sources(0).unwrap().eq([0, 2, 3]));
+  let unrelated: Events = vec![start, goal("other"), delta].into();
+  assert_eq!(unrelated.items().count(), 3);
+  assert_eq!(unrelated.activity().streaming_first_line(), Some("live"));
+}
+
+#[test]
 fn long_text_is_materialized_once_per_read_revision_and_closed_by_reference() {
   let count = 3 * CHECKPOINT_INTERVAL;
   let events: Events = (0..count)
     .map(|_| message("hello ", Phase::Delta, TextUpdate::Append))
     .collect();
-  assert_eq!(events.text_sources(0), Some(0..count));
+  assert!(events.text_sources(0).unwrap().eq(0..count));
   let first = events.display_event(0);
   assert_eq!(text(first), "hello ".repeat(count));
   assert!(std::ptr::eq(first, events.display_event(0)));

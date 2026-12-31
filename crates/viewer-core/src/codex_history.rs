@@ -36,6 +36,7 @@ pub enum Reply {
   },
   Events {
     context: Option<ThreadHistoryContext>,
+    initial_turn: Option<String>,
     revision: u64,
     requires_page: bool,
     events: Vec<String>,

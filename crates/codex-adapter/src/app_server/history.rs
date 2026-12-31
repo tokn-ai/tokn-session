@@ -1,7 +1,6 @@
-//! The ordered receive pump keeps a bounded replay suffix for explicitly
-//! opened local threads. This also covers the interval between sending the
-//! first prompt and publishing the host's verified session key. Read-only
-//! probes, incoming server requests and unbound children never acquire a log.
+//! Bounded replay for explicit local bindings and automatic peer subscriptions.
+//! A peer join can cover the middle of a turn. Its initial snapshot shares
+//! the notification budget and must be evicted before any of its suffix.
 use super::*;
 use std::{collections::VecDeque, sync::Weak};
 use tokio::sync::watch;
@@ -74,6 +73,7 @@ struct Entry {
   thread: String,
   revision: u64,
   frame: Frame,
+  initial: bool,
 }
 
 /// Share the budget across the adapter, including sessions with no readers.
@@ -86,9 +86,8 @@ pub(super) struct Streams {
 
 impl Streams {
   pub(super) fn open(&mut self, id: &str, created: bool, thread: &Value) {
-    self.threads.entry(id.to_owned()).or_insert_with(|| Stream {
-      id: uuid::Uuid::new_v4().to_string(),
-      context: wire::ThreadHistoryContext {
+    self.open_context(
+      wire::ThreadHistoryContext {
         id: id.into(),
         cwd: thread["cwd"].as_str().map(str::to_owned),
         created_at: thread["createdAt"].as_i64(),
@@ -96,31 +95,63 @@ impl Streams {
         model_provider: thread["modelProvider"].as_str().map(str::to_owned),
       },
       created,
+    );
+  }
+
+  fn open_context(&mut self, context: wire::ThreadHistoryContext, created: bool) -> &Stream {
+    self.threads.entry(context.id.clone()).or_insert_with(|| Stream {
+      id: uuid::Uuid::new_v4().to_string(),
+      context,
+      created,
       lost_through: 0,
       revision: watch::channel(0).0,
-    });
+    })
   }
 
   pub(super) fn close(&mut self, id: &str) {
     if self.threads.remove(id).is_some() {
-      self.log.retain(|entry| {
-        if entry.thread != id {
-          return true;
-        }
-        self.bytes -= entry.frame.0.len();
-        false
-      });
+      self.discard(id);
     }
+  }
+
+  fn discard(&mut self, id: &str) {
+    self.log.retain(|entry| {
+      if entry.thread != id {
+        return true;
+      }
+      self.bytes -= entry.frame.0.len();
+      false
+    });
+  }
+
+  /// Mark a gap in notifications, including the interval before a peer
+  /// joined. Readers must fetch a page before applying the new suffix.
+  #[cfg(unix)]
+  pub(super) fn rebase(&mut self, id: &str, initial_turn: Option<Arc<[u8]>>) {
+    self.discard(id);
+    let Some(stream) = self.threads.get_mut(id) else { return };
+    let revision = *stream.revision.borrow() + 1;
+    stream.lost_through = revision;
+    if let Some(turn) = initial_turn {
+      self.append(id, revision, Frame(turn), true);
+    }
+    self.threads[id].revision.send_replace(revision);
   }
 
   pub(super) fn push(&mut self, id: &str, frame: Frame) {
     let Some(stream) = self.threads.get(id) else { return };
     let revision = *stream.revision.borrow() + 1;
+    self.append(id, revision, frame, false);
+    self.threads[id].revision.send_replace(revision);
+  }
+
+  fn append(&mut self, id: &str, revision: u64, frame: Frame, initial: bool) {
     self.bytes += frame.0.len();
     self.log.push_back(Entry {
       thread: id.to_owned(),
       revision,
       frame,
+      initial,
     });
     while self.log.len() > MAX_EVENTS || self.bytes > MAX_BYTES {
       let removed = self.log.pop_front().expect("nonempty history");
@@ -129,7 +160,6 @@ impl Streams {
         stream.lost_through = removed.revision;
       }
     }
-    self.threads[id].revision.send_replace(revision);
   }
 
   fn after(&self, id: &str, since: Option<u64>) -> Result<ThreadEvents, InteractionError> {
@@ -140,17 +170,24 @@ impl Streams {
       return Err(stale());
     }
     let count = revision - last.max(stream.lost_through);
-    let mut events: Vec<_> = self
-      .log
-      .iter()
-      .rev()
-      .filter(|entry| entry.thread == id)
+    let mut entries = self.log.iter().rev().filter(|entry| entry.thread == id);
+    let mut events: Vec<_> = entries
+      .by_ref()
       .take(count as usize)
       .map(|entry| entry.frame.0.clone())
       .collect();
     events.reverse();
+    let initial_turn = if since.is_none() && stream.lost_through != 0 {
+      entries
+        .next()
+        .filter(|entry| entry.initial)
+        .map(|entry| entry.frame.0.clone())
+    } else {
+      None
+    };
     Ok(ThreadEvents {
       context: since.is_none().then(|| stream.context.clone()),
+      initial_turn,
       revision,
       requires_page: last < stream.lost_through || (since.is_none() && !stream.created),
       events,
@@ -165,6 +202,8 @@ fn stale() -> InteractionError {
 /// Ordered, already-redacted JSON notifications for a single native thread.
 pub struct ThreadEvents {
   pub context: Option<wire::ThreadHistoryContext>,
+  /// A redacted native turn captured at the start of the retained suffix.
+  pub initial_turn: Option<Arc<[u8]>>,
   pub revision: u64,
   pub requires_page: bool,
   pub events: Vec<Arc<[u8]>>,
@@ -184,6 +223,11 @@ enum Origin {
   Bound(Weak<Inner>),
   #[cfg(unix)]
   Observed {
+    transport: Weak<Transport>,
+    replay: Weak<Mutex<observer::PeerHistory>>,
+  },
+  #[cfg(unix)]
+  Saved {
     transport: Weak<Transport>,
     context: Arc<wire::ThreadHistoryContext>,
   },
@@ -221,16 +265,35 @@ impl ThreadHistory {
   #[cfg(unix)]
   pub(super) fn observed(
     transport: &Arc<Transport>,
-    context: Arc<wire::ThreadHistoryContext>,
+    replay: &Arc<Mutex<observer::PeerHistory>>,
+    context: wire::ThreadHistoryContext,
+  ) -> Self {
+    let mut buffer = replay.lock().unwrap_or_else(|e| e.into_inner());
+    let stream = buffer.streams.open_context(context, false);
+    Self {
+      id: stream.context.id.clone(),
+      stream_id: stream.id.clone(),
+      changes: stream.revision.subscribe(),
+      origin: Origin::Observed {
+        transport: Arc::downgrade(transport),
+        replay: Arc::downgrade(replay),
+      },
+    }
+  }
+
+  #[cfg(unix)]
+  pub(super) fn saved(
+    transport: &Arc<Transport>,
+    context: wire::ThreadHistoryContext,
     changes: watch::Receiver<u64>,
   ) -> Self {
     Self {
       id: context.id.clone(),
       stream_id: uuid::Uuid::new_v4().to_string(),
       changes,
-      origin: Origin::Observed {
+      origin: Origin::Saved {
         transport: Arc::downgrade(transport),
-        context,
+        context: Arc::new(context),
       },
     }
   }
@@ -251,7 +314,9 @@ impl ThreadHistory {
     match &self.origin {
       Origin::Bound(inner) => Ok(Self::current_binding(inner)?.transport.clone()),
       #[cfg(unix)]
-      Origin::Observed { transport, .. } => transport.upgrade().filter(|t| !t.is_closed()).ok_or_else(stale),
+      Origin::Observed { transport, .. } | Origin::Saved { transport, .. } => {
+        transport.upgrade().filter(|t| !t.is_closed()).ok_or_else(stale)
+      }
     }
   }
 
@@ -266,16 +331,22 @@ impl ThreadHistory {
         snapshot.history.after(&self.id, revision)
       }
       #[cfg(unix)]
-      Origin::Observed { context, .. } => {
+      Origin::Observed { replay, .. } => {
+        let replay = replay.upgrade().ok_or_else(stale)?;
+        let buffer = replay.lock().unwrap_or_else(|e| e.into_inner());
         self.transport()?;
-        // A passive peer gets lifecycle notifications, not the writer's
-        // private item deltas. Replay the native page at each changed cut.
+        buffer.streams.after(&self.id, revision)
+      }
+      #[cfg(unix)]
+      Origin::Saved { context, .. } => {
+        self.transport()?;
         let current = *self.changes.borrow();
         if revision.is_some_and(|previous| previous > current) {
           return Err(stale());
         }
         Ok(ThreadEvents {
           context: revision.is_none().then(|| (**context).clone()),
+          initial_turn: None,
           revision: current,
           requires_page: revision != Some(current),
           events: Vec::new(),
@@ -295,36 +366,45 @@ impl ThreadHistory {
     if let Some(cursor) = cursor {
       params["cursor"] = json!(cursor);
     }
-    let mut value = transport.rpc_private("thread/turns/list", params).await?;
+    let value = transport.rpc_private("thread/turns/list", params).await?;
     self.transport()?;
-    let invalid = || InteractionError::unavailable("Invalid Codex turn history page");
-    // Turn is also used for start receipts, which may omit items. Treating a
-    // partial history reply as an empty turn would silently lose observations.
-    if value.get("threadId").is_some_and(|id| id != &self.id)
-      || value["data"]
-        .as_array()
-        .is_none_or(|turns| turns.len() > limit || turns.iter().any(|turn| !turn["items"].is_array()))
-    {
-      return Err(invalid());
-    }
-    dynamic_tools::redact_turns(value.get_mut("data"));
-    let page: wire::ThreadTurnsPage = serde_json::from_value(value).map_err(|_| invalid())?;
-    let mut ids = BTreeSet::new();
-    if page
-      .next_cursor
-      .as_deref()
-      .is_some_and(|c| c.is_empty() || c.len() > MAX_CURSOR_BYTES || Some(c) == cursor || page.data.is_empty())
-      || page.data.iter().any(|turn| {
-        !mapping::valid_id(&turn.id)
-          || !ids.insert(&turn.id)
-          || turn.extra.get("itemsView").is_some_and(|view| view != "full")
-          || turn.extra.get("threadId").is_some_and(|id| id != &self.id)
-      })
-    {
-      return Err(invalid());
-    }
-    Ok(page)
+    decode_page(value, &self.id, cursor, limit)
   }
+}
+
+pub(super) fn decode_page(
+  mut value: Value,
+  id: &str,
+  cursor: Option<&str>,
+  limit: usize,
+) -> Result<wire::ThreadTurnsPage, InteractionError> {
+  let invalid = || InteractionError::unavailable("Invalid Codex turn history page");
+  // Turn is also used for start receipts, which may omit items. Treating a
+  // partial history reply as an empty turn would silently lose observations.
+  if value.get("threadId").is_some_and(|thread| thread != id)
+    || value["data"]
+      .as_array()
+      .is_none_or(|turns| turns.len() > limit || turns.iter().any(|turn| !turn["items"].is_array()))
+  {
+    return Err(invalid());
+  }
+  dynamic_tools::redact_turns(value.get_mut("data"));
+  let page: wire::ThreadTurnsPage = serde_json::from_value(value).map_err(|_| invalid())?;
+  let mut ids = BTreeSet::new();
+  if page
+    .next_cursor
+    .as_deref()
+    .is_some_and(|c| c.is_empty() || c.len() > MAX_CURSOR_BYTES || Some(c) == cursor || page.data.is_empty())
+    || page.data.iter().any(|turn| {
+      !mapping::valid_id(&turn.id)
+        || !ids.insert(&turn.id)
+        || turn.extra.get("itemsView").is_some_and(|view| view != "full")
+        || turn.extra.get("threadId").is_some_and(|thread| thread != id)
+    })
+  {
+    return Err(invalid());
+  }
+  Ok(page)
 }
 
 #[cfg(test)]
@@ -374,5 +454,31 @@ mod tests {
     }
     let request = json!({"id":18,"method":"item/started","params":{"threadId":"one"}});
     assert!(Frame::capture("item/started", &request).is_none());
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn a_join_snapshot_has_a_revision_boundary_and_shares_the_replay_budget() {
+    let mut streams = Streams::default();
+    streams.open("peer", false, &json!({}));
+    streams.push("peer", Frame(Arc::from([1])));
+    streams.rebase("peer", Some(Arc::from([2])));
+    streams.push("peer", Frame(Arc::from([3])));
+    let all = streams.after("peer", None).unwrap();
+    assert_eq!(all.initial_turn.as_deref(), Some(&[2][..]));
+    assert_eq!(all.events.len(), 1);
+    assert_eq!(all.events[0].as_ref(), &[3]);
+    assert!(streams.after("peer", Some(1)).unwrap().requires_page);
+    let after = streams.after("peer", Some(2)).unwrap();
+    assert!(!after.requires_page && after.initial_turn.is_none());
+    for _ in 0..MAX_EVENTS {
+      streams.push("peer", Frame(Arc::from([4])));
+    }
+    let evicted = streams.after("peer", None).unwrap();
+    assert!(evicted.requires_page && evicted.initial_turn.is_none());
+    assert_eq!(evicted.events.len(), MAX_EVENTS);
+    streams.rebase("peer", None);
+    assert_eq!(streams.bytes, 0);
+    assert!(streams.after("peer", Some(evicted.revision)).unwrap().requires_page);
   }
 }

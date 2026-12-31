@@ -24,7 +24,7 @@ const suite = binaries.get("sdk_codex");
 if (!cli || !suite) throw new Error("Missing SDK test executables.");
 
 for (const test of [
-  "cli_daemon::observes_peer_threads_without_resuming_or_binding",
+  "cli_daemon::streams_peer_turns_without_taking_control",
   "cli_daemon::inherits_native_tools_and_follows_a_second_client",
   "external_writer::cli_daemon_queues_once_for_an_external_writer",
   "managed_history::sdk_follows_native_codex_history_across_ownership_changes",

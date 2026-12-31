@@ -21,7 +21,7 @@ mod view_image;
 pub use history::{ThreadEvents, ThreadHistory};
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
 #[cfg(unix)]
-pub use observer::{CliHistoryObserver, CliHistorySocket, ObservedThread};
+pub use observer::{CliHistoryObserver, CliHistoryReader, CliHistorySocket, ObservedThread};
 
 use semver::Version;
 use serde_json::{Value, json};

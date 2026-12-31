@@ -27,6 +27,7 @@ struct Gate {
   released: AtomicBool,
   open_streams: AtomicUsize,
   notify: Notify,
+  continuation: Option<(String, ModelGate)>,
 }
 impl ModelGate {
   pub fn release(&self) {
@@ -137,6 +138,25 @@ impl ModelStep {
         gate: Some(gate.clone()),
       },
       gate,
+    )
+  }
+
+  /// Hold a Responses stream both before and after a second text delta.
+  /// A late subscriber can join, see a new delta, and only then see completion.
+  pub fn gated_delta(delta: &str, text: &str) -> (Self, ModelGate, ModelGate) {
+    let last = ModelGate::default();
+    let first = ModelGate(Arc::new(Gate {
+      continuation: Some((delta.into(), last.clone())),
+      ..Default::default()
+    }));
+    (
+      Self::Text {
+        text: text.into(),
+        delay: Duration::ZERO,
+        gate: Some(first.clone()),
+      },
+      first,
+      last,
     )
   }
 
@@ -322,6 +342,11 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
           output.push_str("working ");
           yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":"working "})));
           gate.wait().await;
+          if let Some((delta, last)) = &gate.0.continuation {
+            output.push_str(delta);
+            yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":delta})));
+            last.wait().await;
+          }
         }
         tokio::time::sleep(delay).await;
         output.push_str(&text);

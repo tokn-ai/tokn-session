@@ -54,8 +54,9 @@ The SDK's `Session` sends the same conversation key to the host's
 [`SessionService`](../crates/session-service/src/service.rs) for reads and
 actions. A host can install publication, interaction, or both.
 Listing, opening, paging, exporting and following do
-not launch an agent, resume a thread, claim the writer role or register for
-approvals. A private process, a shared connection and a file with no runtime
+not trigger a launch, resume, writer claim or approval handler. Independently,
+the host can subscribe to turns that another client has already started.
+A private process, a shared connection and a file with no runtime
 can all provide readable history. A Tokn lease coordinates Tokn processes only.
 
 Consider a provider asking a question. The engine can reconstruct the
@@ -112,24 +113,39 @@ The Tokn daemon chooses a history source independently of control.
 | Thread | History available to the Viewer, SDK and CLI |
 | --- | --- |
 | Verified local binding | Native turn pages and the joined client's buffered notifications, including streaming deltas. |
-| Another client on the shared Unix daemon | Lifecycle notifications and native turn pages while Tokn can verify the loaded thread and local rollout header. |
-| Independent daemon, explicit external endpoint, unloaded thread or offline host | Saved rollouts. |
+| Active peer on the shared Unix daemon | A snapshot of the current turn and subsequent native notifications, including streaming deltas. |
+| Idle or unloaded thread on that daemon | Native pages on demand, without resuming. |
+| Offline, unavailable or unverifiable native history | Saved rollouts. |
 
 With Automatic or the shared CLI profile, the [observer](../crates/codex-adapter/src/app_server/observer.rs)
-connects only to the existing socket for this Codex home. It discovers active
-threads on startup and follows later starts. Codex sends private item deltas
-to joined clients. A passive reader checks the latest turn's `itemsRevision`
-while active and reloads changed pages through `thread/turns/list`. Text may
-first appear when an item completes. The reader stays available after the
-turn ends until unload or disconnect. Observation never resumes a thread,
-registers a runtime, answers a callback or enables Stop. A verified local
-binding takes precedence and starts a new reader generation.
+connects to the existing socket for this Codex home. Lifecycle notifications
+and `thread/loaded/list` identify candidates. The host checks the native ID
+and local rollout header. The adapter rechecks activity with `thread/read`,
+then sends `thread/resume` with the ID and a one-turn `initialTurnsPage`.
+This captures the partial text generated before the first live delta.
+The observer sends no configuration overrides, discards server requests
+without answering them and releases its own subscription with
+`thread/unsubscribe` when idle or when an explicit binding takes over.
+A refused join falls back to native page revision checks.
+
+Codex has no atomic join-if-loaded operation. If the writer unloads the
+thread during the final round trip, resume can load it. Tokn releases an
+idle result immediately. A writer on an independent daemon cannot send
+live events through this connection.
+
+Opening a saved conversation uses only `thread/read` and
+`thread/turns/list`. Tokn checks the ID and exact local JSONL path under
+`sessions` or `archived_sessions`. Catalog discovery and verification
+still use local files. Compressed histories, unavailable pages and
+unverified identities use the storage reader. If a peer starts a turn on
+the shared daemon, the existing feed switches to live events automatically.
 
 Run `bun scripts/test-codex-daemon.ts` on a Unix host with the stock CLI.
 The [shared connection tests](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
-check active threads before and after host startup, live capabilities,
-stream preferences and native tools. They verify that inspection after Tokn detaches
-leaves the other client running and Tokn disconnected. The
+check active threads before and after host startup, writer approvals,
+stream preferences and native tools. They check that a cold read leaves
+the loaded roster empty and that a subsequent peer turn reaches the same
+feed. Detaching Tokn leaves the other client running. The
 [external writer test](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
 opens an active thread before Tokn has a runtime. After a definitive writer
 conflict, eligible plain text can be queued for that exact thread and

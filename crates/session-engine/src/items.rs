@@ -51,7 +51,9 @@ pub(super) struct Projection {
   pub compactions: HashMap<usize, Arc<CompactionOperation>>,
   compact: CompactionAssembler,
   pub text: HashMap<usize, Arc<TextBlock>>,
-  last_text: Option<usize>,
+  // (logical anchor, last text observation). A thread goal can be
+  // announced between a resume snapshot and its next fragment.
+  last_text: Option<(usize, usize)>,
 }
 
 impl Projection {
@@ -97,8 +99,8 @@ impl Projection {
           self.message_count += 1;
         }
         if !event.is_hidden() {
-          if let Some(anchor) = previous
-            && continues(&events[index - 1], event)
+          if let Some((anchor, last)) = previous
+            && continues(&events[last], event)
           {
             let block = self.text.entry(anchor).or_default();
             if let Some(block) = Arc::get_mut(block) {
@@ -110,14 +112,24 @@ impl Projection {
                 ..Default::default()
               });
             }
-            self.last_text = Some(anchor);
+            self.last_text = Some((anchor, index));
             return ItemSlot {
               anchor,
               in_order: false,
             };
           }
-          self.last_text = Some(index);
+          self.last_text = Some((index, index));
         }
+      }
+      AgentEvent::GoalUpdated(goal) => {
+        self.last_text = previous.filter(|(_, last)| {
+          let (provider, session, id) = match events[*last].as_ref() {
+            AgentEvent::Message(m) => (m.provider, &m.session_id, &m.message_id),
+            AgentEvent::Reasoning(r) => (r.provider, &r.session_id, &r.message_id),
+            _ => return false,
+          };
+          id.is_some() && provider == goal.provider && session.is_some() && session == &goal.session_id
+        });
       }
       _ => {}
     }
@@ -132,7 +144,7 @@ pub(super) fn opens_stream(phase: Phase, update: TextUpdate) -> bool {
   phase == Phase::Started || (phase != Phase::Finished && update == TextUpdate::Append)
 }
 
-// Appends are contiguous. Multiple complete blocks can have the same message
+// Multiple complete blocks can have the same message
 // ID, so only a previously open stream can be finished by a snapshot. Never
 // infer identity across a tool, turn, hidden record or unrelated content.
 fn continues(before: &AgentEvent, after: &AgentEvent) -> bool {
@@ -212,7 +224,8 @@ impl TextBlock {
         target.phase = part.phase;
         target.text_update = TextUpdate::Snapshot;
       }
-      _ => unreachable!("only contiguous fragments can extend a text block"),
+      (_, AgentEvent::GoalUpdated(_)) => {}
+      _ => unreachable!("only matching fragments can extend a text block"),
     }
   }
 }

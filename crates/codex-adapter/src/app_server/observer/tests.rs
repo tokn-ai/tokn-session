@@ -32,12 +32,44 @@ impl Server {
     self
       .reply("thread/loaded/list", json!({"data":[ID],"nextCursor":null}))
       .await;
+    self.metadata(home, status, model).await;
+  }
+
+  async fn metadata(&mut self, home: &Path, status: &str, model: &str) {
     let metadata = json!({"thread":{
       "id":ID, "ephemeral":false, "path":home.join("sessions/thread.jsonl"),
       "status":{"type":status,"activeFlags":[]}, "cwd":"/work", "model":model
     }});
     let params = self.reply("thread/read", metadata).await;
     assert_eq!(params, json!({"threadId":ID,"includeTurns":false}));
+  }
+
+  async fn join(&mut self, home: &Path, status: &str) {
+    self.metadata(home, "active", "original").await;
+    let value = json!({
+      "thread":{"id":ID,"status":{"type":status,"activeFlags":[]},"ephemeral":false,
+        "path":home.join("sessions/thread.jsonl")},
+      "initialTurnsPage":{"data":[{"id":"turn","status":"inProgress","itemsView":"full","items":[
+        {"id":"tool","type":"dynamicToolCall","arguments":{"private":true},"contentItems":["private"]},
+        {"id":"reply","type":"agentMessage","text":"first "}
+      ]}]},
+      "cwd":"/private","config":{"private":true}
+    });
+    let params = self.reply("thread/resume", value).await;
+    assert_eq!(
+      params,
+      json!({
+        "threadId":ID, "excludeTurns":true,
+        "initialTurnsPage":{"limit":1,"sortDirection":"desc","itemsView":"full"}
+      })
+    );
+  }
+
+  async fn unsubscribe(&mut self) {
+    assert_eq!(
+      self.reply("thread/unsubscribe", json!({"status":"unsubscribed"})).await,
+      json!({"threadId":ID})
+    );
   }
 
   async fn revision(&mut self, revision: &str, status: &str) {
@@ -200,12 +232,187 @@ async fn skips_dormant_threads_and_rejects_unrelated_or_ephemeral_metadata() {
   server
     .send(json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":ID}}))
     .await;
-  assert!(observer.next(|_| false).await.is_err());
-  drop(observer);
-  assert!(!matches!(
-    server.0.next().await,
-    Some(Ok(Message::Text(_) | Message::Binary(_)))
-  ));
+  observer.reconcile = Instant::now();
+  let (next, _) = tokio::join!(
+    observer.next(|_| false),
+    server.reply("thread/loaded/list", json!({"data":[],"nextCursor":null}))
+  );
+  assert!(next.unwrap().is_empty());
+}
+
+async fn active(home: &Path) -> (CliHistoryObserver, Server, Vec<ObservedThread>) {
+  let (mut observer, mut server) = pair(home).await;
+  let (threads, ()) = tokio::join!(observer.next(|_| false), async {
+    server.roster(home, "active").await;
+    server.revision("a", "inProgress").await;
+  });
+  (observer, server, threads.unwrap())
+}
+
+#[tokio::test]
+async fn peer_join_orders_snapshot_deltas_and_completion_without_answering_requests() {
+  let dir = tempfile::tempdir().unwrap();
+  let home = dir.path();
+  let (mut observer, mut server, threads) = active(home).await;
+  let history = &threads[0].history;
+  let before = history.events_after(None).unwrap().revision;
+  let (result, ()) = tokio::join!(observer.subscribe_verified(&threads, |_| false), async {
+    server.join(home, "active").await;
+    server
+      .send(json!({"id":9,"method":"item/commandExecution/requestApproval","params":{"threadId":ID}}))
+      .await;
+    server
+      .send(json!({"method":"item/agentMessage/delta","params":{"threadId":"other","delta":"private"}}))
+      .await;
+    server.send(json!({"method":"item/agentMessage/delta","params":{"threadId":ID,"itemId":"reply","turnId":"turn","delta":"second"}})).await;
+    server
+      .send(
+        json!({"method":"item/completed","params":{"threadId":ID,"turnId":"turn",
+      "item":{"type":"dynamicToolCall","arguments":{"private":true},"contentItems":["private"]}}}),
+      )
+      .await;
+  });
+  result.unwrap();
+  // A repeated hint must not resubscribe or issue a revision poll.
+  observer.subscribe_verified(&threads, |_| false).await.unwrap();
+  observer.probe = Instant::now();
+  assert!(!observer.update(BTreeSet::new(), &|_| false).await.unwrap());
+  let (barrier, _) = tokio::join!(
+    history.turns(None, 1),
+    server.reply("thread/turns/list", json!({"data":[]}))
+  );
+  barrier.unwrap();
+  assert!(history.events_after(Some(before)).unwrap().requires_page);
+  let batch = history.events_after(None).unwrap();
+  let seed = std::str::from_utf8(batch.initial_turn.as_deref().unwrap()).unwrap();
+  assert!(seed.contains("first ") && !seed.contains("private"));
+  assert_eq!(batch.events.len(), 2);
+  assert!(std::str::from_utf8(&batch.events[0]).unwrap().contains("second"));
+  assert!(!std::str::from_utf8(&batch.events[1]).unwrap().contains("private"));
+  server
+    .send(json!({"method":"turn/completed","params":{"threadId":ID,"turn":{"id":"turn","status":"completed"}}}))
+    .await;
+  let (result, ()) = tokio::join!(observer.next(|_| false), async {
+    server.roster(home, "idle").await;
+    server.unsubscribe().await;
+    server.revision("b", "completed").await;
+  });
+  assert_eq!(result.unwrap().len(), 1);
+  let after = history.events_after(Some(batch.revision)).unwrap();
+  assert!(!after.requires_page && after.initial_turn.is_none());
+  assert_eq!(after.events.len(), 1);
+  assert!(
+    std::str::from_utf8(&after.events[0])
+      .unwrap()
+      .contains("turn/completed")
+  );
+  assert!(observer.following().is_empty());
+}
+
+#[tokio::test]
+async fn an_unverified_bound_or_no_longer_active_thread_cannot_join() {
+  let dir = tempfile::tempdir().unwrap();
+  let home = dir.path();
+  let (mut observer, mut server, threads) = active(home).await;
+  observer.subscribe_verified(&[], |_| false).await.unwrap();
+  observer.subscribe_verified(&threads, |_| true).await.unwrap();
+  let (result, ()) = tokio::join!(
+    observer.subscribe_verified(&threads, |_| false),
+    server.metadata(home, "idle", "original")
+  );
+  result.unwrap();
+  // A narrower race can still complete between the recheck and resume.
+  let (result, ()) = tokio::join!(observer.subscribe_verified(&threads, |_| false), async {
+    server.join(home, "idle").await;
+    server.unsubscribe().await;
+  });
+  result.unwrap();
+  assert!(observer.following().is_empty());
+  assert!(threads[0].history.events_after(None).unwrap().initial_turn.is_none());
+}
+
+#[tokio::test]
+async fn binding_releases_only_the_secondary_subscription() {
+  let dir = tempfile::tempdir().unwrap();
+  let home = dir.path();
+  let (mut observer, mut server, threads) = active(home).await;
+  let (result, ()) = tokio::join!(
+    observer.subscribe_verified(&threads, |_| false),
+    server.join(home, "active")
+  );
+  result.unwrap();
+  let (update, ()) = tokio::join!(observer.update(BTreeSet::new(), &|_| true), server.unsubscribe());
+  update.unwrap();
+  assert!(observer.following().is_empty());
+  // The primary writer never went idle. On control release, the next
+  // native read must offer the same thread for an automatic join again.
+  let (changed, ()) = tokio::join!(
+    observer.update(BTreeSet::new(), &|_| false),
+    server.revision("b", "inProgress")
+  );
+  assert!(changed.unwrap());
+  let (result, ()) = tokio::join!(
+    observer.subscribe_verified(&threads, |_| false),
+    server.join(home, "active")
+  );
+  result.unwrap();
+  // A header that no longer matches the native ID also revokes interest.
+  let (result, ()) = tokio::join!(observer.subscribe_verified(&[], |_| false), server.unsubscribe());
+  result.unwrap();
+  assert!(observer.following().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_join_uses_revision_checks_without_repeated_resume() {
+  let dir = tempfile::tempdir().unwrap();
+  let home = dir.path();
+  let (mut observer, mut server, threads) = active(home).await;
+  let reader = &threads[0].history;
+  let before = reader.events_after(None).unwrap().revision;
+  let (joined, ()) = tokio::join!(observer.subscribe_verified(&threads, |_| false), async {
+    server.metadata(home, "active", "original").await;
+    let request = server.receive("thread/resume").await;
+    server
+      .send(json!({"id":request["id"],"error":{"code":-32602,"message":"unsupported"}}))
+      .await;
+  });
+  joined.unwrap();
+  assert!(observer.following().is_empty());
+  observer.subscribe_verified(&threads, |_| false).await.unwrap();
+  observer.probe = Instant::now();
+  let (update, ()) = tokio::join!(
+    observer.update(BTreeSet::new(), &|_| false),
+    server.revision("b", "inProgress")
+  );
+  assert!(!update.unwrap());
+  let batch = reader.events_after(Some(before)).unwrap();
+  assert!(batch.requires_page && batch.initial_turn.is_none() && batch.events.is_empty());
+}
+
+#[tokio::test]
+async fn cold_history_only_reads_an_exact_saved_thread_and_never_joins() {
+  let dir = tempfile::tempdir().unwrap();
+  let home = dir.path();
+  let (observer, mut server) = pair(home).await;
+  let reader = observer.reader();
+  let path = home.join("sessions/thread.jsonl");
+  let (lease, changes) = tokio::sync::watch::channel(0);
+  let (wrong, ()) = tokio::join!(
+    reader.saved(ID, home, changes.clone()),
+    server.metadata(home, "notLoaded", "original")
+  );
+  assert!(wrong.is_none());
+  let (saved, ()) = tokio::join!(reader.saved(ID, &path, changes), async {
+    server.metadata(home, "notLoaded", "original").await;
+    server.revision("v1", "completed").await;
+  });
+  let history = saved.unwrap();
+  let batch = history.events_after(None).unwrap();
+  assert!(batch.requires_page && batch.events.is_empty());
+  assert_eq!(batch.context.unwrap().id, ID);
+  assert!(!history.events_after(Some(batch.revision)).unwrap().requires_page);
+  drop(lease);
+  assert!(history.events_after(None).is_err());
 }
 
 #[test]
