@@ -21,6 +21,14 @@ its threads. The handle signals gaps and reads native turn pages without
 changing runtime control state. Closing the thread expires the handle.
 Server requests, approval callbacks and private launch settings are excluded.
 
+On Unix, `CliHistorySocket::discover` and `CliHistoryObserver::connect` open
+an existing shared daemon as a separate read-only client. Drive `next` to
+discover active threads and maintain their revision watches. Verify the
+returned path and native ID against local history before publishing a reader.
+The observer uses `thread/loaded/list`, metadata-only `thread/read` and
+`thread/turns/list`. It never launches Codex or calls `thread/resume`.
+Changes signal a fresh native page. Only joined clients receive token deltas.
+
 The default `app-server` feature enables live control. `CodexAdapter::spawn`
 owns an explicitly configured `codex app-server --listen
 stdio://` child. `attach` accepts stdio handles supplied by their owner.

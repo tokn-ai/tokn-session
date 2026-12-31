@@ -107,16 +107,28 @@ exposes a local read-only protocol for tools that need record transactions.
 
 ## Codex today
 
-Native history requires a verified, already active local binding. Unbound
-threads and externally configured endpoints use saved rollouts. The native
-reader uses app-server notifications and pages older turns through
-`thread/turns/list`. Recovery cannot reproduce every evicted streaming
-fragment.
+The Tokn daemon chooses a history source independently of control.
+
+| Thread | History available to the Viewer, SDK and CLI |
+| --- | --- |
+| Verified local binding | Native turn pages and the joined client's buffered notifications, including streaming deltas. |
+| Another client on the shared Unix daemon | Lifecycle notifications and native turn pages while Tokn can verify the loaded thread and local rollout header. |
+| Independent daemon, explicit external endpoint, unloaded thread or offline host | Saved rollouts. |
+
+With Automatic or the shared CLI profile, the [observer](../crates/codex-adapter/src/app_server/observer.rs)
+connects only to the existing socket for this Codex home. It discovers active
+threads on startup and follows later starts. Codex sends private item deltas
+to joined clients. A passive reader checks the latest turn's `itemsRevision`
+while active and reloads changed pages through `thread/turns/list`. Text may
+first appear when an item completes. The reader stays available after the
+turn ends until unload or disconnect. Observation never resumes a thread,
+registers a runtime, answers a callback or enables Stop. A verified local
+binding takes precedence and starts a new reader generation.
 
 Run `bun scripts/test-codex-daemon.ts` on a Unix host with the stock CLI.
-The [shared connection test](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
-checks a turn from a second client, live capabilities, independent stream
-preferences and native tools. It verifies that inspection after Tokn detaches
+The [shared connection tests](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
+check active threads before and after host startup, live capabilities,
+stream preferences and native tools. They verify that inspection after Tokn detaches
 leaves the other client running and Tokn disconnected. The
 [external writer test](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
 opens an active thread before Tokn has a runtime. After a definitive writer

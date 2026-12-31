@@ -161,11 +161,13 @@ with their session while switching conversations, and Markdown whitespace is
 preserved. Drafts are held in memory and cleared when changing machines or
 closing the viewer.
 
-The host reports live capabilities for each session. For Codex, **History**
-means Send can resume the thread. **Connected** indicates a verified session,
-**Running** indicates an active turn, and **Unavailable** shows the host's
-reason. Configure the Codex runtime in Settings on the selected machine.
-Opening history leaves the runtime idle.
+The composer shows the host's control status. For Codex, **History**
+means Send can resume a saved thread. **Following** means the host reads
+turns from the shared CLI daemon without taking control. Another client's
+text may appear when the item completes. **Connected** indicates a verified
+session, **Running** indicates a bound active turn, and **Unavailable** shows
+the host's reason. The header can show a running turn while the composer
+shows **Following**. Opening history never starts or resumes a thread.
 
 Supported agents
 offer **Send**, **Guide**, **Queue**, or **Stop** according to their runtime

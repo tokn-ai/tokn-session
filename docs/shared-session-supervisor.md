@@ -13,8 +13,9 @@ agent, resumes a native session, or sends input.
 ## Routing and activation
 
 The host chooses the Codex app-server from the selected machine's runtime
-settings. The composer shows **History** when Send can resume an unbound
-thread, **Connected** for a verified binding, **Running** for confirmed
+settings. The composer shows **History** for resumable saved records,
+**Following** for a passive shared-daemon reader, **Connected** for a
+verified binding, **Running** for confirmed
 activity, or **Unavailable** with the host's reason. Reading these capabilities
 does not change the session. Configure the runtime in Settings.
 

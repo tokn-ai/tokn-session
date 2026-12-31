@@ -79,10 +79,17 @@ their selected mode. Other platforms retain private automatic launch.
    Tokn host ---------+-- WebSocket -----> CLI daemon + MCP + subagents
        |                                      |
        +-- bound thread <---- events + turns -+
-       +-- unbound or offline <---- local rollouts
+       +-- peer thread <----- status + pages -+
+       +-- offline or another daemon <---- local rollouts
 ```
 
-Tokn invokes `codex app-server daemon start` to start or reuse the daemon
+For observation, the Tokn daemon checks the existing socket in
+`$CODEX_HOME/app-server-control` and verifies the peer and local history.
+With Automatic or the shared CLI profile, active threads started by another
+client show **Following**. Codex can delay unfinished text until an item
+appears in a turn page. A private or external profile disables this observer.
+
+For an explicit action, Tokn invokes `codex app-server daemon start` to start or reuse the daemon
 and reads its reported socket. With the same Codex home and a CLI using
 the default daemon, plain `codex` connects to that server. Use
 `codex resume <thread-id>` to open the same conversation. Detaching Tokn

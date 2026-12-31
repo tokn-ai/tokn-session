@@ -9,6 +9,8 @@ mod history;
 mod human;
 mod mapping;
 mod mcp;
+#[cfg(unix)]
+mod observer;
 mod rollout_path;
 mod roster;
 mod state;
@@ -18,6 +20,8 @@ mod view_image;
 
 pub use history::{ThreadEvents, ThreadHistory};
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
+#[cfg(unix)]
+pub use observer::{CliHistoryObserver, CliHistorySocket, ObservedThread};
 
 use semver::Version;
 use serde_json::{Value, json};

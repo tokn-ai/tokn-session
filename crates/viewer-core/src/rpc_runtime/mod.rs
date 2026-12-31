@@ -1,6 +1,8 @@
 //! Host configuration, adapter factories and viewer DTO mapping for shared runtimes.
 mod codex_app_tools;
 mod codex_history;
+#[cfg(unix)]
+mod codex_observer;
 pub(crate) mod discovery;
 mod factory;
 mod resolver;
@@ -103,6 +105,7 @@ pub(crate) struct RpcRuntimeManager(Arc<Inner>);
 struct Inner {
   resolver: resolver::RuntimeResolver,
   runtimes: core_runtime::RuntimeCoordinator<Host>,
+  observed: watch::Sender<BTreeMap<String, tokn_codex_adapter::ThreadHistory>>,
   live_output: Mutex<tokn_session_service::live_output::LiveOutputProjection>,
   #[cfg(test)]
   interactions: InteractionService,
@@ -299,6 +302,7 @@ impl RpcRuntimeManager {
     };
     Self(Arc::new(Inner {
       resolver,
+      observed: watch::channel(BTreeMap::new()).0,
       live_output: Mutex::new(tokn_session_service::live_output::LiveOutputProjection::default()),
       #[cfg(test)]
       interactions: interactions.clone(),

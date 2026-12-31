@@ -220,9 +220,9 @@ pub struct ThreadStartResponse {
 
 pub type ThreadResumeResponse = ThreadStartResponse;
 
-/// Displayable fields from a successful start or resume response. Opening a
-/// thread can also return private launch configuration and embedded turns.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Displayable fields from a thread read, start or resume response. Other
+/// fields can include private launch configuration and embedded turns.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHistoryContext {
   pub id: String,

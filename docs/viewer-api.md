@@ -373,6 +373,8 @@ in memory. Cursors belong to the filters and ranking used to select the page.
 ### History and control
 
 An open window reports `history_source` as `storage` or `native`.
+A Codex peer can have `native` history with `connected: false` and no
+`cancel_target`. Always check the control response before offering Stop.
 `get_session_input_status` describes message delivery. `get_session_control`
 reports `available` (readiness), `connected` (a verified live session) and
 optional `is_running` (known turn activity). The `read_only` flag distinguishes

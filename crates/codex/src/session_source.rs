@@ -300,7 +300,8 @@ fn owns_metadata_root(session_dir: Option<&Path>, codex_home: &Path) -> bool {
   })
 }
 
-fn default_codex_home() -> Result<PathBuf, String> {
+/// The home used by native discovery. Resolving it never creates a directory.
+pub fn default_codex_home() -> Result<PathBuf, String> {
   let configured_home = std::env::var_os("CODEX_HOME");
   let platform_home = dirs::home_dir();
   resolve_codex_home(configured_home.as_deref(), platform_home.as_deref())
