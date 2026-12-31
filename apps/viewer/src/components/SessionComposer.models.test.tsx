@@ -65,10 +65,10 @@ it("chooses locally, keeps the header actual, and applies the captured choice on
   expect(screen.queryByRole("button", { name: "Use current model" })).not.toBeInTheDocument();
 });
 
-it("preserves a draft model through a control readiness check on the same route", async () => {
-  const control: SessionControlController = { owner: "one", provider: "pi", status: null, checking: false, changing: false,
+it("preserves a draft model through a control readiness check on the same runtime", async () => {
+  const control: SessionControlController = { owner: "one", provider: "pi", status: null, checking: false,
     stopping: false, error: null, notice: null, revision: "same-instance", binding_key: null,
-    enabled: false, blocked: false, choose: vi.fn(), cancel: vi.fn(), refresh: vi.fn() };
+    enabled: false, blocked: false, cancel: vi.fn(), refresh: vi.fn() };
   const view = render(<Composer control={control} />);
   await waitFor(() => expect(field()).toBeEnabled());
   prompt(); await chooseSecond();
@@ -81,9 +81,9 @@ it("preserves a draft model through a control readiness check on the same route"
 });
 
 it("restores the chosen model when reopening the same runtime and clears it for a replacement", async () => {
-  const original: SessionControlController = { owner: "one", provider: "pi", status: null, checking: false, changing: false,
+  const original: SessionControlController = { owner: "one", provider: "pi", status: null, checking: false,
     stopping: false, error: null, notice: null, revision: "2", binding_key: "runtime-one",
-    enabled: false, blocked: false, choose: vi.fn(), cancel: vi.fn(), refresh: vi.fn() };
+    enabled: false, blocked: false, cancel: vi.fn(), refresh: vi.fn() };
   const workspace = (control?: SessionControlController) => <SessionInputWorkspace>
     {control ? <Composer control={control} /> : <main>Session inbox</main>}
   </SessionInputWorkspace>;

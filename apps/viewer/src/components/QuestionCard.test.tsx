@@ -40,7 +40,7 @@ function card(props: Partial<React.ComponentProps<typeof EventCard>> = {}) {
 
 describe("historical question cards", () => {
   it("asks the selected host to verify pending blocking questions before offering answers", async () => {
-    const send = vi.fn(async () => ({ available: true, message: "", question_ids: ["q1"], max_length: 1000 }));
+    const send = vi.fn(async () => ({ available: true, target: { runtime_id: "agent", instance_id: "one", interaction_id: "live" }, message: "", question_ids: ["q1"], max_length: 1000 }));
     const native = detail({ event: { type: "question_request", request_id: "callback", is_blocking: true,
       questions: [{ id: "q1", header: "Choice", question: "Continue?", options: [{ label: "Yes" }], allows_free_text: true }] } });
     render(<QuestionAnswersProvider send={send as CommandInvoker}>{card({ session_key: "session", question_is_pending: true, detail: native })}</QuestionAnswersProvider>);

@@ -214,7 +214,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 9 uses the same open, release, resource and renewal
+Viewer protocol revision 10 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.

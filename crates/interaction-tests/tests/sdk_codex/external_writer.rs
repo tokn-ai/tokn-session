@@ -2,16 +2,14 @@
 //! writer holds the first turn open until the daemon has acknowledged Send.
 use super::{
   MODEL,
-  managed_history::{contains, wait_for},
+  managed_history::{contains, wait_for, wait_for_key},
   model_config, model_tools, profile_input,
 };
-use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, env, fs, path::PathBuf};
 use tokn_codex_adapter::{CodexAdapter, EndpointOptions, LaunchOptions, ThreadOptions};
 use tokn_interaction_core::{Command, DeliveryMode, InteractionAdapter, InteractionRequest, MessageInput, Reply};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
-use tokn_session_sdk::{
-  Client, HistoryProvider, InputDeliveryStatus, Message, SessionQuery, UpdateLevel, Uuid, codex::CodexWebSearchPolicy,
-};
+use tokn_session_sdk::{Client, InputDeliveryStatus, Message, UpdateLevel, Uuid, codex::CodexWebSearchPolicy};
 
 const FIRST: &str = "Hold the original local writer turn.";
 const QUEUED: &str = "Follow up through the existing writer.";
@@ -91,20 +89,7 @@ async fn queue_for_other_writer(cli_daemon: bool) -> TestResult {
       )
       .await?;
   }
-  let query = SessionQuery {
-    providers: vec![HistoryProvider::Codex],
-    ..Default::default()
-  };
-  let key = tokio::time::timeout(Duration::from_secs(20), async {
-    loop {
-      let page = client.list_sessions(&query, None, 10).await?;
-      if let Some(row) = page.sessions.into_iter().find(|row| row.session_id == id) {
-        return Ok::<_, tokn_session_sdk::Error>(row.session_key);
-      }
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  })
-  .await??;
+  let key = wait_for_key(&client, &id).await?;
   let session = client.session_by_key(key);
   // Start by observing a thread that Tokn has never activated. Keep the
   // original subscription through the explicit send and both completions.

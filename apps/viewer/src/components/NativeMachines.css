@@ -1,0 +1,50 @@
+.native-machines {
+  display: grid;
+  gap: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 28px;
+  padding: 18px 20px;
+}
+
+.native-machines > header,
+.native-machines > header > div,
+.native-machines__form > div,
+.native-machines__list li,
+.native-machines__list li > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.native-machines > header,
+.native-machines__list li { flex-wrap: wrap; justify-content: space-between; }
+.native-machines > header svg { width: 18px; height: 18px; color: var(--text-muted); }
+.native-machines__form { display: grid; gap: 8px; }
+.native-machines__form label { color: var(--text-soft); font-size: 13px; font-weight: 600; }
+.native-machines__form > div { flex-wrap: wrap; }
+.native-machines__form input { flex: 1 1 200px; min-width: 0; }
+.native-machines p { margin: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.native-machines p:not(.hub-error) { color: var(--text-muted); }
+.native-machines__list { display: grid; padding: 0; margin: 0; list-style: none; }
+.native-machines__list li { padding: 10px 0; border-top: 1px solid var(--border); }
+.native-machines__list li > span { min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 550; }
+.native-machines__list li:last-child { padding-bottom: 0; }
+
+.native-connection-title { overflow-wrap: anywhere; }
+
+.ssh-login-prompt {
+  display: grid;
+  gap: 12px;
+  max-width: 560px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px 20px;
+}
+
+.ssh-login-prompt label,
+.ssh-login-prompt p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.ssh-login-prompt input { width: 100%; min-width: 0; }
+.ssh-login-prompt__actions { display: flex; flex-wrap: wrap; gap: 8px; }

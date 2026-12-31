@@ -64,9 +64,10 @@ See [Host tools](../tools/README.md) for discovery order and additional tools.
 
 The CLI and **Settings → Agent runtimes** connect to the same per-user daemon.
 The first local runtime command starts it automatically. Closing either client
-keeps managed agents running. Use `tokn-session daemon` to run the host in
-the foreground and `tokn-session daemon stop` to shut it down and reap its
-managed processes.
+keeps managed agents running. Use `tokn-session daemon start` to start or
+reuse the background host, including for a [Windows Viewer connected to WSL](../../docs/wsl-connections.md).
+Run `tokn-session daemon` to serve in the foreground and `tokn-session daemon stop`
+to shut it down and reap its managed processes.
 
 ```sh
 tokn-session runtime list

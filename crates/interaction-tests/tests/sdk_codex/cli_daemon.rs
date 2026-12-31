@@ -140,6 +140,10 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
   };
   assert_eq!(runtime.ownership, Ownership::Attached);
   assert!(runtime.capabilities.native_session_history);
+  let live = session.control_status().await?;
+  assert!(live.available && live.connected && !live.read_only);
+  assert_eq!(live.instance_id.as_ref(), Some(&runtime.instance_id));
+  assert!(live.cancel_target.is_none());
   let check_tools = |tools: &[Value]| {
     assert!(has_mcp_tool(tools, READY, LOOKUP_TOOL), "Missing native MCP tool");
     assert!(plugin_namespace(tools).is_some(), "Missing plugin MCP tool");
@@ -195,6 +199,10 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
     .read_window_with_delivery(UpdateLevel::All, None, MessageDeliveryMode::Completed)
     .await?;
   assert!(during.state().is_running);
+  let busy = session.control_status().await?;
+  assert!(busy.connected);
+  assert_eq!(busy.is_running, Some(true));
+  assert!(busy.cancel_target.is_some());
   assert!(!has_deltas(&during) && !contains(&during, "working"));
   gate.release();
   wait_for(&mut feed, |view| !view.state().is_running && contains(view, ANSWER)).await?;
@@ -220,12 +228,21 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
   assert!(client.close_runtime(Uuid::new_v4(), runtime).await?);
   wait_for(&mut feed, |view| !has_deltas(view) && contains(view, ANSWER)).await?;
   other.verify_resident_session(&target).await?;
+  // The other client still owns its connection. Observing history through
+  // Tokn must neither advertise its control nor silently attach again.
+  let history = session.control_status().await?;
+  assert!(history.available && !history.connected);
+  assert!(history.runtime_id.is_none() && history.instance_id.is_none() && history.cancel_target.is_none());
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
   assert_eq!(model.requests().len(), 3);
   let before = source_generation(feed.view())
-    .ok_or("Missing rollout generation")?
+    .ok_or("Missing detached history generation")?
     .to_owned();
   let attached = session.attach().await?;
   assert_ne!(attached.instance_id, runtime.instance_id);
+  let resumed = session.control_status().await?;
+  assert!(resumed.connected);
+  assert_eq!(resumed.instance_id.as_ref(), Some(&attached.instance_id));
   wait_for(&mut feed, |view| {
     source_generation(view).is_some_and(|id| id != before) && contains(view, ANSWER)
   })
@@ -251,5 +268,152 @@ async fn inherits_native_tools_and_follows_a_second_client() -> TestResult {
   client.shutdown().await?;
   other.verify_resident_session(&target).await?;
   other.close().await?;
+  Ok(())
+}
+
+// The first thread predates Tokn. The second is announced to an existing
+// observer. Neither ever receives a Tokn Send or activation before inspection.
+#[tokio::test]
+#[ignore = "requires an isolated Codex CLI daemon and local model"]
+async fn observes_peer_threads_without_resuming_or_binding() -> TestResult {
+  use super::managed_history::{terminal_generation, wait_for_activity, wait_for_key};
+  use tokn_codex_adapter::{CodexAdapter, EndpointOptions, ThreadOptions};
+  use tokn_interaction_core::{Command, DeliveryMode, InteractionAdapter, InteractionRequest, MessageInput};
+  use tokn_session_daemon::DaemonClient;
+  use tokn_session_sdk::HistorySource;
+  use tokn_session_service::{local::LocalSession, model::HistorySource as LocalHistorySource};
+
+  let root = PathBuf::from(env::var("TOKN_SDK_TEST_ROOT")?);
+  let cli = PathBuf::from(env::var("TOKN_SDK_TEST_CLI")?);
+  let codex = PathBuf::from(env::var("TOKN_SESSION_CODEX_EXECUTABLE")?);
+  let home = PathBuf::from(env::var("CODEX_HOME")?);
+  assert_eq!(home, root.join("codex"));
+  let cwd = root.join("observer-project");
+  fs::create_dir(&cwd)?;
+  let (first, gate1) = ModelStep::gated_text("peer one.");
+  let (second, gate2) = ModelStep::gated_text("peer two.");
+  let model = ModelServer::start(vec![first, second]).await?;
+  let config = model_config(&cwd, &model, MODEL, "disabled") + "\n[features]\ndaemon_updates = false\n";
+  fs::write(home.join("config.toml"), &config)?;
+  let writer = CodexAdapter::connect_cli_daemon(EndpointOptions::new("peer"), &codex, &cwd).await?;
+  let mut daemon = None;
+  let mut last = None;
+  for (index, (gate, prompt, answer)) in [(gate1, PROMPT, "peer one."), (gate2, SECOND, "peer two.")]
+    .into_iter()
+    .enumerate()
+  {
+    let target = writer
+      .create_thread(ThreadOptions {
+        cwd: Some(cwd.clone()),
+        ephemeral: Some(false),
+        ..Default::default()
+      })
+      .await?;
+    let id = target.session_id.clone().ok_or("Expected a native thread")?;
+    writer
+      .execute(InteractionRequest {
+        request_id: Uuid::new_v4().to_string(),
+        target: target.clone(),
+        command: Command::Message {
+          input: MessageInput {
+            text: prompt.into(),
+            ..Default::default()
+          },
+          delivery: DeliveryMode::StartOrSteer,
+        },
+      })
+      .await?;
+    model_tools(&model, index + 1, prompt).await?;
+    if daemon.is_none() {
+      daemon = Some(Client::connect_or_start(&cli).await?);
+    }
+    let client = daemon.as_ref().unwrap();
+    let key = wait_for_key(client, &id).await?;
+    let session = client.session_by_key(&key);
+    let mut feed = session.follow(UpdateLevel::All).await?;
+    wait_for(&mut feed, |view| {
+      view.state().history_source == HistorySource::Native && view.state().is_running && contains(view, prompt)
+    })
+    .await?;
+    wait_for_activity(client, &key, true).await?;
+    assert!(!has_deltas(feed.view()), "A passive peer has no private deltas");
+    let control = session.control_status().await?;
+    assert!(control.available && !control.connected && control.cancel_target.is_none() && control.runtime_id.is_none());
+    let terminal = LocalSession::resolve(tokn_session_core::Provider::Codex, None, &id)?
+      .with_history_resolver(DaemonClient::history_resolver(tokio::runtime::Handle::current()))
+      .follow()
+      .await?;
+    terminal_generation(&terminal, None, prompt, false).await?;
+    assert_eq!(terminal.current()?.display.history_source, LocalHistorySource::Native);
+    assert!(client.runtime_inventory().await?.runtimes.is_empty());
+    assert_eq!(model.requests().len(), index + 1);
+    writer.verify_resident_session(&target).await?;
+    gate.release();
+    wait_for(&mut feed, |view| {
+      view.state().history_source == HistorySource::Native && !view.state().is_running && contains(view, answer)
+    })
+    .await?;
+    wait_for_activity(client, &key, false).await?;
+    terminal_generation(&terminal, None, answer, false).await?;
+    assert_eq!(terminal.current()?.display.history_source, LocalHistorySource::Native);
+    assert_eq!(
+      feed
+        .view()
+        .timeline()
+        .filter(|row| row.summary.contains(answer))
+        .count(),
+      1
+    );
+    assert_eq!(model.requests().len(), index + 1);
+    if index == 0 {
+      feed.close().await?;
+    } else {
+      last = Some((target, session, feed));
+    }
+  }
+  let client = daemon.unwrap();
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  let (target, session, mut feed) = last.unwrap();
+  // Explicit control wins with its own generation. Detaching leaves the
+  // writer alive, and passive monitoring never recreates a control binding.
+  let before = source_generation(feed.view()).unwrap().to_owned();
+  session.attach().await?;
+  assert!(session.control_status().await?.connected);
+  wait_for(&mut feed, |view| {
+    view.state().history_source == HistorySource::Native
+      && source_generation(view).is_some_and(|id| id != before)
+      && contains(view, "peer two.")
+  })
+  .await?;
+  let joined = source_generation(feed.view()).unwrap().to_owned();
+  let runtime = client
+    .runtime_inventory()
+    .await?
+    .runtimes
+    .pop()
+    .ok_or("No active binding")?;
+  assert!(client.close_runtime(Uuid::new_v4(), &runtime).await?);
+  writer.verify_resident_session(&target).await?;
+  wait_for(&mut feed, |view| {
+    view.state().history_source == HistorySource::Native
+      && source_generation(view).is_some_and(|id| id != joined)
+      && contains(view, "peer two.")
+  })
+  .await?;
+  assert!(!session.control_status().await?.connected);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(model.requests().len(), 2);
+  assert_eq!(fs::read_to_string(home.join("config.toml"))?, config);
+  writer.close().await?;
+  let stopped = std::process::Command::new(&codex)
+    .args(["app-server", "daemon", "stop"])
+    .output()?;
+  assert!(stopped.status.success());
+  wait_for(&mut feed, |view| {
+    view.state().history_source == HistorySource::Storage && contains(view, "peer two.")
+  })
+  .await?;
+  feed.close().await?;
+  client.shutdown().await?;
   Ok(())
 }

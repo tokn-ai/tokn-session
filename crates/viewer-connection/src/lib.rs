@@ -6,8 +6,12 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 mod askpass;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod http;
+#[cfg(any(windows, all(unix, test)))]
+mod wsl;
+#[cfg(windows)]
+pub use wsl::{WslViewer, distributions};
 #[cfg(unix)]
 mod release;
 #[cfg(unix)]
@@ -52,6 +56,31 @@ pub fn validate_ssh_prompt_answer(kind: SshPromptKind, answer: &str) -> Result<(
 pub struct ViewerEvent {
   pub event: String,
   pub payload: Value,
+}
+
+/// Accept one displayable WSL distribution name. Connecting also requires
+/// an exact match in the list returned by the system WSL executable.
+pub fn validate_distribution(name: &str) -> Result<(), String> {
+  if name.is_empty()
+    || name.encode_utf16().count() > 255
+    || name.trim() != name
+    || name.starts_with('-')
+    || name.contains(['/', '\\', '"', ':'])
+    || name.chars().any(char::is_control)
+  {
+    return Err("Invalid WSL distribution name".into());
+  }
+  Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn read_endpoint(bytes: &[u8]) -> Result<tokn_session_storage::viewer_host::ViewerHostEndpoint, String> {
+  let endpoint: tokn_session_storage::viewer_host::ViewerHostEndpoint =
+    serde_json::from_slice(bytes).map_err(|_| "The remote Tokn bootstrap returned an invalid endpoint")?;
+  endpoint
+    .validate()
+    .map_err(|_| "The remote Tokn bootstrap returned an unsupported endpoint")?;
+  Ok(endpoint)
 }
 
 /// Restrict a destination to one SSH alias or a user-qualified alias.

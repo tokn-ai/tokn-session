@@ -13,13 +13,17 @@ components, session caches and interaction UI with desktop. Standalone native
 mobile targets are removed. See [the Apell applet](../../docs/viewer-apell.md) for
 packaging, host prerequisites and verification.
 
+Windows Desktop can open a [WSL distribution](../../docs/wsl-connections.md)
+from Machines. Unix desktop clients can add an [SSH machine](../../docs/ssh-connections.md).
+Both use the selected host's session service and runtime inventory.
+
 ## Reading a session
 
 The [Rust engine](../../crates/session-engine/README.md) assembles messages,
 tools, turns and activity on the host. The Viewer opens recent turns
 and pages automatically in either direction. Adjacent pages overlap to
 keep the current row in place while each tab follows live status. Use a
-matching Viewer protocol 9 host.
+matching Viewer protocol 10 host.
 
 Open **Session details** to see the current history source. The reader uses saved records
 or an existing verified agent connection. The composer checks
@@ -157,11 +161,19 @@ with their session while switching conversations, and Markdown whitespace is
 preserved. Drafts are held in memory and cleared when changing machines or
 closing the viewer.
 
-The host checks the available control route for each session. Supported agents
+The composer shows the host's control status. For Codex, **History**
+means Send can resume a saved thread. **Following** means the host reads
+turns from the shared CLI daemon without taking control. Another client's
+text may appear when the item completes. **Connected** indicates a verified
+session, **Running** indicates a bound active turn, and **Unavailable** shows
+the host's reason. The header can show a running turn while the composer
+shows **Following**. Opening history never starts or resumes a thread.
+
+Supported agents
 offer **Send**, **Guide**, **Queue**, or **Stop** according to their runtime
 capabilities. The model menu and image attachments use the same session scope.
 Open **Read-only session** to see the host's reason, **Retry availability**
-and available connection and model controls. A failed availability check
+and available model controls. A failed availability check
 displays its error immediately.
 
 The footer reports acceptance or failure, including the backend's failure

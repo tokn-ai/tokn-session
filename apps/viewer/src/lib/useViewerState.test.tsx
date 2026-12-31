@@ -70,8 +70,7 @@ vi.mock("./tauri", () => ({
   acknowledgeSessionAttention: vi.fn(() => Promise.resolve({ changed: false })),
   getSessionIndexProgress: vi.fn(() => new Promise(() => undefined)),
   getSessionInputStatus: vi.fn(),
-  getSessionControl: vi.fn(async ({ session_key }: { session_key: string }) => ({ session_key, provider: "codex", transport: "rpc",
-    can_select: true, cancel_target: { type: "rpc", runtime_id: "runtime", instance_id: "instance" }, available: true, message: "", runtime_id: "runtime", instance_id: "instance" })),
+  getSessionControl: vi.fn(async ({ session_key }: { session_key: string }) => ({ session_key, provider: "codex", read_only: false, connected: true, cancel_target: { type: "bound", runtime_id: "runtime", instance_id: "instance" }, available: true, message: "", runtime_id: "runtime", instance_id: "instance" })),
   prepareSessionInputReceipt: vi.fn(async ({ session_key, request_id }: { session_key: string; request_id: string }) => ({
     session_key, request_id, fingerprint: Array(32).fill(0),
   })),

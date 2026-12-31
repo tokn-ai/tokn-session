@@ -145,25 +145,25 @@ it("rejects old-runtime receipts but accepts an applied revision on the current 
   expect(result.current.input_revision).toBe(before + 1);
 });
 
-it("retires delayed model catalogs and receipts when the host control route changes", async () => {
+it("retires delayed model catalogs and receipts when the host replaces the runtime", async () => {
   const catalog = deferred<Awaited<ReturnType<typeof listSessionModels>>>();
   vi.mocked(listSessionModels).mockReturnValueOnce(catalog.promise);
-  const { result, rerender } = renderHook(({ route }) => useSessionModel("one", undefined, false, 0, route), {
-    initialProps: { route: "rpc" },
+  const { result, rerender } = renderHook(({ binding }) => useSessionModel("one", undefined, false, 0, binding), {
+    initialProps: { binding: "runtime-one" },
   });
   await waitFor(() => expect(result.current.checking).toBe(false));
-  const accept_rpc = result.current.acceptState;
+  const accept_previous = result.current.acceptState;
   let loading!: Promise<void>;
   act(() => { loading = result.current.loadChoices(); });
-  vi.mocked(getSessionModelStatus).mockResolvedValue(status({ runtime_generation: "desktop-owner", state: state(second, "desktop") }));
-  rerender({ route: "desktop" });
-  await waitFor(() => expect(result.current.status?.runtime_generation).toBe("desktop-owner"));
+  vi.mocked(getSessionModelStatus).mockResolvedValue(status({ runtime_generation: "runtime-2", state: state(second, "runtime-two") }));
+  rerender({ binding: "runtime-two" });
+  await waitFor(() => expect(result.current.status?.runtime_generation).toBe("runtime-2"));
   await act(async () => {
     catalog.resolve({ status: status(), models: [{ model: first, supports_images: true }] });
     await loading;
   });
   expect(result.current.choices).toBeNull();
   expect(result.current.state?.model).toEqual(second);
-  act(() => { expect(accept_rpc(state(first, "late-rpc"))).toBe(false); });
-  expect(result.current.state?.revision).toBe("desktop");
+  act(() => { expect(accept_previous(state(first, "late-model"))).toBe(false); });
+  expect(result.current.state?.revision).toBe("runtime-two");
 });

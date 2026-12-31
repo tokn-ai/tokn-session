@@ -5,7 +5,7 @@ pub use tokn_session_service::interaction::{
   CancelSessionTurnRequest, QuestionTarget, RespondSessionInteractionRequest, SessionControlRequest,
   SessionControlStatus, SessionInputStatus, SessionInputStatusRequest, SessionInteraction, SessionInteractions,
   SessionInteractionsRequest, SessionQuestionAnswer, SessionQuestionStatus, SessionQuestionStatusRequest,
-  SessionTransport, SetSessionControlRequest, SubmitSessionQuestionAnswersRequest, TurnTarget,
+  SubmitSessionQuestionAnswersRequest, TurnTarget,
 };
 pub use tokn_viewer_core::{
   images::{ImageTarget, ReleaseImageUploadRequest, UploadImageChunkRequest, UploadImageChunkResponse},
@@ -65,11 +65,6 @@ impl ViewerClient<'_> {
   /// Read the current control status, including available live output.
   pub async fn get_session_control(&self, request: SessionControlRequest) -> Result<SessionControlStatus, Error> {
     self.client.request("get_session_control", request).await
-  }
-
-  /// Set the control transport on this session.
-  pub async fn set_session_control(&self, request: SetSessionControlRequest) -> Result<SessionControlStatus, Error> {
-    self.client.request("set_session_control", request).await
   }
 
   /// Request cancellation of the session's current turn.

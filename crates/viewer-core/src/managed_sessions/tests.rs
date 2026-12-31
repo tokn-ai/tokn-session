@@ -39,7 +39,7 @@ async fn shared_supervisor_can_cancel_a_prompt_waiting_for_extension_input() {
   use crate::{
     input::InputTarget,
     model::SubmitSessionInputRequest,
-    session_supervisor::{SessionSupervisor, SessionTransport, VerifiedSession},
+    session_supervisor::{SessionSupervisor, VerifiedSession},
     workspace::ManagedSessionStatus,
   };
   use std::os::unix::fs::PermissionsExt;
@@ -143,11 +143,7 @@ for line in sys.stdin:
   };
   let delivery = sessions.clone();
   let delivery_target = target();
-  let submission = tokio::spawn(async move {
-    delivery
-      .submit(delivery_target, request, Vec::new(), SessionTransport::Rpc)
-      .await
-  });
+  let submission = tokio::spawn(async move { delivery.submit(delivery_target, request, Vec::new()).await });
   tokio::time::timeout(Duration::from_secs(8), async {
     loop {
       if manager.get(&identity).unwrap().unwrap().pending_dialog.is_some() {

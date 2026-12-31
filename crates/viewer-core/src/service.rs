@@ -163,7 +163,6 @@ pub struct ViewerService {
   pub(crate) sessions: crate::session_supervisor::SessionSupervisor,
   codex_sources: Arc<managed_codex::Sources>,
   pub(crate) images: crate::images::ImageStore,
-  question_claims: Arc<Mutex<question_input::QuestionClaims>>,
   pub(crate) updates: Arc<Mutex<crate::updates::UpdateStore>>,
   pub(crate) background: Arc<Mutex<crate::background::BackgroundStore>>,
   pub(crate) session_lists: Arc<crate::session_list::SessionLists>,
@@ -931,7 +930,6 @@ impl ViewerService {
       codex_sources: Arc::default(),
       interactions,
       images: crate::images::ImageStore::temporary().expect("temporary image storage should be available"),
-      question_claims: Arc::new(Mutex::new(question_input::QuestionClaims::default())),
       session_scope: None,
     };
     // Existing durable rows should be reflected immediately when a viewer is

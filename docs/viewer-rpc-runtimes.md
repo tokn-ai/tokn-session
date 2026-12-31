@@ -79,10 +79,17 @@ their selected mode. Other platforms retain private automatic launch.
    Tokn host ---------+-- WebSocket -----> CLI daemon + MCP + subagents
        |                                      |
        +-- bound thread <---- events + turns -+
-       +-- unbound or offline <---- local rollouts
+       +-- peer thread <----- status + pages -+
+       +-- offline or another daemon <---- local rollouts
 ```
 
-Tokn invokes `codex app-server daemon start` to start or reuse the daemon
+For observation, the Tokn daemon checks the existing socket in
+`$CODEX_HOME/app-server-control` and verifies the peer and local history.
+With Automatic or the shared CLI profile, active threads started by another
+client show **Following**. Codex can delay unfinished text until an item
+appears in a turn page. A private or external profile disables this observer.
+
+For an explicit action, Tokn invokes `codex app-server daemon start` to start or reuse the daemon
 and reads its reported socket. With the same Codex home and a CLI using
 the default daemon, plain `codex` connects to that server. Use
 `codex resume <thread-id>` to open the same conversation. Detaching Tokn
@@ -217,8 +224,9 @@ per-user daemon. Either client can start it on demand. Use `start` or
 a CLI command keeps the daemon, its runtime instances and pending interactions
 available to the next client.
 
-Run `tokn-session daemon` to serve in the foreground. Use `tokn-session daemon
-stop` for an orderly shutdown that reaps managed processes, detaches external
+Run `tokn-session daemon start` to start or reuse the background host, or
+`tokn-session daemon` to serve in the foreground. Use `tokn-session daemon stop`
+for an orderly shutdown that reaps managed processes, detaches external
 connections, and removes the discovery record. A restart assigns new live
 instance IDs.
 
@@ -226,9 +234,10 @@ The daemon acquires the runtime owner lock before opening the service and
 publishes a private loopback endpoint under `viewer/daemon-control.json`.
 Clients verify a fresh challenge from the registered endpoint before sending
 its bearer. A separate loopback listener and credential serve the existing
-Hub connector under its configured remote permissions. When upgrading from
-an older Desktop that still owns the registry, exit that version before
-starting the daemon.
+Hub connector under its configured remote permissions. Unix hosts also
+register a private Viewer endpoint for SSH and [Windows Desktop over WSL](wsl-connections.md).
+When upgrading from an older Desktop that still owns the registry, exit that
+version before starting the daemon.
 
 ## Current integration boundary
 
@@ -236,12 +245,12 @@ Host-verified session bindings now serve the shared conversation controls.
 Bindings verify catalog identity/provider, fence the runtime instance, recover
 state/pending interactions, and reserve native ownership even after uncertain
 resume or lost transport. A separate provider/native-ID cross-process lease
-prevents another profile, owned Pi driver, or explicit Desktop route from
-claiming that same session. Codex subagents remain controlled through their
-parent. OpenCode V1 history cannot bind to a V2 runtime.
+prevents another profile or owned Pi driver from claiming that same session.
+Codex subagents remain controlled through their parent. OpenCode V1 history cannot bind to a V2 runtime.
 
 First Send can start/connect the selected runtime and resume/bind an existing
-session. Codex defaults to RPC; Desktop control must be explicitly selected.
+session. The host resolves the Codex app-server from its runtime configuration.
+On Unix, automatic discovery uses the shared CLI daemon.
 If the CLI daemon or a private Codex app-server confirms another writer owns the exact
 thread, a plain-text Send can use Codex's native queue. The app-server verifies
 the same history before enqueuing, and the writer sharing that Codex queue can

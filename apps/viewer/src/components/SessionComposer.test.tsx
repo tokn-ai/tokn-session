@@ -33,24 +33,24 @@ function send() { fireEvent.click(screen.getByRole("button", { name: "Send" }));
 async function ready() { await waitFor(() => expect(textbox()).toBeEnabled()); }
 
 function control(revision: string, blocked = false): SessionControlController {
-  return { owner: "one", provider: "codex", status: { session_key: SESSION.session_key, provider: "codex", transport: "rpc", can_select: true, cancel_target: { type: "rpc", runtime_id: "runtime", instance_id: "instance" },
-    available: true, message: "", runtime_id: "runtime", instance_id: "instance" }, checking: false, changing: blocked,
+  return { owner: "one", provider: "codex", status: { session_key: SESSION.session_key, provider: "codex", read_only: false, connected: true, cancel_target: { type: "bound", runtime_id: "runtime", instance_id: "instance" },
+    available: true, message: "", runtime_id: "runtime", instance_id: "instance" }, checking: blocked,
     stopping: false, error: null, notice: null, revision, binding_key: null, enabled: true, blocked,
-    choose: vi.fn(), cancel: vi.fn(), refresh: vi.fn() };
+    cancel: vi.fn(), refresh: vi.fn() };
 }
 
-it("blocks Send during route changes, preserves text, and ignores an old-route availability reply", async () => {
+it("blocks Send during reconnect, preserves text, and ignores a previous runtime’s availability reply", async () => {
   const older = deferred<SessionInputStatus>();
-  const view = render(<SessionComposer session={SESSION} control={control("rpc")} />);
+  const view = render(<SessionComposer session={SESSION} control={control("instance-one")} />);
   await ready();
   draft("Keep my message");
   vi.mocked(getSessionInputStatus).mockReturnValueOnce(older.promise);
-  view.rerender(<SessionComposer session={SESSION} control={control("rpc")} input_refresh_key={1} />);
-  view.rerender(<SessionComposer session={SESSION} control={control("switching", true)} input_refresh_key={1} />);
+  view.rerender(<SessionComposer session={SESSION} control={control("instance-one")} input_refresh_key={1} />);
+  view.rerender(<SessionComposer session={SESSION} control={control("reconnecting", true)} input_refresh_key={1} />);
   expect(textbox()).toBeDisabled();
-  vi.mocked(getSessionInputStatus).mockResolvedValueOnce({ ...AVAILABLE, available: false, message: "Desktop session unavailable" });
-  view.rerender(<SessionComposer session={SESSION} control={control("desktop")} input_refresh_key={1} />);
-  await screen.findByText("Desktop session unavailable");
+  vi.mocked(getSessionInputStatus).mockResolvedValueOnce({ ...AVAILABLE, available: false, message: "Session unavailable" });
+  view.rerender(<SessionComposer session={SESSION} control={control("instance-two")} input_refresh_key={1} />);
+  await screen.findByText("Session unavailable");
   await act(async () => older.resolve(AVAILABLE));
   expect(textbox()).toBeDisabled();
   expect(textbox()).toHaveValue("Keep my message");
@@ -58,19 +58,38 @@ it("blocks Send during route changes, preserves text, and ignores an old-route a
   expect(submitSessionInput).not.toHaveBeenCalled();
 });
 
-it("refreshes session control after the first accepted RPC activation", async () => {
-  const route = control("rpc");
+it("refreshes session control after the first accepted message", async () => {
+  const route = control("instance-one");
   render(<SessionComposer session={SESSION} control={route} />);
   await ready();
-  draft("Start this RPC session");
+  draft("Resume this session");
   send();
   await waitFor(() => expect(route.refresh).toHaveBeenCalledTimes(1));
   expect(submitSessionInput).toHaveBeenCalledTimes(1);
 });
 
+it("distinguishes passive Codex history from a control binding without losing a draft", async () => {
+  const session = { ...SESSION, is_running: true };
+  const bound = control("joined");
+  const peer = { ...bound, status: { ...bound.status!, connected: false, cancel_target: undefined } };
+  const view = render(<SessionComposer session={session} control={peer} history_source="storage" />);
+  await ready();
+  expect(screen.getByText("History")).toBeVisible();
+  draft("Keep this draft");
+  view.rerender(<SessionComposer session={session} control={peer} history_source="native" />);
+  expect(screen.getByText("Following")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(textbox()).toHaveValue("Keep this draft");
+  view.rerender(<SessionComposer session={session} control={bound} history_source="native" />);
+  expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+  expect(screen.queryByText("Following")).toBeNull();
+  expect(textbox()).toHaveValue("Keep this draft");
+  expect(submitSessionInput).not.toHaveBeenCalled();
+});
+
 it("folds the reason, retry and connection in one read-only control and keeps Stop visible during a run", async () => {
   vi.mocked(getSessionInputStatus).mockResolvedValue({ ...AVAILABLE, available: false, message: "Input unavailable." });
-  const route = control("rpc");
+  const route = control("instance-one");
   const view = render(<SessionComposer session={SESSION} control={route} />);
   const disclosure = await screen.findByRole("button", { name: "Read-only session" });
   expect(disclosure).toHaveAttribute("aria-expanded", "false");
@@ -80,87 +99,51 @@ it("folds the reason, retry and connection in one read-only control and keeps St
   expect(disclosure).toHaveAttribute("aria-expanded", "true");
   expect(screen.getByText("Input unavailable.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Retry availability" })).toBeVisible();
-  expect(screen.getByRole("combobox", { name: "Codex connection" })).toBeVisible();
+  expect(screen.getByText("Connected")).toBeVisible();
+  expect(screen.queryByRole("combobox", { name: "Codex connection" })).toBeNull();
   fireEvent.click(disclosure);
   view.rerender(<SessionComposer session={{ ...SESSION, is_running: true }} control={route} />);
   expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
   expect(disclosure).toHaveAttribute("aria-expanded", "false");
 });
 
-it.each(["input", "control"])("merges the Desktop refusal and preserves the retry while the %s check finishes first", async (first) => {
-  const message = "Codex Desktop's local control endpoint refused the connection.";
-  const desktop = control("desktop");
-  const route = { ...desktop, status: { ...desktop.status!, transport: "desktop" as const, available: false, message } };
-  const recheck = deferred<void>();
-  vi.mocked(route.refresh).mockReturnValue(recheck.promise);
-  const availability = deferred<SessionInputStatus>();
-  vi.mocked(getSessionInputStatus).mockResolvedValueOnce({ ...AVAILABLE, available: false, message }).mockReturnValueOnce(availability.promise);
-  const view = render(<SessionComposer session={SESSION} control={route} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Read-only session" }));
+it("keeps the host reason and retry visible for an unavailable runtime without a draft", () => {
+  const base = control("unconfigured");
+  const message = "Choose a default profile in Settings.";
+  const unavailable = { ...base, blocked: true, status: { ...base.status!, connected: false, available: false, message } };
+  render(<SessionComposer session={SESSION} control={unavailable} />);
+  expect(screen.getByText("Unavailable")).toBeVisible();
   expect(screen.getByText(message)).toBeVisible();
-  expect(screen.getByRole("combobox", { name: "Codex connection" })).toHaveValue("desktop");
-  const retry = screen.getByRole("button", { name: /retry/i });
-  expect(retry).toHaveAccessibleName("Retry connection");
-  retry.focus();
-  fireEvent.click(retry);
-  const finishControl = () => act(async () => {
-    view.rerender(<SessionComposer session={SESSION} control={{ ...route, status: { ...route.status, available: true, message: "" } }} />);
-    recheck.resolve();
-  });
-  const finishInput = () => act(async () => availability.resolve(AVAILABLE));
-  await (first === "control" ? finishControl() : finishInput());
-  expect(screen.getByRole("button", { name: /retry/i })).toBe(retry);
-  expect(retry).toHaveAttribute("aria-disabled", "true");
-  expect(retry).toHaveFocus();
-  expect(screen.getByText("Checking message availability…")).toBeVisible();
-  expect(screen.queryByText(message)).toBeNull();
-  fireEvent.click(retry);
-  expect(route.refresh).toHaveBeenCalledExactlyOnceWith(true);
-  expect(getSessionInputStatus).toHaveBeenCalledTimes(2);
-  expect(route.choose).not.toHaveBeenCalled();
-  expect(submitSessionInput).not.toHaveBeenCalled();
-  await (first === "control" ? finishInput() : finishControl());
+  expect(screen.queryByRole("textbox")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Retry control" }));
+  expect(base.refresh).toHaveBeenCalledOnce();
+  expect(getSessionInputStatus).not.toHaveBeenCalled();
+});
+
+it("shows a single host reason and retry when control is unavailable, then restores the draft", async () => {
+  const connected = control("instance-one");
+  const view = render(<SessionComposer session={SESSION} control={connected} />);
   await ready();
-  expect(textbox()).toHaveFocus();
-});
-
-it("unlocks the shared retry when the Desktop endpoint remains missing and a companion check rejects", async () => {
-  const message = "Codex Desktop's local control endpoint is missing.";
-  const desktop = control("desktop");
-  const route = { ...desktop, status: { ...desktop.status!, transport: "desktop" as const, available: false, message } };
-  vi.mocked(route.refresh).mockRejectedValueOnce(new Error("Connection interrupted"));
-  vi.mocked(getSessionInputStatus).mockResolvedValue({ ...AVAILABLE, available: false, message });
-  render(<SessionComposer session={SESSION} control={route} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Read-only session" }));
-  const retry = screen.getByRole("button", { name: "Retry connection" });
-  retry.focus();
-  fireEvent.click(retry);
-  await waitFor(() => expect(retry).not.toHaveAttribute("aria-disabled"));
-  expect(retry).toHaveFocus();
+  draft("Keep this draft");
+  const message = "Reconnect the runtime to recover this session.";
+  const unavailable = { ...connected, blocked: true, status: { ...connected.status!, connected: false, available: false, message } };
+  view.rerender(<SessionComposer session={SESSION} control={unavailable} />);
+  expect(screen.getByText("Unavailable")).toBeVisible();
   expect(screen.getByText(message)).toBeVisible();
-  expect(getSessionInputStatus).toHaveBeenCalledTimes(2);
-});
-
-it.each(["different reason", "control error", "control notice", "RPC route"])("keeps separate retry actions for %s", async (scenario) => {
-  const desktop = control("desktop");
-  const reason = "Input is unavailable.";
-  const separate = "Control could not be verified.";
-  const route = { ...desktop, status: { ...desktop.status!, available: false,
-    transport: scenario === "RPC route" ? "rpc" as const : "desktop" as const,
-    message: scenario === "different reason" ? separate : reason },
-    error: scenario === "control error" ? separate : null, notice: scenario === "control notice" ? separate : null };
-  vi.mocked(getSessionInputStatus).mockResolvedValue({ ...AVAILABLE, available: false, message: reason });
-  render(<SessionComposer session={SESSION} control={route} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Read-only session" }));
-  expect(screen.getByRole("button", { name: "Retry availability" })).toBeEnabled();
-  expect(screen.getByRole("button", { name: "Retry control" })).toBeEnabled();
-  expect(screen.getAllByText(reason)[0]).toBeVisible();
-  if (scenario !== "RPC route") expect(screen.getByText(separate)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Retry availability" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  expect(getSessionInputStatus).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Retry control" }));
+  expect(connected.refresh).toHaveBeenCalledOnce();
+  view.rerender(<SessionComposer session={SESSION} control={connected} />);
+  await ready();
+  expect(textbox()).toHaveValue("Keep this draft");
+  expect(submitSessionInput).not.toHaveBeenCalled();
 });
 
 it("keeps a control failure actionable beside a collapsed status and resets disclosure when switching sessions", async () => {
   vi.mocked(getSessionInputStatus).mockResolvedValue({ ...AVAILABLE, available: false, message: "Recorded history." });
-  const route = { ...control("rpc"), error: "Live control disconnected" };
+  const route = { ...control("instance-one"), error: "Live control disconnected" };
   const view = render(<SessionComposer session={SESSION} control={route} />);
   const disclosure = await screen.findByRole("button", { name: "Read-only session" });
   expect(screen.getByText("Live control disconnected")).toBeVisible();
@@ -173,7 +156,7 @@ it("keeps a control failure actionable beside a collapsed status and resets disc
 });
 
 it("does not advertise a pending availability check while a failed connection blocks input", async () => {
-  const route = { ...control("rpc", true), status: null, changing: false, error: "Could not reach the session." };
+  const route = { ...control("instance-one", true), status: null, checking: false, error: "Could not reach the session." };
   render(<SessionComposer session={SESSION} control={route} />);
   expect(screen.getByText("Could not reach the session.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Retry control" })).toBeEnabled();

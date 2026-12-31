@@ -1,6 +1,6 @@
 use crate::askpass::Askpass;
 use crate::http::{HttpViewer, VerifyError};
-use crate::{SshPrompt, ViewerEvent, release, remote, validate_alias};
+use crate::{SshPrompt, ViewerEvent, read_endpoint, release, remote, validate_alias};
 use serde_json::Value;
 use std::{
   ffi::OsStr,
@@ -167,15 +167,6 @@ impl SshViewer {
       .take();
     drop(tunnel);
   }
-}
-
-fn read_endpoint(bytes: &[u8]) -> Result<ViewerHostEndpoint, String> {
-  let endpoint: ViewerHostEndpoint =
-    serde_json::from_slice(bytes).map_err(|_| "The remote Tokn bootstrap returned an invalid endpoint")?;
-  endpoint
-    .validate()
-    .map_err(|_| "The remote Tokn bootstrap returned an unsupported endpoint")?;
-  Ok(endpoint)
 }
 
 enum BootstrapReply {

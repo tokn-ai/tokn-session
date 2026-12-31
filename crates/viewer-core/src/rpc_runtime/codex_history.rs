@@ -1,5 +1,5 @@
-//! Bridge the embedded history reader to the exact Codex actor that owns
-//! this indexed session. Neither the reader nor its watches own the actor.
+//! Prefer the exact action binding. A passive source can supply the same
+//! indexed history without granting control or retaining the connection.
 use super::*;
 use crate::codex_history::{Read, Reply, Request};
 use crate::model::{SessionLocator, ViewerProvider, decode_session_key, encode_session_key};
@@ -10,11 +10,16 @@ use tokn_session_source::{
 };
 
 impl RpcRuntimeManager {
+  pub(crate) fn observed_codex_changes(&self) -> watch::Receiver<BTreeMap<String, tokn_codex_adapter::ThreadHistory>> {
+    self.0.observed.subscribe()
+  }
+
   pub(crate) fn codex_sources(&self) -> Vec<(SessionLocator, tokn_codex_adapter::ThreadHistory)> {
-    self
-      .0
-      .runtimes
-      .native_history_keys(Provider::Codex)
+    let mut keys = self.0.runtimes.native_history_keys(Provider::Codex);
+    keys.extend(self.0.observed.borrow().keys().cloned());
+    keys.sort_unstable();
+    keys.dedup();
+    keys
       .into_iter()
       .filter_map(|key| {
         let locator = decode_session_key(&key).ok()?;
@@ -63,6 +68,20 @@ impl RpcRuntimeManager {
           return None;
         };
         adapter.managed_history(target)
+      })
+      .or_else(|| {
+        let history = self.0.observed.borrow().get(&key)?.clone();
+        // Never bypass an explicit external binding or a recovering owner.
+        if history.changes().has_changed().is_err()
+          || self.binding_needs_recovery(&key)
+          || !self
+            .native_bindings(Provider::Codex, &locator.session_id)
+            .ok()?
+            .is_empty()
+        {
+          return None;
+        }
+        Some(history)
       })
   }
 }

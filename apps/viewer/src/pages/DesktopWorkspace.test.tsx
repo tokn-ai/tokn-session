@@ -48,7 +48,7 @@ vi.mock("./ViewerPage", () => ({ ViewerPage: ({ on_open_machines, remote, machin
 beforeEach(() => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   vi.mocked(initializeLocalViewer).mockResolvedValue(undefined);
-  vi.mocked(invoke).mockImplementation(async (command) => command === "ssh_viewer_supported" ? true : undefined);
+  vi.mocked(invoke).mockImplementation(async (command) => command === "machine_viewer_transport" ? "ssh" : undefined);
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); selectMachine(); localStorage.clear(); vi.restoreAllMocks(); vi.clearAllMocks(); });
 
@@ -69,30 +69,30 @@ it("opens and remembers an SSH machine, then reopens it without switching to Loc
   expect(readMachinePreferences().selected_machine).toEqual({ kind: "ssh", alias: "build-box" });
   expect(viewerStorageScope()).toBe("ssh:build-box");
   await invokeViewer("list_rpc_runtimes");
-  const first = vi.mocked(invoke).mock.calls.find(([command]) => command === "ssh_viewer_open")?.[1] as { connection_id: string } | undefined;
-  expect(first).toMatchObject({ alias: "build-box", connection_id: expect.any(String) });
-  expect(invoke).toHaveBeenCalledWith("ssh_viewer_request", { connection_id: first?.connection_id, command: "list_rpc_runtimes", payload: {} });
+  const first = vi.mocked(invoke).mock.calls.find(([command]) => command === "machine_viewer_open")?.[1] as { connection_id: string } | undefined;
+  expect(first).toMatchObject({ machine: { kind: "ssh", alias: "build-box" }, connection_id: expect.any(String) });
+  expect(invoke).toHaveBeenCalledWith("machine_viewer_request", { connection_id: first?.connection_id, command: "list_rpc_runtimes", payload: {} });
 
   fireEvent.click(screen.getByRole("button", { name: /build-box.*connection settings/i }));
   expect(screen.getByRole("dialog")).toHaveTextContent("SSH");
   fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
   expect(await screen.findByRole("button", { name: "Open SSH machine build-box" })).toBeInTheDocument();
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("ssh_viewer_close", { connection_id: first?.connection_id }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("machine_viewer_close", { connection_id: first?.connection_id }));
   view.unmount();
 
   render(<DesktopWorkspace />);
   expect(await screen.findByText("Remote sessions opened on build-box")).toBeInTheDocument();
-  const opens = vi.mocked(invoke).mock.calls.filter(([command]) => command === "ssh_viewer_open");
+  const opens = vi.mocked(invoke).mock.calls.filter(([command]) => command === "machine_viewer_open");
   expect(opens).toHaveLength(2);
-  expect(opens[1][1]).toEqual({ alias: "build-box", connection_id: expect.any(String) });
+  expect(opens[1][1]).toEqual({ machine: { kind: "ssh", alias: "build-box" }, connection_id: expect.any(String) });
   expect(opens[1][1]).not.toEqual(first);
   expect(initializeLocalViewer).not.toHaveBeenCalled();
 });
 
 it("keeps the remembered machine when opening an unsaved SSH alias fails", async () => {
   vi.mocked(invoke).mockImplementation(async (command) => {
-    if (command === "ssh_viewer_supported") return true;
-    if (command === "ssh_viewer_open") throw new Error("Tokn is unavailable on this SSH host.");
+    if (command === "machine_viewer_transport") return "ssh";
+    if (command === "machine_viewer_open") throw new Error("Tokn is unavailable on this SSH host.");
     return undefined;
   });
   rememberMachine(readMachinePreferences(), selection);
@@ -109,8 +109,8 @@ it("keeps the remembered machine when opening an unsaved SSH alias fails", async
 it("waits for native SSH events before remembering the new machine", async () => {
   let ready!: () => void;
   vi.mocked(invoke).mockImplementation((command) => {
-    if (command === "ssh_viewer_supported") return Promise.resolve(true);
-    if (command === "ssh_viewer_listen") return new Promise((resolve) => { ready = () => resolve(undefined); });
+    if (command === "machine_viewer_transport") return Promise.resolve("ssh");
+    if (command === "machine_viewer_listen") return new Promise((resolve) => { ready = () => resolve(undefined); });
     return Promise.resolve(undefined);
   });
   rememberMachine(readMachinePreferences(), selection);
@@ -137,8 +137,8 @@ it("answers sequential SSH challenges and clears each response before sending it
     return vi.fn<() => void>();
   });
   vi.mocked(invoke).mockImplementation((command, payload) => {
-    if (command === "ssh_viewer_supported") return Promise.resolve(true);
-    if (command === "ssh_viewer_open") return new Promise((resolve) => { finish_open = () => resolve(undefined); });
+    if (command === "machine_viewer_transport") return Promise.resolve("ssh");
+    if (command === "machine_viewer_open") return new Promise((resolve) => { finish_open = () => resolve(undefined); });
     if (command === "ssh_viewer_answer" && payload?.prompt_id === "password") {
       return new Promise((resolve) => { finish_password = () => resolve(undefined); });
     }
@@ -149,7 +149,7 @@ it("answers sequential SSH challenges and clears each response before sending it
   fireEvent.change(screen.getByRole("textbox", { name: "SSH alias" }), { target: { value: "build-box" } });
   fireEvent.click(screen.getByRole("button", { name: "Connect" }));
   await waitFor(() => expect(finish_open).toBeDefined());
-  const connection_id = vi.mocked(invoke).mock.calls.find(([command]) => command === "ssh_viewer_open")?.[1]?.connection_id;
+  const connection_id = vi.mocked(invoke).mock.calls.find(([command]) => command === "machine_viewer_open")?.[1]?.connection_id;
   act(() => prompt_event({ payload: { connection_id, prompt_id: "password", kind: "input", text: "Password:" } }));
   const password = screen.getByLabelText("Password:");
   expect(password).toHaveAttribute("type", "password");
@@ -188,14 +188,14 @@ it("cancels the pending SSH login without sending an unfinished response", async
     return vi.fn<() => void>();
   });
   vi.mocked(invoke).mockImplementation((command) => {
-    if (command === "ssh_viewer_supported") return Promise.resolve(true);
-    if (command === "ssh_viewer_open") return new Promise((resolve) => { finish_open = () => resolve(undefined); });
+    if (command === "machine_viewer_transport") return Promise.resolve("ssh");
+    if (command === "machine_viewer_open") return new Promise((resolve) => { finish_open = () => resolve(undefined); });
     return Promise.resolve(undefined);
   });
   rememberMachine(readMachinePreferences(), { kind: "ssh", alias: "build-box" });
   render(<DesktopWorkspace />);
   await waitFor(() => expect(finish_open).toBeDefined());
-  const connection_id = vi.mocked(invoke).mock.calls.find(([command]) => command === "ssh_viewer_open")?.[1]?.connection_id;
+  const connection_id = vi.mocked(invoke).mock.calls.find(([command]) => command === "machine_viewer_open")?.[1]?.connection_id;
   const prompt = { connection_id, prompt_id: "password", kind: "input", text: "Password:" };
   act(() => prompt_event({ payload: prompt }));
   fireEvent.change(screen.getByLabelText("Password:"), { target: { value: "unfinished" } });
@@ -203,7 +203,7 @@ it("cancels the pending SSH login without sending an unfinished response", async
   expect(screen.getByRole("heading", { name: "Machines" })).toBeInTheDocument();
   await act(async () => { prompt_event({ payload: { ...prompt, prompt_id: "late" } }); finish_open(); });
   expect(screen.queryByLabelText("Password:")).not.toBeInTheDocument();
-  expect(invoke).toHaveBeenCalledWith("ssh_viewer_close", { connection_id });
+  expect(invoke).toHaveBeenCalledWith("machine_viewer_close", { connection_id });
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "ssh_viewer_answer")).toBe(false);
 });
 
@@ -213,7 +213,7 @@ it("keeps the picker available on a desktop without native SSH support", async (
   render(<DesktopWorkspace />);
   expect(await screen.findByRole("heading", { name: "Machines" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Add SSH machine" })).not.toBeInTheDocument();
-  expect(invoke).not.toHaveBeenCalledWith("ssh_viewer_open", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("machine_viewer_open", expect.anything());
 });
 
 it("reopens the exact remembered remote without initializing local sessions", () => {
@@ -322,4 +322,80 @@ it("keeps local drafts while visiting Machines and reconnecting to the local vie
   fireEvent.click(screen.getByRole("button", { name: "Open This machine" }));
   expect(await screen.findByLabelText("Draft message")).toHaveValue("Continue this later");
   expect(listenHost).toHaveBeenCalledTimes(1);
+});
+
+it("lists installed WSL distributions, remembers a ready host, and reopens it through a fresh connection", async () => {
+  const machine = { kind: "wsl", distribution: "Ubuntu Work" };
+  let names = ["Debian"];
+  let ready!: () => void;
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "machine_viewer_transport") return "wsl";
+    if (command === "wsl_distributions") return names;
+    if (command === "machine_viewer_listen") return new Promise((resolve) => { ready = () => resolve(undefined); });
+  });
+  const desktop = render(<StrictMode><DesktopWorkspace /></StrictMode>);
+  expect(await screen.findByRole("button", { name: "Open WSL machine Debian" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Add SSH machine" })).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("machine_viewer_open", expect.anything());
+  names = ["Ubuntu Work", "Debian"];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh WSL distributions" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open WSL machine Ubuntu Work" }));
+  await waitFor(() => expect(ready).toBeDefined());
+  expect(screen.getByRole("status")).toHaveTextContent("Connecting to Tokn in WSL");
+  expect(readMachinePreferences().selected_machine).toBeNull();
+  expect(listenHost).not.toHaveBeenCalledWith("ssh-viewer-prompt", expect.anything(), expect.anything());
+  await act(async () => ready());
+  expect(await screen.findByText("Remote sessions opened on Ubuntu Work")).toBeInTheDocument();
+  expect(initializeLocalViewer).not.toHaveBeenCalled();
+  expect(readMachinePreferences()).toEqual({ version: 1, selected_machine: machine, hub_urls: [] });
+  expect(viewerStorageScope()).toBe("wsl:Ubuntu Work");
+  const first = vi.mocked(invoke).mock.calls.find(([command]) => command === "machine_viewer_open")?.[1];
+  expect(first).toEqual({ machine, connection_id: expect.any(String) });
+  await invokeViewer("list_rpc_runtimes");
+  expect(invoke).toHaveBeenCalledWith("machine_viewer_request", { connection_id: first?.connection_id, command: "list_rpc_runtimes", payload: {} });
+  fireEvent.click(screen.getByRole("button", { name: /Connection settings/ }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("WSL");
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  expect(await screen.findByRole("button", { name: "Open WSL machine Debian" })).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledWith("machine_viewer_close", { connection_id: first?.connection_id });
+  desktop.unmount();
+  const previous = ready;
+  render(<StrictMode><DesktopWorkspace /></StrictMode>);
+  await waitFor(() => expect(ready).not.toBe(previous));
+  await act(async () => ready());
+  expect(await screen.findByText("Remote sessions opened on Ubuntu Work")).toBeInTheDocument();
+  const opens = vi.mocked(invoke).mock.calls.filter(([command]) => command === "machine_viewer_open");
+  expect(opens).toHaveLength(2);
+  expect(opens[1][1]).toEqual({ machine, connection_id: expect.any(String) });
+  expect(opens[1][1]?.connection_id).not.toBe(first?.connection_id);
+  expect(initializeLocalViewer).not.toHaveBeenCalled();
+});
+
+it("keeps the previous selection when WSL opens fail and can refresh after discovery fails", async () => {
+  let available = false;
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "machine_viewer_transport") return "wsl";
+    if (command === "wsl_distributions") {
+      if (!available) throw new Error("Could not list distributions.");
+      return ["Ubuntu"];
+    }
+    if (command === "machine_viewer_open") throw new Error("Install Tokn in WSL.");
+  });
+  rememberMachine(readMachinePreferences(), selection);
+  render(<DesktopWorkspace />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not list distributions.");
+  available = true;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh WSL distributions" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open WSL machine Ubuntu" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Install Tokn in WSL.");
+  expect(readMachinePreferences().selected_machine).toEqual(selection);
+  expect(initializeLocalViewer).not.toHaveBeenCalled();
+});
+
+it("falls back to Machines when the remembered distribution is unsupported on this desktop", async () => {
+  rememberMachine(readMachinePreferences(), { kind: "wsl", distribution: "Ubuntu" });
+  render(<DesktopWorkspace />);
+  expect(await screen.findByRole("button", { name: "Add SSH machine" })).toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("machine_viewer_open", expect.anything());
+  expect(initializeLocalViewer).not.toHaveBeenCalled();
 });

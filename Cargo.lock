@@ -6547,6 +6547,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
  "futures-util",
+ "libc",
  "semver",
  "serde",
  "serde_json",
@@ -6910,13 +6911,8 @@ name = "tokn-session-daemon"
 version = "0.1.1"
 dependencies = [
  "axum",
- "base64 0.22.1",
  "dirs 6.0.0",
- "hmac 0.12.1",
- "hyper",
- "hyper-util",
  "libc",
- "rand 0.8.8",
  "reqwest 0.12.28",
  "same-file",
  "serde",
@@ -6925,6 +6921,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tokn-session-loopback",
  "tokn-session-service",
  "tokn-session-source",
  "tokn-session-storage",
@@ -7019,6 +7016,21 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "tokn-session-engine",
+]
+
+[[package]]
+name = "tokn-session-loopback"
+version = "0.1.1"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
@@ -7235,11 +7247,9 @@ version = "0.1.1"
 dependencies = [
  "async-stream",
  "axum",
- "base64 0.22.1",
  "clap",
  "http-body-util",
  "libc",
- "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -7248,6 +7258,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokn-session-index",
+ "tokn-session-loopback",
  "tokn-session-service",
  "tokn-session-source",
  "tokn-session-storage",
@@ -7262,6 +7273,8 @@ dependencies = [
 name = "tokn-viewer-connection"
 version = "0.1.1"
 dependencies = [
+ "axum",
+ "http",
  "libc",
  "reqwest 0.12.28",
  "serde",
@@ -7270,7 +7283,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tokn-session-loopback",
  "tokn-session-storage",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

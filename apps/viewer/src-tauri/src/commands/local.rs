@@ -52,7 +52,6 @@ viewer_commands! {
   list_session_interactions(request: SessionInteractionsRequest) -> SessionInteractions;
   respond_session_interaction(request: RespondSessionInteractionRequest) -> InputReceipt;
   get_session_control(request: SessionControlRequest) -> SessionControlStatus;
-  set_session_control(request: SetSessionControlRequest) -> SessionControlStatus;
   cancel_session_turn(request: CancelSessionTurnRequest) -> InputReceipt;
   get_session_model_status(request: SessionModelStatusRequest) -> SessionModelStatus;
   list_session_models(request: ListSessionModelsRequest) -> ListSessionModelsResponse;

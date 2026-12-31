@@ -1,11 +1,17 @@
 use crate::ViewerEvent;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
-use reqwest::{Client, Response, StatusCode};
+#[cfg(unix)]
+use reqwest::{
+  Client,
+  header::{AUTHORIZATION, HeaderMap, HeaderValue},
+};
+use reqwest::{Response, StatusCode, header::ACCEPT};
 use serde_json::{Value, json};
-use std::{fmt, path::Path, time::Duration};
+#[cfg(unix)]
+use std::path::Path;
+use std::{fmt, time::Duration};
 use tokn_session_storage::viewer_host::{VIEWER_PROTOCOL_VERSION, ViewerHostHealth};
 
-const API: &str = "http://127.0.0.1/api/v1";
+const API: &str = "/api/v1";
 const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 const EVENT_LIMIT: usize = 2 * 1024 * 1024;
 const EVENT_NAME_LIMIT: usize = 96;
@@ -15,7 +21,12 @@ const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// HTTP/SSE stays the same regardless of how the socket reaches the host.
-pub(super) struct HttpViewer(Client);
+pub(super) enum HttpViewer {
+  #[cfg(unix)]
+  Unix(Client),
+  #[cfg(any(windows, test))]
+  Wsl { port: u16, token: String },
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum VerifyError {
@@ -36,6 +47,7 @@ impl fmt::Display for VerifyError {
 }
 
 impl HttpViewer {
+  #[cfg(unix)]
   pub(super) fn unix(socket: &Path, token: &str) -> Result<Self, String> {
     let mut auth =
       HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "Invalid viewer authorization returned by Tokn")?;
@@ -50,23 +62,65 @@ impl HttpViewer {
       .retry(reqwest::retry::never())
       .default_headers(headers)
       .build()
-      .map(Self)
+      .map(Self::Unix)
       .map_err(|_| "Could not initialize the native viewer HTTP client".into())
+  }
+
+  /// Both transports serve the same scoped API. The SSH forward is a
+  /// private socket. Each WSL TCP connection must prove its identity.
+  async fn send(&self, route: &str, payload: Option<&Value>) -> Result<Response, String> {
+    let path = format!("{API}/{route}");
+    match self {
+      #[cfg(unix)]
+      Self::Unix(client) => {
+        let url = format!("http://127.0.0.1{path}");
+        let mut request = match payload {
+          Some(value) => client.post(url).json(value),
+          None => client.get(url),
+        };
+        if route == "events" {
+          request = request.header(ACCEPT, "text/event-stream");
+        }
+        request.send().await.map_err(|_| uncertain_command())
+      }
+      #[cfg(any(windows, test))]
+      Self::Wsl { port, token } => {
+        let mut request = match payload {
+          Some(_) => http::Request::post(path).header(http::header::CONTENT_TYPE, "application/json"),
+          None => http::Request::get(path),
+        };
+        if route == "events" {
+          request = request.header(ACCEPT, "text/event-stream");
+        }
+        let body = payload
+          .map(serde_json::to_vec)
+          .transpose()
+          .map_err(|_| "Invalid viewer request")?
+          .unwrap_or_default();
+        let request = request.body(body).map_err(|_| "Invalid viewer request")?;
+        let connection = tokn_session_loopback::VerifiedConnection::connect(*port, token).await?;
+        connection.send(request).await.map_err(|_| uncertain_command())
+      }
+    }
   }
 
   pub(super) async fn verify(&self, expected_instance: &str) -> Result<(), VerifyError> {
     let check = async {
-      let response = self
-        .0
-        .get(format!("{API}/health"))
-        .send()
-        .await
-        .map_err(|_| VerifyError::Unavailable("Could not reach the remote Tokn service through SSH".into()))?;
+      let response = self.send("health", None).await.map_err(|_| {
+        VerifyError::Unavailable(match self {
+          #[cfg(unix)]
+          Self::Unix(_) => "Could not reach the remote Tokn service through SSH".into(),
+          #[cfg(any(windows, test))]
+          Self::Wsl { .. } => {
+            "Could not verify Tokn in WSL. Check localhost forwarding and use a matching Tokn host.".into()
+          }
+        })
+      })?;
       let status = response.status();
       if !status.is_success() {
         let message = match status {
           StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            "The remote Tokn service rejected the SSH connection's authorization".into()
+            "The remote Tokn service rejected the connection's authorization".into()
           }
           _ => format!("The remote Tokn readiness check returned HTTP {}", status.as_u16()),
         };
@@ -90,15 +144,12 @@ impl HttpViewer {
     {
       return Err("Unsupported viewer command".into());
     }
-    let response = self
-      .0
-      .post(format!("{API}/{command}"))
-      .json(&payload)
-      .timeout(REQUEST_TIMEOUT)
-      .send()
-      .await
-      .map_err(|_| uncertain_command())?;
-    read_response(response, RESPONSE_LIMIT).await
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+      let response = self.send(command, Some(&payload)).await?;
+      read_response(response, RESPONSE_LIMIT).await
+    })
+    .await
+    .map_err(|_| uncertain_command())?
   }
 
   pub(super) async fn subscribe(
@@ -114,12 +165,8 @@ impl HttpViewer {
     {
       return Err("Invalid viewer subscription prefix".into());
     }
-    let open = self
-      .0
-      .post(format!("{API}/events"))
-      .header(ACCEPT, "text/event-stream")
-      .json(&json!({ "subscription_prefix": subscription_prefix }))
-      .send();
+    let payload = json!({ "subscription_prefix": subscription_prefix });
+    let open = self.send("events", Some(&payload));
     let mut response = tokio::time::timeout(STREAM_OPEN_TIMEOUT, open)
       .await
       .map_err(|_| "Timed out opening the remote viewer event stream")?
@@ -183,13 +230,13 @@ fn verify_health(health: Value, expected_instance: &str) -> Result<(), VerifyErr
 }
 
 fn uncertain_command() -> String {
-  "The viewer command lost its SSH connection. Check the remote state before retrying a change.".into()
+  "The viewer command lost its connection. Check the remote state before retrying a change.".into()
 }
 
 async fn read_response(mut response: Response, limit: usize) -> Result<Value, String> {
   let status = response.status();
   if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-    return Err("The remote Tokn service rejected the SSH connection's authorization".into());
+    return Err("The remote Tokn service rejected the connection's authorization".into());
   }
   let limit = if status.is_success() { limit } else { limit.min(4096) };
   if response.content_length().is_some_and(|size| size > limit as u64) {

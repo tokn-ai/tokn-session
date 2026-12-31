@@ -270,7 +270,8 @@ async fn input_routes_require_authentication_before_parsing_or_target_validation
     "get_session_control",
     "list_session_interactions",
     "respond_session_interaction",
-    "set_session_control",
+    "get_session_question_status",
+    "submit_session_question_answers",
     "cancel_session_turn",
   ] {
     for authorization in [None, Some("Bearer wrong-token"), Some(TOKEN)] {
@@ -307,6 +308,20 @@ async fn input_routes_require_authentication_before_parsing_or_target_validation
 }
 
 #[tokio::test]
+async fn clients_cannot_switch_the_hosts_session_transport() {
+  let fixture = Fixture::new();
+  let (status, _) = fixture
+    .authorized(
+      "set_session_control",
+      json!({"request": {
+        "session_key": "example", "request_id": REQUEST_ID, "transport": "desktop"
+      }}),
+    )
+    .await;
+  assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn input_routes_reject_malformed_request_envelopes() {
   let fixture = Fixture::new();
   for command in [
@@ -315,7 +330,8 @@ async fn input_routes_reject_malformed_request_envelopes() {
     "prepare_session_input_receipt",
     "lookup_session_input_receipt",
     "get_session_control",
-    "set_session_control",
+    "get_session_question_status",
+    "submit_session_question_answers",
     "cancel_session_turn",
   ] {
     for payload in [

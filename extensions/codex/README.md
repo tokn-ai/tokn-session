@@ -2,9 +2,8 @@
 
 This directory contains an experimental client for the private local IPC router
 used by Codex App. It is intentionally separate from the supported Codex
-app-server API. Terminal Pet uses it as the preferred route for root Codex
-session input, with a narrowly scoped CLI resume fallback when no App owner is
-available.
+app-server API. This is an isolated research fixture. The Viewer and session
+service use the Codex app-server adapter.
 
 The experiment never discovers or defaults to the user's real Codex App IPC
 endpoint. Callers must pass an explicit Unix socket or Windows named-pipe
@@ -26,7 +25,7 @@ The currently observed desktop request in build 26.901.41123 is
 for both `conversationId` and `turnStart.request.threadId`, with text input and
 the client message id inside `turnStart.request`. The owner inherits its current
 thread settings. Version 1's `turnStartParams` shape is no longer compatible with
-this build. The viewer's native Rust sender uses the same version-2 contract.
+this build.
 Text inputs include `text_elements: []` even without annotations. Desktop keeps
 the submitted input in its optimistic turn state and its renderer requires this
 array; omitting it can crash that conversation's UI even after the app server

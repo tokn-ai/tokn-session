@@ -45,7 +45,7 @@ dependencies of the source, engine and service.
 | [Source](../crates/session-source/README.md) | Discovery, physical cursors, watches, replay and normalization | Ordered records, changes, opaque boundaries and reset signals |
 | [Engine](../crates/session-engine/README.md) | Deterministic transactions, logical items, turn and tool dependencies, activity, questions and transient output | Immutable revisions and derived state. No provider calls, storage or input dispatch |
 | [Service](../crates/session-service/README.md) | Session access, journals, generations, windows, inspection, subscriptions, explicit actions and receipt lookup | A committed view or the result of a requested operation |
-| [Interaction core](../crates/interaction-core/src/session_supervisor.rs) | Runtime lifecycle, verified bindings, native ownership, callback routing, admission and bounded receipts | Capabilities, exact targets and delivery outcomes |
+| [Interaction core](../crates/interaction-core/README.md) | Runtime lifecycle, verified bindings, native ownership, callback routing, admission and bounded receipts | Capabilities, exact targets and delivery outcomes |
 | [Host](../crates/viewer-core/src/service/session_host.rs) | Caller permissions, catalog verification, local resources, runtime configuration, index scheduling and presentation | Verified handles, a projector and the requested driver operations |
 
 ## One session, independent capabilities
@@ -74,14 +74,14 @@ pins its committed records for inspection while the live follower advances.
 The Viewer and SDK report `history_source` as `storage` or `native`.
 
 **Interaction.** The [action API](../crates/session-service/src/interaction.rs)
-checks access and resolves a verified target. An explicit Send can activate
-a runtime. Stop, bound steering, bound editing and callback responses require
-the existing target. A recorded question describes what happened. An answer
-requires a current request on the selected transport. For a native answer
-the caller echoes the runtime, instance and callback ID it saw. For Stop it
-echoes the observed cancellation target. Codex verifies the active turn ID
-again at dispatch. Providers without a turn identifier can guard only the
-runtime instance. Changing control alone does not reset the reader.
+checks access and resolves a verified target. Runtime settings belong to the
+host. The Viewer reads readiness, connection state, activity and any Stop
+target without activating the session. An explicit Send can start or join a
+runtime. Bound steering, editing, Stop and callback replies require a live
+target. To answer a pending question the caller echoes the observed runtime,
+instance and callback IDs. To stop a turn it echoes the cancellation target.
+Codex verifies the active turn ID again at dispatch. Providers without a
+turn identifier can guard only the runtime instance.
 
 **Admission.** A request UUID and its content identify a retry. A duplicate
 can return `pending` while the first dispatch is in flight. A definite
@@ -99,24 +99,37 @@ for active and changed sessions. The terminal pins the selected session key
 when editing begins and checks input status on Send. Discord is read-only.
 Neither worker watches provider storage or connects to an agent directly.
 
-Remote Viewer clients reach the same host through SSH, the hosted API or an
-encrypted [Hub tunnel](hub.md). Hub transport choice is independent of the
-session's history source. A machine's reader settings control native details
+Remote Viewer clients reach the same host through [WSL](wsl-connections.md),
+SSH, the hosted API or an encrypted [Hub tunnel](hub.md). Hub transport choice
+is independent of the session's history source. A machine's reader settings control native details
 in Inspector. The optional [snapshot endpoint](session-snapshots.md)
 exposes a local read-only protocol for tools that need record transactions.
 
 ## Codex today
 
-Native history requires a verified, already active local binding. Unbound
-threads and externally configured endpoints use saved rollouts. The native
-reader uses app-server notifications and pages older turns through
-`thread/turns/list`. Recovery cannot reproduce every evicted streaming
-fragment.
+The Tokn daemon chooses a history source independently of control.
+
+| Thread | History available to the Viewer, SDK and CLI |
+| --- | --- |
+| Verified local binding | Native turn pages and the joined client's buffered notifications, including streaming deltas. |
+| Another client on the shared Unix daemon | Lifecycle notifications and native turn pages while Tokn can verify the loaded thread and local rollout header. |
+| Independent daemon, explicit external endpoint, unloaded thread or offline host | Saved rollouts. |
+
+With Automatic or the shared CLI profile, the [observer](../crates/codex-adapter/src/app_server/observer.rs)
+connects only to the existing socket for this Codex home. It discovers active
+threads on startup and follows later starts. Codex sends private item deltas
+to joined clients. A passive reader checks the latest turn's `itemsRevision`
+while active and reloads changed pages through `thread/turns/list`. Text may
+first appear when an item completes. The reader stays available after the
+turn ends until unload or disconnect. Observation never resumes a thread,
+registers a runtime, answers a callback or enables Stop. A verified local
+binding takes precedence and starts a new reader generation.
 
 Run `bun scripts/test-codex-daemon.ts` on a Unix host with the stock CLI.
-The [shared connection test](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
-checks a turn from a second client, independent stream preferences,
-native tools and continued work after Tokn detaches. The
+The [shared connection tests](../crates/interaction-tests/tests/sdk_codex/cli_daemon.rs)
+check active threads before and after host startup, live capabilities,
+stream preferences and native tools. They verify that inspection after Tokn detaches
+leaves the other client running and Tokn disconnected. The
 [external writer test](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
 opens an active thread before Tokn has a runtime. After a definitive writer
 conflict, eligible plain text can be queued for that exact thread and

@@ -107,6 +107,10 @@ capabilities, and current viewer integration.
 
 ## Desktop viewer
 
+On Windows, open **Machines → WSL distributions** to browse and control
+sessions in a Linux distribution. See [WSL setup](docs/wsl-connections.md)
+for host installation and connection details.
+
 `apps/viewer` is a Tauri and browser app that presents root sessions from all
 eight providers in one searchable interface. It reuses the Rust session crates
 directly rather than parsing CLI output and safely renders conversational

@@ -19,9 +19,9 @@ The shared host orchestration modules are:
 - `managed_sessions`: durable exclusive-worker creation receipts, coalesced resume, process leases,
   worker admission, restart and idle retirement, behind native driver/host traits.
 - `admission`: bounded message/control receipts, uncertain-delivery retention and
-  atomic transport-transition fences.
+  exclusive admission during live configuration changes.
 - `session_ownership` and `session_supervisor`: canonical cross-process native
-  leases, per-session gates and cancellation-safe, deduplicated route changes.
+  leases and per-session action gates.
 - `runtime`: configured lifecycle, startup quarantine, native creation/adoption without
   implicit resume, native binding recovery,
   event pumps and awaited shutdown, behind host configuration/factory traits.

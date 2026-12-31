@@ -71,3 +71,14 @@ it("reopens and forgets SSH bookmarks separately from Hub and local selection", 
     version: 1, selected_machine: { kind: "local" }, hub_urls: ["https://first.example"],
   });
 });
+
+it("never keeps WSL connection details in navigation preferences", () => {
+  rememberMachine(readMachinePreferences(), { kind: "wsl", distribution: "Ubuntu", token: "secret", port: 123 } as never);
+  const saved = JSON.parse(localStorage.getItem("tokn.machines.v1")!);
+  expect(saved.selected_machine).toEqual({ kind: "wsl", distribution: "Ubuntu" });
+  for (const distribution of ["", "-e", "a/b", "Ubuntu\n", "work\0box", "a".repeat(256)]) {
+    saved.selected_machine.distribution = distribution;
+    localStorage.setItem("tokn.machines.v1", JSON.stringify(saved));
+    expect(readMachinePreferences().selected_machine).toBeNull();
+  }
+});

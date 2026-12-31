@@ -28,6 +28,13 @@ const MAX_INCOMING: usize = 1024;
 const PRIVATE_RPC_ID_PREFIX: &str = "tokn:private:";
 type CleanupResult = Option<Result<(), InteractionError>>;
 
+fn websocket_config() -> WebSocketConfig {
+  let mut config = WebSocketConfig::default();
+  config.max_message_size = Some(framing::MAX_FRAME_BYTES);
+  config.max_frame_size = Some(framing::MAX_FRAME_BYTES);
+  config
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ReplyMode {
   Ordered,
@@ -190,9 +197,6 @@ impl Transport {
         "Codex requires a positive connection timeout",
       ));
     }
-    let mut config = WebSocketConfig::default();
-    config.max_message_size = Some(framing::MAX_FRAME_BYTES);
-    config.max_frame_size = Some(framing::MAX_FRAME_BYTES);
     #[cfg(unix)]
     if endpoint.starts_with("unix://") {
       let path = super::unix_socket_path(endpoint)
@@ -202,17 +206,7 @@ impl Transport {
           "Codex Unix sockets use local filesystem permissions",
         ));
       }
-      let (socket, _) = tokio::time::timeout(request_timeout, async {
-        let stream = tokio::net::UnixStream::connect(path)
-          .await
-          .map_err(|_| InteractionError::unavailable("Could not connect to Codex Unix socket"))?;
-        tokio_tungstenite::client_async_with_config("ws://localhost/rpc", stream, Some(config))
-          .await
-          .map_err(|_| InteractionError::unavailable("Could not upgrade Codex Unix socket to WebSocket"))
-      })
-      .await
-      .map_err(|_| InteractionError::unavailable("Codex Unix WebSocket connection timed out"))??;
-      return Ok(Self::from_websocket(socket, request_timeout));
+      return Self::unix_socket(path, request_timeout, None).await;
     }
     let mut request = endpoint
       .into_client_request()
@@ -242,11 +236,37 @@ impl Transport {
     }
     let (socket, _) = tokio::time::timeout(
       request_timeout,
-      tokio_tungstenite::connect_async_with_config(request, Some(config), false),
+      tokio_tungstenite::connect_async_with_config(request, Some(websocket_config()), false),
     )
     .await
     .map_err(|_| InteractionError::unavailable("Codex WebSocket connection timed out"))?
     .map_err(|_| InteractionError::unavailable("Could not connect to Codex WebSocket endpoint"))?;
+    Ok(Self::from_websocket(socket, request_timeout))
+  }
+
+  #[cfg(unix)]
+  pub(super) async fn unix_socket(
+    path: &std::path::Path,
+    request_timeout: Duration,
+    expected_uid: Option<u32>,
+  ) -> Result<(Arc<Self>, mpsc::Receiver<Incoming>), InteractionError> {
+    let (socket, _) = tokio::time::timeout(request_timeout, async {
+      let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|_| InteractionError::unavailable("Could not connect to Codex Unix socket"))?;
+      if let Some(uid) = expected_uid
+        && !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == uid)
+      {
+        return Err(InteractionError::unavailable(
+          "Codex socket does not belong to this user",
+        ));
+      }
+      tokio_tungstenite::client_async_with_config("ws://localhost/rpc", stream, Some(websocket_config()))
+        .await
+        .map_err(|_| InteractionError::unavailable("Could not upgrade Codex Unix socket to WebSocket"))
+    })
+    .await
+    .map_err(|_| InteractionError::unavailable("Codex Unix WebSocket connection timed out"))??;
     Ok(Self::from_websocket(socket, request_timeout))
   }
 
@@ -344,7 +364,7 @@ impl Transport {
       .map(super::subagents::RoleFiles::overlay)
   }
 
-  fn track(&self, task: JoinHandle<()>) {
+  pub(super) fn track(&self, task: JoinHandle<()>) {
     let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
     if self.is_closed() {
       task.abort();

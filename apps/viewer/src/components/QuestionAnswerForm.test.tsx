@@ -11,7 +11,8 @@ afterEach(cleanup);
 const display = parseQuestionDisplay({ type: "question_request", request_id: "call", is_blocking: false, questions: [
   { id: "q1", header: "Storage", question: "Choose storage?", options: [{ label: "Local (Recommended)", description: "Keep it local" }, { label: "Remote" }], allows_free_text: true },
 ] })!;
-const status = { available: true, message: "Choose", question_ids: ["q1"], max_length: 1000 };
+const status = { target: { runtime_id: "agent", instance_id: "one", interaction_id: "live" },
+  available: true, message: "Choose", question_ids: ["q1"], max_length: 1000 };
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -21,18 +22,18 @@ function form(session_key = "session") {
   return <QuestionAnswerForm session_key={session_key} display={display} recorded_card={<p>Recorded card</p>} />;
 }
 
-it("refreshes question availability after a route change and ignores the old-route status", async () => {
+it("refreshes question availability after a runtime change and ignores the previous status", async () => {
   const older = deferred<typeof status>();
   const send = vi.fn().mockReturnValueOnce(older.promise)
     .mockResolvedValue({ ...status, available: false, question_ids: [], message: "Question belongs to the other connection" });
   const content = (revision: string, blocked = false) => <QuestionAnswersProvider send={send as CommandInvoker}>
     <SessionControlContext.Provider value={{ session_key: "session", revision, blocked }}>{form()}</SessionControlContext.Provider>
   </QuestionAnswersProvider>;
-  const view = render(content("rpc"));
+  const view = render(content("instance-one"));
   await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-  view.rerender(content("switching", true));
+  view.rerender(content("connecting", true));
   expect(send).toHaveBeenCalledTimes(1);
-  view.rerender(content("desktop"));
+  view.rerender(content("instance-two"));
   await screen.findByText("Question belongs to the other connection");
   await act(async () => older.resolve(status));
   expect(screen.queryByRole("radio")).not.toBeInTheDocument();
@@ -41,6 +42,15 @@ it("refreshes question availability after a route change and ignores the old-rou
 });
 
 describe("async question answering", () => {
+  it("keeps the recorded question read-only without a verified live callback", async () => {
+    const send = vi.fn(async () => ({ ...status, target: undefined }));
+    render(<QuestionAnswersProvider send={send as CommandInvoker}>{form()}</QuestionAnswersProvider>);
+    expect(await screen.findByRole("button", { name: "Check availability" })).toBeEnabled();
+    expect(screen.getByText("Recorded card")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Submit answers" })).toBeNull();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { instance_id: "replacement", secret: true },
     { instance_id: "first", secret: false },

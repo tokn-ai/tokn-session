@@ -6,7 +6,7 @@ use std::{net::SocketAddr, path::PathBuf};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokn_session_storage::SessionPaths;
-use tokn_viewer_api::{ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
+use tokn_viewer_api::{PrivateViewerHost, ViewerAccess, ViewerApi};
 use tokn_viewer_core::{
   ViewerService,
   reader::ReaderSettings,

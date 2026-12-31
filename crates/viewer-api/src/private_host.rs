@@ -1,9 +1,8 @@
-//! Authenticated Viewer API registered for SSH by the supervisor owner.
+//! The supervisor registers one authenticated Viewer endpoint for SSH and WSL.
 use crate::{ViewerAccess, ViewerApi, serve_loopback};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::{RngCore, rngs::OsRng};
 use std::net::Ipv4Addr;
 use tokio::net::TcpListener;
+use tokn_session_loopback::{random_secret, readiness_router};
 use tokn_session_storage::{
   SessionPaths,
   viewer_host::{BOOTSTRAP_VERSION, ViewerHostEndpoint, ViewerHostOwner},
@@ -30,17 +29,13 @@ impl PrivateViewerHost {
       .await
       .map_err(|error| format!("Could not bind private viewer API ({error})"))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
-    let mut secret = [0; 32];
-    OsRng
-      .try_fill_bytes(&mut secret)
-      .map_err(|_| "Could not generate private viewer API credentials")?;
     Ok(Some(Self {
       owner,
       listener: Some(listener),
       endpoint: ViewerHostEndpoint {
         version: BOOTSTRAP_VERSION,
         port,
-        token: URL_SAFE_NO_PAD.encode(secret),
+        token: random_secret()?,
         instance_id: uuid::Uuid::new_v4().to_string(),
       },
     }))
@@ -54,11 +49,13 @@ impl PrivateViewerHost {
     if shutdown.is_cancelled() {
       return Ok(());
     }
-    let router = api.router(ViewerAccess::Hosted {
-      token: Some(self.endpoint.token.clone()),
-      origins: Vec::new(),
-      instance_id: Some(self.endpoint.instance_id.clone()),
-    });
+    let router = api
+      .router(ViewerAccess::Hosted {
+        token: Some(self.endpoint.token.clone()),
+        origins: Vec::new(),
+        instance_id: Some(self.endpoint.instance_id.clone()),
+      })
+      .merge(readiness_router(self.endpoint.token.clone()));
     self.owner.publish(&self.endpoint)?;
     let result = serve_loopback(listener, router, shutdown)
       .await

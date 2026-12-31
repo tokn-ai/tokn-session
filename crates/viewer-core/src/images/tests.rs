@@ -107,44 +107,21 @@ fn invalid_uploads_never_become_deliverable() {
 }
 
 #[test]
-fn release_removes_unused_images_but_retained_provider_files_survive() {
+fn release_only_removes_owned_uploads_and_preserves_resolved_bytes() {
   let directory = tempfile::tempdir().unwrap();
   let store = ImageStore::persistent(directory.path().join("images")).unwrap();
-  let (unused_upload, unused_id) = upload(&store);
-  let unused_path = store.resolve(&target("session-a"), &[unused_id]).unwrap()[0]
-    .path
-    .clone();
+  let (upload_id, image_id) = upload(&store);
+  let path = store.0.lock().unwrap().uploads[&upload_id].file.path().to_owned();
   assert!(
     store
       .release(ReleaseImageUploadRequest {
         target: target("wrong"),
-        upload_id: unused_upload.clone()
+        upload_id: upload_id.clone()
       })
       .is_err()
   );
-  store
-    .release(ReleaseImageUploadRequest {
-      target: target("session-a"),
-      upload_id: unused_upload,
-    })
-    .unwrap();
-  assert!(!unused_path.exists());
-  let (upload_id, image_id) = upload(&store);
-  let resolved = store
-    .resolve(&target("session-a"), std::slice::from_ref(&image_id))
-    .unwrap();
-  let path = resolved[0].path.clone();
-  store.retain(std::slice::from_ref(&image_id)).unwrap();
-  store.retain(std::slice::from_ref(&image_id)).unwrap();
-  store
-    .release(ReleaseImageUploadRequest {
-      target: target("session-a"),
-      upload_id,
-    })
-    .unwrap();
-  drop(store);
-  assert_eq!(std::fs::read(&path).unwrap(), *resolved[0].bytes);
-  assert!(retained_marker(&path).exists());
+  let resolved = store.resolve(&target("session-a"), &[image_id]).unwrap();
+  let bytes = std::fs::read(&path).unwrap();
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
@@ -154,13 +131,21 @@ fn release_removes_unused_images_but_retained_provider_files_survive() {
       0o700
     );
   }
+  store
+    .release(ReleaseImageUploadRequest {
+      target: target("session-a"),
+      upload_id,
+    })
+    .unwrap();
+  assert!(!path.exists());
+  assert_eq!(bytes, *resolved[0].bytes);
 }
 
 #[test]
 fn expired_and_mutated_uploads_cannot_be_sent() {
   let store = ImageStore::temporary().unwrap();
   let (upload_id, image_id) = upload(&store);
-  let path = store.0.lock().unwrap().uploads[&upload_id].path.clone();
+  let path = store.0.lock().unwrap().uploads[&upload_id].file.path().to_owned();
   std::fs::write(path, png(4, 4)).unwrap();
   assert!(
     store

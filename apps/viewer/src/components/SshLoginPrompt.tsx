@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { SshPrompt } from "../lib/sshNativeClient";
-import "./SshMachines.css";
+import type { SshPrompt } from "../lib/machineViewer";
+import "./NativeMachines.css";
 
 export function SshLoginPrompt({ prompt, on_answered, on_cancel }: {
   prompt: SshPrompt;

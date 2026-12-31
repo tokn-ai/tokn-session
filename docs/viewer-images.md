@@ -26,10 +26,9 @@ translated message, remain available in the attachment tray.
 
 The session composer and local **New session** drafts accept file picking,
 clipboard images, and drag/drop, with removable previews and image-only submission.
-Codex, Pi, OpenCode and ZCode transports handle supported image sending. Codex uses validated
-host-local image paths; Pi uses native image content with base64 bytes and MIME
-type. Pi advertises image support from the current model and rechecks the
-effective model inside Send. `images_stageable` allows bounded uploads before an
+The Codex app-server receives validated image bytes as data URLs.
+Pi uses native image content with base64 bytes and a MIME type. It advertises
+image support from the current model and rechecks the effective model on Send. `images_stageable` allows bounded uploads before an
 idle draft chooses a vision model; uploads never change the model. Busy sends
 check the active model even if the draft chose another one. Older bridges
 without the capability field remain text-only. New managed
@@ -100,18 +99,13 @@ Native uploads live in `~/.tokn/sessions/viewer/images`. With an explicit index
 path they live under `viewer/images` beside that index. Unix storage uses a
 private directory and files. Upload IDs are bound to one session or registered
 project; completed uploads are immutable and SHA-256 is checked again at delivery.
-At most 64 upload records and 128 MiB of unretained staging are admitted per host
-process. Unused uploads expire after 30 minutes of inactivity; later upload work
-and startup recovery remove expired, unretained files.
+At most 64 upload records and 128 MiB of staging are admitted per host process.
+Uploads expire after 30 minutes of inactivity. Startup cleanup preserves files
+that older histories still reference through retention markers.
 
-Before potential Codex delivery, assets receive a private retention marker and
-keep their original host paths. This preserves Desktop references and uncertain
-delivery recovery, including conservative retention after definite rejections.
-Retained Codex files are excluded from upload expiry/removal; automatic retained
-asset garbage collection is not implemented. Pi and managed Pi receive embedded
-bytes owned by detached delivery work, so their staged files remain eligible for
-normal expiry/release and are not permanently retained. Upload identifiers are
-process-local, so an unsent draft must upload again after a host restart.
+For Codex and Pi, delivery owns the validated bytes. Releasing the draft can
+remove the staged files even when acknowledgement is pending. Upload identifiers
+are process-local, so an unsent draft must upload again after a host restart.
 ZCode retains committed native artifacts independently, so Viewer upload files
 can expire normally. Historical `zcode-artifact` references are resolved only
 for their exact owning ZCode session through the lazy image API. The standard

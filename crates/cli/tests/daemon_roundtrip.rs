@@ -95,6 +95,19 @@ async fn until<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
   .expect("fixture did not reach expected state")
 }
 
+#[tokio::test]
+async fn background_start_reuses_the_registered_viewer_without_printing_credentials() {
+  let fixture = Fixture::new();
+  let paths = SessionPaths::from_home(fixture.home.path());
+  assert!(fixture.cli(&["daemon", "start"]).is_empty());
+  let first = until(async || viewer_host::read(&paths).unwrap()).await;
+  let daemon = fixture.viewer().await;
+  assert!(fixture.cli(&["daemon", "start"]).is_empty());
+  let second = viewer_host::read(&paths).unwrap().unwrap();
+  assert_eq!(first.instance_id, second.instance_id);
+  assert!(daemon.same_instance(&fixture.viewer().await));
+}
+
 async fn assert_ssh_viewer_shares_runtime(paths: &SessionPaths, instance: &str) {
   let ssh = until(async || viewer_host::read(paths).unwrap()).await;
   let native = runtime_control::read_from(paths).unwrap().unwrap();

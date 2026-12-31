@@ -1,4 +1,5 @@
-//! Native SSH connection lifetimes, shared by the viewer's command and event paths.
+//! Native SSH and WSL connection lifetimes, shared by the viewer's command and event paths.
+use crate::device_preferences::MachineSelection;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -9,24 +10,32 @@ use std::{
   },
   time::Duration,
 };
-use tauri::{AppHandle, Emitter, EventTarget, State, WebviewWindow};
+#[cfg(not(windows))]
+use tauri::EventTarget;
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use tokn_viewer_connection::{SshPrompt, SshPromptKind, SshViewer, validate_alias, validate_ssh_prompt_answer};
+#[cfg(not(windows))]
+use tokn_viewer_connection::SshPrompt;
+#[cfg(not(windows))]
+use tokn_viewer_connection::SshViewer as RemoteViewer;
+#[cfg(windows)]
+use tokn_viewer_connection::WslViewer as RemoteViewer;
+use tokn_viewer_connection::{SshPromptKind, validate_alias, validate_distribution, validate_ssh_prompt_answer};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_CONNECTIONS: usize = 8;
 
 #[derive(Default)]
-pub struct SshConnections {
+pub struct MachineConnections {
   connections: Mutex<HashMap<Uuid, Arc<Connection>>>,
   shutdown: CancellationToken,
 }
 
 struct Connection {
-  alias: String,
-  tunnel: Mutex<Option<Arc<SshViewer>>>,
+  destination: String,
+  transport: Mutex<Option<Arc<RemoteViewer>>>,
   pending_prompt: Mutex<Option<PendingPrompt>>,
   cancel: CancellationToken,
   subscribed: AtomicBool,
@@ -37,24 +46,25 @@ impl Connection {
   fn close(&self) {
     self.cancel.cancel();
     self.pending_prompt.lock().unwrap().take();
-    self.close_tunnel();
+    self.close_transport();
   }
 
-  fn close_tunnel(&self) {
-    if let Some(tunnel) = self.tunnel.lock().unwrap().take() {
-      tunnel.close();
+  fn close_transport(&self) {
+    if let Some(transport) = self.transport.lock().unwrap().take() {
+      transport.close();
     }
   }
 
-  fn active_tunnel(&self) -> Result<Arc<SshViewer>, String> {
+  fn active_transport(&self) -> Result<Arc<RemoteViewer>, String> {
     self
-      .tunnel
+      .transport
       .lock()
       .unwrap()
       .clone()
-      .ok_or_else(|| "SSH connection is reconnecting".into())
+      .ok_or_else(|| "Machine connection is reconnecting".into())
   }
 
+  #[cfg(any(not(windows), test))]
   fn begin_prompt(
     &self,
     window_label: &str,
@@ -63,7 +73,7 @@ impl Connection {
   ) -> Result<(PromptLease<'_>, oneshot::Receiver<Zeroizing<String>>), String> {
     let mut pending = self.pending_prompt.lock().unwrap();
     if self.cancel.is_cancelled() {
-      return Err("SSH connection is closed".into());
+      return Err("Machine connection is closed".into());
     }
     if pending.is_some() {
       return Err("Another SSH prompt is already open".into());
@@ -87,7 +97,7 @@ impl Connection {
   fn answer_prompt(&self, window_label: &str, prompt_id: Uuid, answer: Zeroizing<String>) -> Result<(), String> {
     let mut pending = self.pending_prompt.lock().unwrap();
     if self.cancel.is_cancelled() {
-      return Err("SSH connection is closed".into());
+      return Err("Machine connection is closed".into());
     }
     let prompt = pending
       .as_ref()
@@ -116,11 +126,13 @@ struct PendingPrompt {
   sender: oneshot::Sender<Zeroizing<String>>,
 }
 
+#[cfg(any(not(windows), test))]
 struct PromptLease<'a> {
   pending: &'a Mutex<Option<PendingPrompt>>,
   prompt_id: Uuid,
 }
 
+#[cfg(any(not(windows), test))]
 impl Drop for PromptLease<'_> {
   fn drop(&mut self) {
     // OpenSSH can close an askpass helper before the user responds, such as
@@ -135,7 +147,7 @@ impl Drop for PromptLease<'_> {
   }
 }
 
-impl SshConnections {
+impl MachineConnections {
   fn get(&self, id: Uuid) -> Result<Arc<Connection>, String> {
     self
       .connections
@@ -143,7 +155,7 @@ impl SshConnections {
       .unwrap()
       .get(&id)
       .cloned()
-      .ok_or_else(|| "SSH connection is closed".into())
+      .ok_or_else(|| "Machine connection is closed".into())
   }
 
   fn remove(&self, id: Uuid) {
@@ -173,6 +185,7 @@ struct ConnectionEvent {
   payload: Value,
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Serialize)]
 struct PromptEvent {
   connection_id: Uuid,
@@ -181,6 +194,7 @@ struct PromptEvent {
   kind: SshPromptKind,
 }
 
+#[cfg(not(windows))]
 async fn request_prompt(
   window: WebviewWindow,
   connection: Arc<Connection>,
@@ -203,7 +217,7 @@ async fn request_prompt(
     .map_err(|_| "Could not show the SSH login prompt")?;
   tokio::select! {
     biased;
-    _ = connection.cancel.cancelled() => Err("SSH connection is closed".into()),
+    _ = connection.cancel.cancelled() => Err("Machine connection is closed".into()),
     result = answer => {
       let mut answer = result.map_err(|_| "SSH prompt is no longer open")?;
       Ok(std::mem::take(&mut *answer))
@@ -211,40 +225,67 @@ async fn request_prompt(
   }
 }
 
-async fn connect(connection: &Connection) -> Result<Arc<SshViewer>, String> {
+async fn connect(connection: &Connection) -> Result<Arc<RemoteViewer>, String> {
   tokio::select! {
     biased;
-    _ = connection.cancel.cancelled() => Err("SSH connection is closed".into()),
-    result = SshViewer::connect(&connection.alias) => result.map(Arc::new),
+    _ = connection.cancel.cancelled() => Err("Machine connection is closed".into()),
+    result = RemoteViewer::connect(&connection.destination) => result.map(Arc::new),
   }
 }
 
-fn publish_tunnel(connection: &Connection, tunnel: Arc<SshViewer>) -> Result<(), String> {
-  let mut current = connection.tunnel.lock().unwrap();
+fn publish_transport(connection: &Connection, transport: Arc<RemoteViewer>) -> Result<(), String> {
+  let mut current = connection.transport.lock().unwrap();
   if connection.cancel.is_cancelled() {
-    tunnel.close();
-    return Err("SSH connection is closed".into());
+    transport.close();
+    return Err("Machine connection is closed".into());
   }
-  *current = Some(tunnel);
+  *current = Some(transport);
   Ok(())
 }
 
 #[tauri::command]
-pub fn ssh_viewer_supported() -> bool {
-  cfg!(unix)
+pub fn machine_viewer_transport() -> Option<&'static str> {
+  if cfg!(windows) {
+    Some("wsl")
+  } else if cfg!(unix) {
+    Some("ssh")
+  } else {
+    None
+  }
+}
+
+#[tauri::command]
+pub async fn wsl_distributions() -> Result<Vec<String>, String> {
+  #[cfg(windows)]
+  return tokn_viewer_connection::distributions().await;
+  #[cfg(not(windows))]
+  Err("WSL connections require Windows Desktop".into())
+}
+
+fn destination(machine: MachineSelection) -> Result<String, String> {
+  match machine {
+    MachineSelection::Ssh { alias } if cfg!(unix) => {
+      validate_alias(&alias)?;
+      Ok(alias)
+    }
+    MachineSelection::Wsl { distribution } if cfg!(windows) => {
+      validate_distribution(&distribution)?;
+      Ok(distribution)
+    }
+    _ => Err("This connection type is unavailable on this platform".into()),
+  }
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn ssh_viewer_open(
+pub async fn machine_viewer_open(
   window: WebviewWindow,
-  state: State<'_, SshConnections>,
-  alias: String,
+  state: State<'_, MachineConnections>,
+  machine: MachineSelection,
   connection_id: Uuid,
 ) -> Result<(), String> {
-  validate_alias(&alias)?;
   let connection = Arc::new(Connection {
-    alias,
-    tunnel: Mutex::new(None),
+    destination: destination(machine)?,
+    transport: Mutex::new(None),
     pending_prompt: Mutex::new(None),
     cancel: state.shutdown.child_token(),
     subscribed: AtomicBool::new(false),
@@ -253,24 +294,32 @@ pub async fn ssh_viewer_open(
   {
     let mut connections = state.connections.lock().unwrap();
     if state.shutdown.is_cancelled() {
-      return Err("SSH connections are shutting down".into());
+      return Err("Machine connections are shutting down".into());
     }
     if connections.len() >= MAX_CONNECTIONS {
-      return Err("Too many SSH connections are open".into());
+      return Err("Too many machine connections are open".into());
     }
     if connections.contains_key(&connection_id) {
-      return Err("SSH connection ID is already in use".into());
+      return Err("Machine connection ID is already in use".into());
     }
     connections.insert(connection_id, connection.clone());
   }
-  let prompt_connection = connection.clone();
-  let prompt = move |prompt| request_prompt(window.clone(), prompt_connection.clone(), connection_id, prompt);
-  let result = tokio::select! {
-    biased;
-    _ = connection.cancel.cancelled() => Err("SSH connection is closed".into()),
-    result = SshViewer::connect_with_prompt(&connection.alias, prompt) => result.map(Arc::new),
-  }
-  .and_then(|tunnel| publish_tunnel(&connection, tunnel));
+  #[cfg(not(windows))]
+  let opened = {
+    let prompt_connection = connection.clone();
+    let prompt = move |prompt| request_prompt(window.clone(), prompt_connection.clone(), connection_id, prompt);
+    tokio::select! {
+      biased;
+      _ = connection.cancel.cancelled() => Err("Machine connection is closed".into()),
+      result = RemoteViewer::connect_with_prompt(&connection.destination, prompt) => result.map(Arc::new),
+    }
+  };
+  #[cfg(windows)]
+  let opened = {
+    drop(window);
+    connect(&connection).await
+  };
+  let result = opened.and_then(|transport| publish_transport(&connection, transport));
   if result.is_err() {
     // A canceled open cannot remove a successor using the same ID.
     let mut connections = state.connections.lock().unwrap();
@@ -287,7 +336,7 @@ pub async fn ssh_viewer_open(
 #[tauri::command(rename_all = "snake_case")]
 pub fn ssh_viewer_answer(
   window: WebviewWindow,
-  state: State<'_, SshConnections>,
+  state: State<'_, MachineConnections>,
   connection_id: Uuid,
   prompt_id: Uuid,
   answer: String,
@@ -299,23 +348,23 @@ pub fn ssh_viewer_answer(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn ssh_viewer_request(
-  state: State<'_, SshConnections>,
+pub async fn machine_viewer_request(
+  state: State<'_, MachineConnections>,
   connection_id: Uuid,
   command: String,
   payload: Value,
 ) -> Result<Value, String> {
   state
     .get(connection_id)?
-    .active_tunnel()?
+    .active_transport()?
     .request(&command, payload)
     .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn ssh_viewer_listen(
+pub async fn machine_viewer_listen(
   app: AppHandle,
-  state: State<'_, SshConnections>,
+  state: State<'_, MachineConnections>,
   connection_id: Uuid,
   subscription_prefix: String,
 ) -> Result<(), String> {
@@ -325,30 +374,30 @@ pub async fn ssh_viewer_listen(
   }
   let mut ready = connection.ready.subscribe();
   if !connection.subscribed.load(Ordering::Acquire) {
-    let tunnel = connection.active_tunnel()?;
+    let transport = connection.active_transport()?;
     if !connection.subscribed.swap(true, Ordering::AcqRel) {
       tokio::spawn(follow(
         app,
         connection_id,
         connection.clone(),
-        tunnel,
+        transport,
         subscription_prefix,
       ));
     }
   }
   tokio::select! {
-    _ = connection.cancel.cancelled() => Err("SSH connection is closed".into()),
+    _ = connection.cancel.cancelled() => Err("Machine connection is closed".into()),
     result = tokio::time::timeout(Duration::from_secs(25), ready.wait_for(|ready| *ready)) => {
       match result {
         Ok(Ok(_)) => Ok(()),
-        _ => Err("The SSH host did not initialize its live event stream".into()),
+        _ => Err("The machine did not initialize its live event stream".into()),
       }
     }
   }
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn ssh_viewer_close(state: State<'_, SshConnections>, connection_id: Uuid) -> Result<(), String> {
+pub async fn machine_viewer_close(state: State<'_, MachineConnections>, connection_id: Uuid) -> Result<(), String> {
   state.remove(connection_id);
   Ok(())
 }
@@ -357,13 +406,13 @@ async fn follow(
   app: AppHandle,
   connection_id: Uuid,
   connection: Arc<Connection>,
-  mut tunnel: Arc<SshViewer>,
+  mut transport: Arc<RemoteViewer>,
   subscription_prefix: String,
 ) {
-  let emit_state = |state| app.emit("ssh-viewer-state", ConnectionState { connection_id, state });
+  let emit_state = |state| app.emit("machine-viewer-state", ConnectionState { connection_id, state });
   let emit_event = |event, payload| {
     app.emit(
-      "ssh-viewer-event",
+      "machine-viewer-event",
       ConnectionEvent {
         connection_id,
         event,
@@ -374,12 +423,12 @@ async fn follow(
   let mut was_ready = false;
   let mut retry_delay = Duration::from_secs(1);
   loop {
-    let result = tunnel
+    let result = transport
       .subscribe(
         &subscription_prefix,
         |event| {
           if connection.cancel.is_cancelled() {
-            return Err("SSH connection is closed".into());
+            return Err("Machine connection is closed".into());
           }
           if event.event == "ready" {
             emit_state("connected").map_err(|error| error.to_string())?;
@@ -401,12 +450,12 @@ async fn follow(
       return;
     }
     connection.ready.send_replace(false);
-    connection.close_tunnel();
+    connection.close_transport();
     let _ = emit_state("reconnecting");
     // Reconnecting installs a channel for future commands. In-flight commands
     // stay bound to the original channel and are never resubmitted.
     if let Err(error) = result {
-      eprintln!("SSH viewer event stream ended: {error}");
+      eprintln!("Machine viewer event stream ended: {error}");
     }
     loop {
       tokio::select! {
@@ -414,10 +463,10 @@ async fn follow(
         _ = tokio::time::sleep(retry_delay) => {},
       }
       if let Ok(replacement) = connect(&connection).await {
-        if publish_tunnel(&connection, replacement.clone()).is_err() {
+        if publish_transport(&connection, replacement.clone()).is_err() {
           return;
         }
-        tunnel = replacement;
+        transport = replacement;
         break;
       }
       retry_delay = (retry_delay * 2).min(Duration::from_secs(20));
@@ -430,10 +479,32 @@ mod tests {
   use super::*;
 
   #[test]
+  fn only_the_platform_transport_can_open_a_native_machine() {
+    assert!(destination(MachineSelection::Local).is_err());
+    assert_eq!(
+      destination(MachineSelection::Ssh { alias: "build".into() }).is_ok(),
+      cfg!(unix)
+    );
+    assert_eq!(
+      destination(MachineSelection::Wsl {
+        distribution: "Ubuntu".into()
+      })
+      .is_ok(),
+      cfg!(windows)
+    );
+    assert!(
+      destination(MachineSelection::Wsl {
+        distribution: "-e".into()
+      })
+      .is_err()
+    );
+  }
+
+  #[test]
   fn native_prompt_answers_are_scoped_and_consumed_once() {
     let connection = Connection {
-      alias: "build-server".into(),
-      tunnel: Mutex::new(None),
+      destination: "build-server".into(),
+      transport: Mutex::new(None),
       pending_prompt: Mutex::new(None),
       cancel: CancellationToken::new(),
       subscribed: AtomicBool::new(false),

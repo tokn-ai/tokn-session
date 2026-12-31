@@ -5,7 +5,7 @@ mod runtime;
 mod session_control;
 mod tools;
 
-use args::{AppendTarget, Command};
+use args::{AppendTarget, Command, DaemonCommand};
 use tokn_session_client::{AppendAction, AppendSessionRequest, CreateSessionRequest, append_session, create_session};
 use tokn_session_render::render_session_list;
 use tokn_session_service::local::LocalSession;
@@ -22,12 +22,12 @@ fn run() -> Result<(), String> {
   let cli = args::parse(std::env::args().skip(1).collect())?;
 
   match cli.command {
-    Command::Daemon { stop } => {
+    Command::Daemon(action) => {
       let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-      if stop {
-        runtime.block_on(tokn_session_daemon::stop())
-      } else {
-        runtime.block_on(tokn_session_daemon::serve())
+      match action {
+        DaemonCommand::Serve => runtime.block_on(tokn_session_daemon::serve()),
+        DaemonCommand::Start => runtime.block_on(tokn_session_daemon::ensure()).map(drop),
+        DaemonCommand::Stop => runtime.block_on(tokn_session_daemon::stop()),
       }
     }
     Command::Runtime(command) => command.run(),

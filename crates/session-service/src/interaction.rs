@@ -5,12 +5,10 @@ use std::{future::Future, path::PathBuf, pin::Pin};
 pub use tokn_interaction_core::admission::{
   InputDeliveryStatus, SessionInputReceiptLookup, SubmitSessionInputRequest, SubmitSessionInputResponse,
 };
-pub use tokn_interaction_core::session_supervisor::SessionTransport;
 use tokn_interaction_core::{
   Provider as RuntimeProvider,
   admission::InputBroker,
   managed_sessions::{Admission, DeliveryError},
-  session_supervisor::SessionIdentity,
 };
 use tokn_session_core::Provider;
 use tokn_session_source::identity::SessionLocator;
@@ -102,14 +100,6 @@ pub struct SessionControlRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SetSessionControlRequest {
-  pub request_id: String,
-  pub session_key: String,
-  pub transport: SessionTransport,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CancelSessionTurnRequest {
   pub target: TurnTarget,
   pub request_id: String,
@@ -120,8 +110,11 @@ pub struct CancelSessionTurnRequest {
 pub struct SessionControlStatus {
   pub session_key: String,
   pub provider: Provider,
-  pub transport: SessionTransport,
-  pub can_select: bool,
+  /// The current client or history does not support control. Retrying
+  /// readiness cannot grant access.
+  pub read_only: bool,
+  /// True only for a live, verified runtime or a host-owned worker.
+  pub connected: bool,
   /// Absent when the host cannot verify an interruptible binding.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cancel_target: Option<TurnTarget>,
@@ -182,21 +175,13 @@ impl VerifiedSession {
       Provider::Qoder => Ok(RuntimeProvider::Qoder),
       Provider::Grok => Ok(RuntimeProvider::Grok),
       Provider::Dsh => Ok(RuntimeProvider::Dsh),
-      _ => Err("This provider has no live RPC adapter".into()),
+      _ => Err("This provider does not support live sessions".into()),
     }
   }
 
   fn matches(&self, binding: &SessionBinding) -> bool {
     binding.session_key == self.session_key
       && binding.target.session_id.as_deref() == Some(self.input.session_id.as_str())
-  }
-
-  pub fn core_identity(&self) -> Result<SessionIdentity, String> {
-    Ok(SessionIdentity {
-      scope: self.identity(),
-      provider: self.provider()?,
-      native_id: self.input.session_id.clone(),
-    })
   }
 
   pub fn runtime_descriptor(&self) -> Result<tokn_interaction_core::runtime_plan::VerifiedSessionDescriptor, String> {
@@ -320,7 +305,7 @@ pub struct SessionQuestionAnswer {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitSessionQuestionAnswersRequest {
-  pub target: Option<QuestionTarget>,
+  pub target: QuestionTarget,
   pub session_key: String,
   pub question_request_id: String,
   pub request_id: String,

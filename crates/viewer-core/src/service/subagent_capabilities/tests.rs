@@ -6,7 +6,6 @@ use crate::{
   rpc_profiles::{RpcRuntimeMode, RpcRuntimeProfileInput, RpcSaveProfileRequest},
   rpc_runtime::tests::CodexPeer,
   service::{locator_for_header, tests::service_with_indexed_headers},
-  session_supervisor::SetSessionControlRequest,
 };
 use std::{path::Path, sync::Arc};
 use tokn_interaction_core::{Capabilities, ErrorKind, ExecutionState, RuntimeDescriptor, SessionState};
@@ -70,7 +69,7 @@ fn live_controls(support: &SessionSubagentCapabilities) -> [SessionControlAvaila
 }
 
 #[tokio::test]
-async fn exact_history_and_transport_distinguish_detached_codex_from_unsupported_sessions() {
+async fn verified_history_distinguishes_detached_codex_from_unsupported_sessions() {
   let fixture = tempfile::tempdir().unwrap();
   let cwd = fixture.path();
   let root = header("root", &cwd.join("root.jsonl"), cwd, None);
@@ -120,20 +119,6 @@ async fn exact_history_and_transport_distinguish_detached_codex_from_unsupported
   let shared = service.scoped_to_sessions(&[key.clone()]).unwrap();
   assert_eq!(discover(&shared, &key).await.unwrap_err().kind, ErrorKind::Unsupported);
 
-  let desktop = SetSessionControlRequest {
-    request_id: Uuid::new_v4().to_string(),
-    session_key: key.clone(),
-    transport: SessionTransport::Desktop,
-  };
-  let target = service.verified_control_target(&key).unwrap();
-  service
-    .sessions
-    .set_transport(&target, &desktop, &service.input_broker)
-    .await
-    .unwrap();
-  let support = discover(&service, &key).await.unwrap();
-  assert_eq!(support.runtime, None);
-  assert_eq!(live_controls(&support), [Unsupported; 3]);
   assert!(service.sessions.runtimes.inventory().runtimes.is_empty());
 }
 
@@ -167,6 +152,16 @@ async fn retained_native_ownership_needs_recovery_and_exact_binding_uses_negotia
       },
     })
     .unwrap();
+  let key = control_key(ViewerProvider::Codex, &root);
+  let request = crate::session_supervisor::SessionControlRequest {
+    session_key: key.clone(),
+  };
+  let history = service.get_session_control(request.clone()).await.unwrap();
+  assert!(history.available && !history.connected);
+  assert!(history.runtime_id.is_none() && history.instance_id.is_none() && history.cancel_target.is_none());
+  assert!(manager.inventory().runtimes.is_empty());
+  assert!(peer.methods().is_empty());
+
   manager
     .ensure_session(
       &Uuid::new_v4().to_string(),
@@ -177,7 +172,6 @@ async fn retained_native_ownership_needs_recovery_and_exact_binding_uses_negotia
     )
     .await
     .unwrap();
-  let key = control_key(ViewerProvider::Codex, &root);
   let observed = peer.methods();
   let unavailable = discover(&service, &key).await.unwrap();
   assert_eq!(live_controls(&unavailable), [NeedsRecovery, Unsupported, NeedsRecovery]);
@@ -190,6 +184,10 @@ async fn retained_native_ownership_needs_recovery_and_exact_binding_uses_negotia
     .await
     .unwrap();
   let observed = peer.methods();
+  let connected = service.get_session_control(request).await.unwrap();
+  assert!(connected.connected && connected.available);
+  assert_eq!(connected.runtime_id.as_ref(), Some(&binding.target.runtime_id));
+  assert_eq!(connected.instance_id.as_ref(), Some(&binding.target.instance_id));
   let live = discover(&service, &key).await.unwrap();
   assert_eq!(live_controls(&live), [Available, Unsupported, Available]);
   assert_eq!(
@@ -250,7 +248,7 @@ async fn opencode_support_accepts_current_nested_sessions_and_reports_legacy_as_
   };
   let status = service.get_session_control(control.clone()).await.unwrap();
   assert_eq!(status.session_key, legacy_key);
-  assert!(!status.available && !status.can_select && status.cancel_target.is_none());
+  assert!(status.read_only && !status.available && !status.connected && status.cancel_target.is_none());
   assert!(status.message.contains("read-only"));
   assert!(status.instance_id.is_none() && status.runtime_id.is_none());
   let interactions = tokn_session_service::interaction::SessionInteractionsRequest {

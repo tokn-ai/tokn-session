@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke, type CommandInvoker } from "./transport";
-import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadSessionDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
+import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadSessionDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, cancelSessionTurn } from "./tauri";
 import type { OpenSessionRequest, SessionUpdate } from "./types";
 
 vi.mock("./transport", () => ({ invoke: vi.fn(), listen: vi.fn(), isDesktop: () => false }));
@@ -20,24 +20,21 @@ it("keeps draft model discovery and creation proof on the captured machine witho
   expect(invoke).not.toHaveBeenCalled();
 });
 
-it("keeps session transport selection and cancellation on the captured machine without fallback", async () => {
+it("keeps session capability reads and cancellation on the captured machine without fallback", async () => {
   const { send, calls } = machineInvoker();
   calls.mockResolvedValue({});
   const target = { session_key: "one" };
-  const selection = { ...target, request_id: "choice", transport: "desktop" as const };
   const cancel = { ...target, request_id: "stop", target: {
-    type: "rpc" as const, runtime_id: "agent", instance_id: "connection", execution_id: "turn",
+    type: "bound" as const, runtime_id: "agent", instance_id: "connection", execution_id: "turn",
   } };
   await getSessionControl(target, send);
-  await setSessionControl(selection, send);
   await cancelSessionTurn(cancel, send);
   expect(calls.mock.calls).toEqual([
     ["get_session_control", { request: target }],
-    ["set_session_control", { request: selection }],
     ["cancel_session_turn", { request: cancel }],
   ]);
   calls.mockRejectedValueOnce(new Error("Remote unavailable"));
-  await expect(setSessionControl(selection, send)).rejects.toThrow("Remote unavailable");
+  await expect(cancelSessionTurn(cancel, send)).rejects.toThrow("Remote unavailable");
   expect(invoke).not.toHaveBeenCalled();
 });
 
