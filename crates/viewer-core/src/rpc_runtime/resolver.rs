@@ -163,7 +163,7 @@ fn resolve_directory(provider: Provider, cwd: &Path) -> Result<PathBuf, String> 
   std::fs::canonicalize(cwd).map_err(|_| "The session working directory is unavailable".into())
 }
 
-fn select_profile<'a>(
+pub(super) fn select_profile<'a>(
   snapshot: &'a RpcRuntimeProfilesSnapshot,
   provider: Provider,
   canonical_cwd: &Path,

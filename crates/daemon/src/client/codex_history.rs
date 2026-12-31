@@ -1,4 +1,4 @@
-//! The terminal can read a thread that the running daemon already owns.
+//! The terminal can read a thread the running daemon already follows.
 //! No client operation here starts a host or attaches to a native thread.
 use super::*;
 use std::sync::{Arc, Mutex, Weak};

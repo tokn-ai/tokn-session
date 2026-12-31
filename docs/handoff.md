@@ -41,16 +41,19 @@ activity and terminal read app-server notifications. A bounded adapter
 buffer covers output before publication. Resume, missed events and older
 pages use private `thread/turns/list` requests with full items. Those pages
 cannot reproduce transient deltas that have left the buffer. A change of
-owner replaces the reader generation. Registration and creation still
-verify the local header, project and path. Unbound threads, explicit
-external endpoints and offline reads use rollouts. Terminal reads never start a host or
-resume a thread. The offline SDK fixture
+owner replaces the reader generation. On Unix, Automatic and shared CLI
+profiles also observe active peer threads through the existing local socket.
+The observer verifies the peer, Codex home, path and rollout ID. Lifecycle
+events and a one-second active turn revision check refresh native pages.
+**Following** grants no control or private deltas. Other daemons, external
+endpoints and offline reads use saved rollouts. Terminal reads never start
+a host or resume a thread. The offline SDK fixture
 `managed_history::sdk_follows_native_codex_history_across_ownership_changes`
 covers streaming, CLI export, close, reattachment and paging.
 On Unix, `bun scripts/test-codex-daemon.ts` checks the shared daemon with
 a real CLI, local plugin, MCP server, reviewer role and loopback model.
-It also opens an external writer's active thread with no Tokn runtime,
-retries a queued follow-up and checks the original subscription.
+It covers passive discovery before and after startup, control handoff,
+return to storage on disconnect and retry of a queued follow-up.
 
 ## Current Status
 
@@ -257,8 +260,8 @@ and a failed acknowledgement never triggers a replay.
 Unix automatic discovery uses the CLI's shared daemon. Saved profiles keep
 their configured mode. `codex_daemon` uses CLI tools, plugins and subagents,
 and detaches on close. Private managed profiles retain stdio, isolated launch
-settings and optional Tokn tools. Native history requires an active binding
-and `native_session_history`, independently of process ownership.
+settings and optional Tokn tools. Bound history requires
+`native_session_history`. Passive observation has no interaction binding.
 `codex-adapter` shares executable discovery between the Viewer and CLI
 create/append, including the ChatGPT-bundled CLI on macOS. Discovered launchers
 keep their invoked name for shim dispatch. CLI `create` preserves piped input

@@ -173,10 +173,20 @@ pub struct ThreadEvents {
 /// Read-only capability. A display lease cannot keep the app-server alive.
 #[derive(Clone)]
 pub struct ThreadHistory {
-  inner: Weak<Inner>,
+  origin: Origin,
   id: String,
   stream_id: String,
   changes: watch::Receiver<u64>,
+}
+
+#[derive(Clone)]
+enum Origin {
+  Bound(Weak<Inner>),
+  #[cfg(unix)]
+  Observed {
+    transport: Weak<Transport>,
+    context: Arc<wire::ThreadHistoryContext>,
+  },
 }
 
 impl CodexAdapter {
@@ -190,7 +200,7 @@ impl CodexAdapter {
     }
     let stream = snapshot.history.threads.get(id)?;
     Some(ThreadHistory {
-      inner: Arc::downgrade(&self.inner),
+      origin: Origin::Bound(Arc::downgrade(&self.inner)),
       id: id.clone(),
       stream_id: stream.id.clone(),
       changes: stream.revision.subscribe(),
@@ -208,28 +218,76 @@ impl ThreadHistory {
     self.changes.clone()
   }
 
-  fn current(&self) -> Result<Arc<Inner>, InteractionError> {
-    let inner = self.inner.upgrade().ok_or_else(stale)?;
+  #[cfg(unix)]
+  pub(super) fn observed(
+    transport: &Arc<Transport>,
+    context: Arc<wire::ThreadHistoryContext>,
+    changes: watch::Receiver<u64>,
+  ) -> Self {
+    Self {
+      id: context.id.clone(),
+      stream_id: uuid::Uuid::new_v4().to_string(),
+      changes,
+      origin: Origin::Observed {
+        transport: Arc::downgrade(transport),
+        context,
+      },
+    }
+  }
+
+  fn current_binding(inner: &Weak<Inner>) -> Result<Arc<Inner>, InteractionError> {
+    let inner = inner.upgrade().ok_or_else(stale)?;
     inner.ensure_open()?;
-    if self.changes.has_changed().is_err() || inner.disconnected.load(Ordering::Acquire) {
+    if inner.disconnected.load(Ordering::Acquire) {
       return Err(stale());
     }
     Ok(inner)
   }
 
-  pub fn events_after(&self, revision: Option<u64>) -> Result<ThreadEvents, InteractionError> {
-    let inner = self.current()?;
-    let snapshot = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+  fn transport(&self) -> Result<Arc<Transport>, InteractionError> {
     if self.changes.has_changed().is_err() {
       return Err(stale());
     }
-    snapshot.history.after(&self.id, revision)
+    match &self.origin {
+      Origin::Bound(inner) => Ok(Self::current_binding(inner)?.transport.clone()),
+      #[cfg(unix)]
+      Origin::Observed { transport, .. } => transport.upgrade().filter(|t| !t.is_closed()).ok_or_else(stale),
+    }
+  }
+
+  pub fn events_after(&self, revision: Option<u64>) -> Result<ThreadEvents, InteractionError> {
+    match &self.origin {
+      Origin::Bound(inner) => {
+        let inner = Self::current_binding(inner)?;
+        let snapshot = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if self.changes.has_changed().is_err() {
+          return Err(stale());
+        }
+        snapshot.history.after(&self.id, revision)
+      }
+      #[cfg(unix)]
+      Origin::Observed { context, .. } => {
+        self.transport()?;
+        // A passive peer gets lifecycle notifications, not the writer's
+        // private item deltas. Replay the native page at each changed cut.
+        let current = *self.changes.borrow();
+        if revision.is_some_and(|previous| previous > current) {
+          return Err(stale());
+        }
+        Ok(ThreadEvents {
+          context: revision.is_none().then(|| (**context).clone()),
+          revision: current,
+          requires_page: revision != Some(current),
+          events: Vec::new(),
+        })
+      }
+    }
   }
 
   /// Full native items for a bounded number of turns, newest first. Private
   /// reads never reconcile active-turn state or enter the public event pump.
   pub async fn turns(&self, cursor: Option<&str>, limit: usize) -> Result<wire::ThreadTurnsPage, InteractionError> {
-    let inner = self.current()?;
+    let transport = self.transport()?;
     if !(1..=16).contains(&limit) || cursor.is_some_and(|s| s.is_empty() || s.len() > MAX_CURSOR_BYTES) {
       return Err(InteractionError::invalid("Invalid Codex history page request"));
     }
@@ -237,8 +295,8 @@ impl ThreadHistory {
     if let Some(cursor) = cursor {
       params["cursor"] = json!(cursor);
     }
-    let mut value = inner.transport.rpc_private("thread/turns/list", params).await?;
-    self.current()?;
+    let mut value = transport.rpc_private("thread/turns/list", params).await?;
+    self.transport()?;
     let invalid = || InteractionError::unavailable("Invalid Codex turn history page");
     // Turn is also used for start receipts, which may omit items. Treating a
     // partial history reply as an empty turn would silently lose observations.

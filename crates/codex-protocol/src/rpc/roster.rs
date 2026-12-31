@@ -1,4 +1,4 @@
-//! Metadata-only wire projections for the native loaded child roster.
+//! Metadata-only wire projections for resident threads.
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const THREAD_LOADED_LIST: &str = "thread/loaded/list";
@@ -22,6 +22,34 @@ pub struct LoadedThreadListPage {
 #[derive(Deserialize)]
 pub struct ThreadRosterMetadataResponse {
   pub thread: ThreadRosterMetadata,
+}
+
+/// The observer needs the durable identity, never the preview or raw turns.
+#[derive(Deserialize)]
+pub struct ObservedThreadMetadata {
+  #[serde(flatten)]
+  pub context: super::ThreadHistoryContext,
+  pub status: ThreadRosterStatus,
+  pub ephemeral: bool,
+  pub path: Option<std::path::PathBuf>,
+}
+
+/// Only the change token and latest turn header from a `notLoaded` page.
+/// A terminal status can change independently of the turn's items.
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRevisionPage {
+  pub items_revision: Option<String>,
+  pub data: Vec<TurnHeader>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnHeader {
+  pub id: String,
+  pub status: String,
+  pub items_view: String,
+  pub thread_id: Option<String>,
 }
 
 /// Raw previews, working directories, source payloads and turns are discarded.

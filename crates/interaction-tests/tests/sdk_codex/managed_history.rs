@@ -164,7 +164,7 @@ async fn sdk_follows_native_codex_history_across_ownership_changes() -> TestResu
 
 // Keep one terminal follower open through the ownership transitions. Its
 // reader runs in the client process and looks up the private daemon endpoint.
-async fn terminal_generation(
+pub(super) async fn terminal_generation(
   follow: &LocalFollow,
   previous: Option<&str>,
   text: &str,
@@ -198,7 +198,25 @@ async fn export(cli: &Path, id: &str) -> TestResult<Vec<Value>> {
   )
 }
 
-async fn wait_for_activity(client: &Client, key: &str, running: bool) -> TestResult {
+pub(super) async fn wait_for_key(client: &Client, id: &str) -> TestResult<String> {
+  let query = SessionQuery {
+    providers: vec![HistoryProvider::Codex],
+    ..Default::default()
+  };
+  let key = tokio::time::timeout(Duration::from_secs(20), async {
+    loop {
+      let page = client.list_sessions(&query, None, 10).await?;
+      if let Some(row) = page.sessions.into_iter().find(|row| row.session_id == id) {
+        return Ok::<_, Error>(row.session_key);
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await??;
+  Ok(key)
+}
+
+pub(super) async fn wait_for_activity(client: &Client, key: &str, running: bool) -> TestResult {
   let query = SessionQuery {
     providers: vec![HistoryProvider::Codex],
     ..Default::default()

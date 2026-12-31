@@ -1,4 +1,4 @@
-//! A managed thread can change without a write to its rollout. Include its
+//! An observed or bound thread can change without a write to its rollout. Include its
 //! activation and notification revision in the indexer's existing source
 //! precondition, so closing or replacing an owner invalidates its activity.
 use super::*;
@@ -38,7 +38,20 @@ impl ViewerService {
   }
 
   pub(crate) async fn follow_codex_sources(self, sender: mpsc::UnboundedSender<SessionIndexWake>) {
+    #[cfg(unix)]
+    if self.runtime_owner == crate::runtimes::RuntimeOwnership::Daemon && self.indexer_lock.is_some() {
+      tokio::select! {
+        _ = self.sessions.runtimes.observe_cli_history() => {}
+        _ = self.track_codex_sources(sender) => {}
+      }
+      return;
+    }
+    self.track_codex_sources(sender).await;
+  }
+
+  async fn track_codex_sources(&self, sender: mpsc::UnboundedSender<SessionIndexWake>) {
     let mut owners = self.sessions.runtimes.subscribe();
+    let mut observed = self.sessions.runtimes.observed_codex_changes();
     let mut sources = self.sessions.runtimes.codex_sources();
     loop {
       let revisions = sources
@@ -60,6 +73,10 @@ impl ViewerService {
         }
       }
       tokio::select! {
+        result = observed.changed() => {
+          if result.is_err() { return; }
+          sources = self.sessions.runtimes.codex_sources();
+        }
         result = owners.recv() => {
           if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return; }
           tokio::time::sleep(Duration::from_millis(100)).await;
@@ -67,7 +84,7 @@ impl ViewerService {
           sources = self.sessions.runtimes.codex_sources();
         }
         // The timeline receives every native wake directly. Coalesce the
-        // lower-priority SQLite activity work across all owned threads.
+        // lower-priority SQLite activity work across all native threads.
         _ = tokio::time::sleep(Duration::from_millis(350)), if !sources.is_empty() => {}
       }
     }

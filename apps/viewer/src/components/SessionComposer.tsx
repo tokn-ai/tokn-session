@@ -3,7 +3,7 @@ import { ImageAttachmentPreviews, ImageAttachmentPicker, imagePaste, imageDrop }
 import { ChevronIcon, RefreshIcon, SendIcon } from "./Icons";
 import { ComposerToolbar } from "./ComposerToolbar";
 import { useSessionInput } from "../lib/useSessionInput";
-import type { SessionSummary } from "../lib/types";
+import type { HistorySource, SessionSummary } from "../lib/types";
 import { providerLabel } from "../lib/state";
 import type { SessionModelController } from "../lib/useSessionModel";
 import { SessionModelPicker } from "./SessionModelPicker";
@@ -25,8 +25,9 @@ function ReadOnlyInput({ title, needs_attention, children }: { title: string; ne
   </div>;
 }
 
-export function SessionComposer({ session, on_accepted, input_refresh_key, model, control }: {
+export function SessionComposer({ session, on_accepted, input_refresh_key, model, control, history_source }: {
   session: SessionSummary | null;
+  history_source?: HistorySource | null;
   on_accepted?: (session_key: string) => void;
   input_refresh_key?: number;
   model?: SessionModelController;
@@ -90,7 +91,7 @@ export function SessionComposer({ session, on_accepted, input_refresh_key, model
     : input.notice ?? input.validation_notice ?? (control_failed ? (show_editor ? "Check the session connection to send your draft." : null)
       : control?.blocked ? null : input.checking ? "Checking message availability…" : input.availability?.message);
   const connection = control && <SessionControls control={control} input_busy={input.sending || input.delivery_uncertain}
-    running={session.is_running} />;
+    running={session.is_running} native_history={history_source === "native"} />;
   const foldConnection = read_only && !show_editor && !(control?.status?.is_running ?? session.is_running)
     && !control?.stopping && !control?.error && !control?.notice;
   const needs_attention = show_editor || control_failed || input.availability_error || !!input.notice || !!input.validation_notice;

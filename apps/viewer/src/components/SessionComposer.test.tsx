@@ -68,6 +68,25 @@ it("refreshes session control after the first accepted message", async () => {
   expect(submitSessionInput).toHaveBeenCalledTimes(1);
 });
 
+it("distinguishes passive Codex history from a control binding without losing a draft", async () => {
+  const session = { ...SESSION, is_running: true };
+  const bound = control("joined");
+  const peer = { ...bound, status: { ...bound.status!, connected: false, cancel_target: undefined } };
+  const view = render(<SessionComposer session={session} control={peer} history_source="storage" />);
+  await ready();
+  expect(screen.getByText("History")).toBeVisible();
+  draft("Keep this draft");
+  view.rerender(<SessionComposer session={session} control={peer} history_source="native" />);
+  expect(screen.getByText("Following")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(textbox()).toHaveValue("Keep this draft");
+  view.rerender(<SessionComposer session={session} control={bound} history_source="native" />);
+  expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+  expect(screen.queryByText("Following")).toBeNull();
+  expect(textbox()).toHaveValue("Keep this draft");
+  expect(submitSessionInput).not.toHaveBeenCalled();
+});
+
 it("folds the reason, retry and connection in one read-only control and keeps Stop visible during a run", async () => {
   vi.mocked(getSessionInputStatus).mockResolvedValue({ ...AVAILABLE, available: false, message: "Input unavailable." });
   const route = control("instance-one");

@@ -13,7 +13,7 @@ use tokn_session_codex::normalize::rpc::Turn;
 pub use tokn_session_codex::normalize::rpc::{ThreadHistoryContext, ThreadTurnsPage};
 use tokn_session_core::{NormalizedRecord, Provider};
 
-/// Read-only access to one already bound runtime instance. The blocking
+/// Read-only access to one verified native thread stream. The blocking
 /// methods run on the same workers as file reads and page seeks.
 pub trait Thread: Send + Sync {
   fn changes(&self) -> watch::Receiver<u64>;
