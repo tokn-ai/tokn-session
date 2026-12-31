@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps } from "react";
 import { createUuid } from "../lib/id";
 
-type HubPath = "/" | "/account" | "/admin";
+type HubPath = "/" | "/admin";
 export const HubNavigation = createContext<((path: HubPath) => void) | undefined>(undefined);
 
 /** Keep regular anchor behavior for new tabs and when rendered outside the Hub shell. */
@@ -17,9 +17,9 @@ export function HubPageLink({ href, onClick, ...props }: Omit<ComponentProps<"a"
 }
 
 function readPage() {
-  const { pathname, search } = window.location;
-  const page = pathname === "/account" ? "profile" : pathname === "/admin" ? "admin" : "machines";
-  return { page, search, entry: window.history.state?.tokn_machine_view as unknown };
+  const { pathname } = window.location;
+  const page = pathname === "/admin" ? "admin" : "machines";
+  return { page, entry: window.history.state?.tokn_machine_view as unknown };
 }
 
 export function useHubNavigation() {

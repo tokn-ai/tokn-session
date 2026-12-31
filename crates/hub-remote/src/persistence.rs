@@ -43,7 +43,7 @@ pub fn read_required<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
   read_optional(path)?.ok_or_else(|| format!("Required private state is missing: {}", path.display()))
 }
 
-pub(crate) fn nofollow(options: &mut OpenOptions) {
+fn nofollow(options: &mut OpenOptions) {
   #[cfg(unix)]
   {
     use std::os::unix::fs::OpenOptionsExt;
@@ -51,7 +51,7 @@ pub(crate) fn nofollow(options: &mut OpenOptions) {
   }
 }
 
-pub(crate) fn reject_symlink(path: &Path) -> Result<(), String> {
+fn reject_symlink(path: &Path) -> Result<(), String> {
   match fs::symlink_metadata(path) {
     Ok(metadata) if metadata.file_type().is_symlink() => Err("Private state cannot be a symlink".into()),
     Ok(_) => Ok(()),
@@ -60,7 +60,7 @@ pub(crate) fn reject_symlink(path: &Path) -> Result<(), String> {
   }
 }
 
-pub(crate) fn validate_private(file: &File) -> Result<(), String> {
+fn validate_private(file: &File) -> Result<(), String> {
   let metadata = file.metadata().map_err(|e| e.to_string())?;
   if !metadata.is_file() || metadata.len() > MAX_STATE {
     return Err("Private state must be a bounded regular file".into());

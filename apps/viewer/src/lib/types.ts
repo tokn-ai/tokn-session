@@ -76,26 +76,6 @@ export interface SavedHubHost {
   host_public_key: string;
   machine_address?: string;
   name?: string;
-  discovery_group?: DiscoveryGroup;
-}
-
-/** A group reference learned from an authenticated machine pairing. */
-export interface DiscoveryGroup {
-  namespace: string;
-  secret_digest: string;
-}
-
-/** Discovery candidates require their own machine pairing before use. */
-export interface DiscoveredMachine {
-  host_id: string;
-  name: string;
-  online: boolean;
-  machine_address?: string;
-}
-
-export interface DiscoveryResult extends DiscoveryGroup {
-  machines: DiscoveredMachine[];
-  retired?: boolean;
 }
 
 /** Advisory Hub connector presence; never a saved identity or authorization. */
@@ -111,14 +91,6 @@ export interface MachinePresence {
 
 export interface PresenceResult {
   machines: MachinePresence[];
-}
-
-/** Public Hub routing metadata. It deliberately contains no encryption key. */
-export interface ResolvedMachine {
-  host_id: string;
-  machine_address: string;
-  name: string;
-  online: boolean;
 }
 
 /** Availability of the viewer's local translation engine. */
@@ -1172,42 +1144,22 @@ export interface BackgroundServiceStatus {
 export interface LocalHostStatus {
   machine_address?: string | null;
   machine_name?: string | null;
-  account_username?: string | null;
-  login?: LocalHostLogin | null;
   background_services?: { api: BackgroundServiceStatus; connector: BackgroundServiceStatus };
   external_remove_supported?: boolean;
   external_stop_supported?: boolean;
-  phase: "stopped" | "external" | "background" | "unavailable" | "signing_in" | "registering" | "renaming" | "connecting" | "online" | "reconnecting" | "error";
+  phase: "stopped" | "external" | "background" | "unavailable" | "registering" | "connecting" | "online" | "reconnecting" | "error";
   hub_url: string;
   name: string;
   allow_control: boolean;
-  machine_reference: string | null;
   error: string | null;
 }
-export interface LocalHostLogin {
-  verification_url: string;
-  user_code: string;
-  expires_at: number;
-}
 export interface StartLocalHostRequest {
+  enrollment_code?: string;
   hub_url: string;
   name: string;
   machine_name?: string;
   allow_control: boolean;
 }
-export interface RenameLocalHostRequest {
-  machine_name: string;
-}
-export interface LocalHostPairing {
-  discovery_group?: DiscoveryGroup | null;
-  machine_reference: string;
-  qr_data_url: string;
-  setup_uri: string;
-  current_code: string;
-  host_time: number;
-  expires_at: number;
-}
-
 /** Read-only projection of normalized question details. */
 export interface QuestionDisplayOption {
   option_index: number;

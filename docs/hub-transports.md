@@ -7,19 +7,18 @@ keeps the encrypted Hub relay usable. A later direct failure returns new
 requests to that relay. Background negotiation retries after 30 seconds while
 the machine remains open; reopening starts a new attempt immediately.
 
-The Hub carries discovery, pairing/passkey ceremonies, and encrypted connection
-negotiation. SDP and configured ICE servers travel through the active
-authenticated relay connection. The host authorizes the device before allocating a peer.
-Established direct peers belong to the connector's lifetime and survive a Hub
-tunnel disconnect. The Hub still serves trusted browser code.
+The Hub manages host enrollment, device trust and the machine directory.
+SDP and configured ICE servers travel through the authenticated encrypted
+relay. The host authorizes the device before allocating a peer. Losing the
+Hub tunnel clears all device grants, including access over direct peers.
+Reconnecting obtains a fresh grant list.
 
 The selected WebRTC DataChannel is ordered and reliable. One Noise IK
 handshake authenticates it. Viewer requests and the live event stream then
 share it, using independent stream IDs, cancellation and response credits. A peer is bound
 to the device key that authenticated negotiation. Host pins, browser session
 expiry, per-request authorization, periodic revocation checks, route and control
-restrictions apply on both carriers. Pairing/authentication stays on the Hub
-carrier.
+restrictions apply on both carriers. The Hub remains responsible for device trust.
 
 Rust `hub-transport::RecordTransport` and the browser `RecordTransport` interface
 carry bounded ordered byte records. Relay and WebRTC adapters implement that
@@ -39,10 +38,6 @@ channel. In-flight requests keep their original carrier. Live
 event streams restart on a path change and use the existing viewer recovery
 events. Failed or uncertain commands are reported to the caller and **never
 automatically replayed** through another carrier.
-
-Host device authorization controls active direct access. Revoking a Hub
-registration removes discovery/relay routing; revoke the device on the host or
-stop its connector to end an established direct connection.
 
 ## ICE configuration
 
@@ -66,15 +61,15 @@ WebRTC manages its own ICE sockets, without a new public viewer HTTP listener.
 `hub-transport` tests negotiate real native peers and exchange bounded records.
 Host/native integration tests run an isolated Hub, connector, and synthetic API,
 cover large encrypted requests, control restrictions, device identity binding,
-revocation, remembered access, and continued direct reads after Hub shutdown.
+revocation, remembered access, and loss of direct access after Hub shutdown.
 Browser unit tests cover authenticated upgrades, unavailable ICE, cancellation,
 event recovery, and no replay of uncertain input.
 
 `cargo run -p tokn-session-hub --example webrtc_smoke` starts a temporary synthetic
 fixture on loopback ports 15578/15579 for browser interoperability checks. Its
-`/smoke/authorize` endpoint deliberately grants an ephemeral test key without
-pairing; it exists only in this example, uses disposable state, and never reads
-real sessions. The example allows the local Vite origin on port 1447.
+`/smoke/authorize` endpoint uses the fixture owner’s viewer invitation to
+authorize an ephemeral test key. It exists only in this example and uses
+disposable state. The example allows the local Vite origin on port 1447.
 
 To run the real browser smoke page, start the fixture, then:
 
@@ -84,6 +79,6 @@ pnpm --dir apps/viewer dev --port 1447
 ```
 
 Open `http://localhost:1447/tests/webrtc-smoke.html`. It verifies a fresh WASM
-Noise channel over real WebRTC, a 900 KB request, and another direct request after
-stopping Hub tunnels. All displayed content is synthetic. Stop both processes
-when finished; the fixture deletes its private temporary state on exit.
+Noise channel over real WebRTC, a 900 KB request, and denial of further direct reads
+after stopping Hub tunnels. All displayed content is synthetic. Stop both processes
+when finished. The fixture deletes its private temporary state on exit.

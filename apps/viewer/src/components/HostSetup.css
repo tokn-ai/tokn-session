@@ -31,28 +31,12 @@
 .host-summary > div { display: grid; gap: 4px; }
 .host-summary dt { color: var(--text-muted); }
 .host-summary dd { margin: 0; overflow-wrap: anywhere; }
-.host-login, .host-machine { display: grid; gap: 12px; border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-.host-login__code { font: 22px ui-monospace, monospace; letter-spacing: 2px; }
-.host-machine__heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.host-machine__heading > div { display: grid; gap: 5px; min-width: 0; }
-.host-machine__heading span { color: var(--text-muted); }
-.host-machine__heading strong { overflow-wrap: anywhere; font-weight: 550; }
 .host-form-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .host-dialog .hub-error, .host-quick [role="alert"] { color: var(--danger); }
 .host-background, .host-background > div { display: grid; gap: 12px; }
 .host-background { padding-top: 16px; border-top: 1px solid var(--border); }
 .host-background h3 { margin: 0; font-size: 14px; }
 .host-background [role="alert"] { color: var(--danger); }
-.host-pairing-section { border-top: 1px solid var(--border); padding-top: 16px; }
-.host-pairing { display: grid; gap: 12px; margin-top: 16px; min-width: 0; }
-.host-pairing label { display: grid; gap: 8px; }
-.host-pairing img { background: white; border-radius: 8px; max-width: 100%; height: auto; }
-.host-pairing code { overflow-wrap: anywhere; white-space: normal; }
-.host-current-code { display: grid; gap: 5px; }
-.host-current-code strong { font: 26px ui-monospace, monospace; letter-spacing: 4px; }
-.host-current-code span { color: var(--text-soft); }
-.host-pairing details summary { cursor: pointer; }
-.host-pairing details code { display: block; margin: 10px 0; }
 .host-quick { display: grid; gap: 10px; padding: 16px; margin: 20px 20px 0; border: 1px solid var(--border); border-radius: 10px; font-size: 12px; }
 .remote-connection__body .host-quick { margin: 0; }
 .host-quick__heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

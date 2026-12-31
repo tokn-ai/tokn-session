@@ -1,7 +1,6 @@
 /** Rust owns protocol validation and crypto; this module only loads its WASM adapter. */
 export interface DeviceIdentity {
   public_key(): string;
-  export_secret(): string;
   free(): void;
 }
 export interface NoiseChannel {
@@ -13,14 +12,6 @@ export interface NoiseChannel {
 export interface CryptoApi {
   DeviceIdentity: {
     generate(): DeviceIdentity;
-    from_secret(secret: string): DeviceIdentity;
-  };
-  ClientPairing: {
-    start(host_id: string, identity: DeviceIdentity, code: string, now_seconds: number): {
-      record(): Uint8Array;
-      free(): void;
-      confirm(record: Uint8Array): { record(): Uint8Array; finish(record: Uint8Array): string; free(): void };
-    };
   };
   NoiseInitiator: {
     start(identity: DeviceIdentity, host_public_key: string): {

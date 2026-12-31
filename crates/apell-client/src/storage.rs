@@ -1,18 +1,18 @@
 use crate::{connection, host};
 use futures_util::lock::Mutex;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use tokn_hub_client_core::{
-  address::ResolvedMachine,
-  discovery::{DISCOVERY_ADDRESSES_HEADER, DiscoveryGroup, DiscoveryResult, MAX_DISCOVERY_RESPONSE},
-  pairing::ClientPairing,
   presence::{MAX_PRESENCE_RESPONSE, PRESENCE_VERSIONS_HEADER, PresenceRequest, PresenceResult},
+  private::{Access, DeviceRequest, MAX_RESPONSE, NATIVE_PATH, NativeReply},
   protocol,
-  secure::{InnerMessage, NoiseIdentity, NoiseInitiator, decode_public_key},
+  secure::{NoiseIdentity, decode_noise_public_key, decode_public_key},
 };
 use url::Url;
+use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -20,14 +20,12 @@ use zeroize::Zeroizing;
 pub struct SavedHost {
   pub host_id: String,
   pub host_public_key: String,
-  pub machine_address: Option<String>,
-  pub name: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub discovery_group: Option<DiscoveryGroup>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  private_token: Option<String>,
   version: u8,
   identity: String,
   hosts: Vec<SavedHost>,
@@ -77,7 +75,7 @@ pub fn endpoint(hub: &Url, id: &str) -> Result<String, String> {
   Ok(url.into())
 }
 fn key(hub: &Url) -> String {
-  format!("hub-{:x}", Sha256::digest(hub.as_str().as_bytes()))
+  format!("viewer-{:x}", Sha256::digest(hub.as_str().as_bytes()))
 }
 pub async fn load(value: &str) -> Result<Rc<Store>, String> {
   let hub = canonical_hub(value)?;
@@ -101,6 +99,7 @@ pub async fn load(value: &str) -> Result<Rc<Store>, String> {
     Some(Value::Null) => {
       let identity = NoiseIdentity::from_secret(host::entropy().await?)?;
       let saved = Saved {
+        private_token: None,
         version: 1,
         identity: identity.export_secret(),
         hosts: Vec::new(),
@@ -122,7 +121,10 @@ pub async fn load(value: &str) -> Result<Rc<Store>, String> {
   Ok(store)
 }
 fn validate(saved: &Saved) -> Result<(), String> {
-  if saved.version != 1 || saved.hosts.len() > 16 {
+  if let Some(token) = &saved.private_token {
+    decode_public_key(token).map_err(|_| "Invalid saved private device credential")?;
+  }
+  if saved.version != 1 || saved.hosts.len() > tokn_hub_client_core::private::MAX_MACHINES {
     return Err("Saved device trust is invalid".into());
   }
   let mut ids = std::collections::BTreeSet::new();
@@ -130,16 +132,7 @@ fn validate(saved: &Saved) -> Result<(), String> {
     if !protocol::valid_host_uuid(&host.host_id) || !ids.insert(&host.host_id) {
       return Err("Saved machine identity is invalid".into());
     }
-    decode_public_key(&host.host_public_key)?;
-    if let Some(group) = &host.discovery_group {
-      group.validate()?;
-    }
-    if let Some(address) = &host.machine_address {
-      tokn_hub_client_core::address::parse_machine_address(address)?;
-    }
-    if let Some(name) = &host.name {
-      tokn_hub_client_core::address::validate_machine_name(name)?;
-    }
+    decode_noise_public_key(&host.host_public_key)?;
   }
   if saved.selected_host_id.as_ref().is_some_and(|id| !ids.contains(id)) {
     return Err("Saved selected machine is invalid".into());
@@ -166,153 +159,173 @@ impl Store {
   pub async fn select(&self, id: &str) -> Result<(), String> {
     let gate = GATE.with(Clone::clone);
     let _guard = gate.lock().await;
-    let mut saved = clone_saved(&self.saved.borrow());
+    let mut saved = self.saved.borrow().clone();
+    if saved.private_token.is_none() {
+      return Err("The Hub no longer trusts this viewer".into());
+    }
     saved.selected_host_id = Some(id.into());
     save(&self.hub, &saved).await?;
     *self.saved.borrow_mut() = saved;
     Ok(())
   }
-  async fn put(&self, host: SavedHost) -> Result<(), String> {
-    let gate = GATE.with(Clone::clone);
-    let _guard = gate.lock().await;
-    let mut saved = clone_saved(&self.saved.borrow());
-    if let Some(existing) = saved.hosts.iter_mut().find(|entry| entry.host_id == host.host_id) {
-      if existing.host_public_key != host.host_public_key {
-        return Err("Machine key differs from its remembered identity".into());
-      }
-      *existing = host;
-    } else {
-      saved.hosts.push(host);
-    }
-    save(&self.hub, &saved).await?;
-    *self.saved.borrow_mut() = saved;
-    Ok(())
-  }
+}
 
-  async fn remember_metadata(&self, machine: ResolvedMachine) -> Result<SavedHost, String> {
-    let gate = GATE.with(Clone::clone);
-    let _guard = gate.lock().await;
-    let mut saved = clone_saved(&self.saved.borrow());
-    let host = saved
-      .hosts
-      .iter_mut()
-      .find(|host| host.host_id == machine.host_id)
-      .ok_or("Pair this machine before saving its address")?;
-    host.machine_address = Some(machine.machine_address);
-    host.name = Some(machine.name);
-    let remembered = host.clone();
-    save(&self.hub, &saved).await?;
-    *self.saved.borrow_mut() = saved;
-    Ok(remembered)
-  }
+#[derive(Deserialize)]
+struct HttpHeader {
+  name: String,
+  value: String,
+}
 
-  async fn retire_discovery_group(&self, group: &DiscoveryGroup) -> Result<(), String> {
-    group.validate()?;
-    let gate = GATE.with(Clone::clone);
-    let _guard = gate.lock().await;
-    let mut saved = clone_saved(&self.saved.borrow());
-    let mut changed = false;
-    for host in &mut saved.hosts {
-      if host.discovery_group.as_ref() == Some(group) {
-        host.discovery_group = None;
-        changed = true;
-      }
-    }
-    if changed {
-      save(&self.hub, &saved).await?;
-      *self.saved.borrow_mut() = saved;
-    }
-    Ok(())
-  }
+#[derive(Deserialize)]
+struct HttpResponse {
+  status: u16,
+  headers: Vec<HttpHeader>,
+  body: Vec<u8>,
+}
 
-  pub async fn remember_discovery_group(
-    &self,
-    host_id: &str,
-    host_key: &str,
-    group: Option<DiscoveryGroup>,
-  ) -> Result<(), String> {
-    if let Some(group) = &group {
-      group.validate()?;
+impl HttpResponse {
+  fn json<T: DeserializeOwned>(&self, maximum: usize) -> Result<T, String> {
+    if self.status != 200 {
+      return Err(format!("Unexpected Hub response (HTTP {})", self.status));
     }
-    let gate = GATE.with(Clone::clone);
-    let _guard = gate.lock().await;
-    let mut saved = clone_saved(&self.saved.borrow());
-    let host = saved
-      .hosts
-      .iter_mut()
-      .find(|host| host.host_id == host_id)
-      .ok_or("Pair this machine before remembering its discovery group")?;
-    if host.host_public_key != host_key {
-      return Err("Machine key differs from its remembered identity".into());
+    let json_type = self.headers.iter().any(|header| {
+      header.name.eq_ignore_ascii_case("content-type")
+        && header
+          .value
+          .split(';')
+          .next()
+          .is_some_and(|mime| mime.trim() == "application/json")
+    });
+    if !json_type || self.body.len() > maximum {
+      return Err("Hub returned an unsupported or too large device response".into());
     }
-    if host.discovery_group == group {
-      return Ok(());
-    }
-    host.discovery_group = group;
-    save(&self.hub, &saved).await?;
-    *self.saved.borrow_mut() = saved;
-    Ok(())
+    serde_json::from_slice(&self.body).map_err(|_| "Hub returned an invalid device response".into())
   }
 }
-fn clone_saved(saved: &Saved) -> Saved {
-  Saved {
-    version: saved.version,
-    identity: saved.identity.clone(),
-    hosts: saved.hosts.clone(),
-    selected_host_id: saved.selected_host_id.clone(),
+
+impl Drop for HttpResponse {
+  fn drop(&mut self) {
+    self.body.zeroize();
   }
 }
+
+async fn post_device(hub: &Url, path: &str, body: &DeviceRequest, token: Option<&str>) -> Result<HttpResponse, String> {
+  let mut url = hub.clone();
+  url.set_path(path);
+  let mut headers = vec![
+    json!({"name":"Accept","value":"application/json"}),
+    json!({"name":"Content-Type","value":"application/json"}),
+  ];
+  if let Some(token) = token {
+    headers.push(json!({"name":"Authorization","value":format!("Bearer {token}")}));
+  }
+  let body = serde_json::to_vec(body).map_err(|_| "Could not encode the device request")?;
+  host::call(
+    "http.request",
+    json!({
+      "url":url.as_str(),"method":"POST","headers":headers,"body":body,"timeout_ms":10000
+    }),
+  )
+  .await
+  .map_err(|_| "Could not reach the Hub".into())
+}
+
+pub async fn private_access(params: Value) -> Result<Value, String> {
+  let store = load(host::string(&params, "hub_url")?).await?;
+  Ok(json!(refresh_access(&store, &params).await?))
+}
+
+pub async fn refresh_access(store: &Store, params: &Value) -> Result<Access, String> {
+  let input = DeviceRequest {
+    public_key: store.identity.public_key(),
+    code: params.get("code").and_then(Value::as_str).map(str::to_owned),
+    name: params.get("name").and_then(Value::as_str).map(str::to_owned),
+  };
+  let forget = params["forget"].as_bool().unwrap_or(false);
+  let previous = store.saved.borrow().private_token.clone().map(Zeroizing::new);
+  let token = previous.as_ref().map(|v| v.as_str());
+  let unpaired = Access { roster: None };
+  if token.is_none() {
+    if forget || input.code.is_none() {
+      return Ok(unpaired);
+    }
+  } else if input.code.is_some() {
+    return Err("This device already has a private Hub credential".into());
+  }
+  let path = if forget {
+    "/hub/v1/private/native/forget"
+  } else {
+    NATIVE_PATH
+  };
+  let response = post_device(&store.hub, path, &input, token).await?;
+  let reply = match response.status {
+    204 if forget => None,
+    401 if !forget => None,
+    403 => return Err("Invalid or expired code. Ask the Hub owner for a new code.".into()),
+    200 if !forget => Some(response.json::<NativeReply>(MAX_RESPONSE)?),
+    _ => return Err("Could not update private Hub access".into()),
+  };
+  let gate = GATE.with(Clone::clone);
+  let _guard = gate.lock().await;
+  let mut saved = store.saved.borrow().clone();
+  if saved.private_token.as_deref() != token {
+    return Err("Private device access changed. Refresh the Hub.".into());
+  }
+  let Some(reply) = reply else {
+    saved.private_token = None;
+    saved.selected_host_id = None;
+    save(&store.hub, &saved).await?;
+    store.saved.replace(saved);
+    drop(_guard);
+    connection::close_missing(store.hub.as_str(), None).await;
+    return Ok(unpaired);
+  };
+  reply.roster.validate()?;
+  if reply.token.is_some() != input.code.is_some() {
+    return Err("Unexpected Hub credential".into());
+  }
+  let mut changed = reply.token.is_some();
+  if saved
+    .selected_host_id
+    .as_ref()
+    .is_some_and(|id| !reply.roster.machines.iter().any(|m| &m.host_id == id))
+  {
+    saved.selected_host_id = None;
+    changed = true;
+  }
+  if reply.token.is_some() {
+    saved.private_token = reply.token;
+  }
+  for machine in &reply.roster.machines {
+    if let Some(pin) = saved.hosts.iter().find(|h| h.host_id == machine.host_id) {
+      if pin.host_public_key != machine.host_public_key {
+        return Err("Host identity changed. The saved key was preserved.".into());
+      }
+      continue;
+    }
+    saved.hosts.push(SavedHost {
+      host_id: machine.host_id.clone(),
+      host_public_key: machine.host_public_key.clone(),
+    });
+    changed = true;
+  }
+  if changed {
+    save(&store.hub, &saved).await?;
+    store.saved.replace(saved);
+  }
+
+  drop(_guard);
+  connection::close_missing(store.hub.as_str(), Some(&reply.roster)).await;
+  Ok(Access {
+    roster: Some(reply.roster),
+  })
+}
+
 pub async fn status(hub: &str) -> Result<Value, String> {
   let store = load(hub).await?;
   Ok(
     json!({"hub_url":store.hub.origin().ascii_serialization(),"device_public_key":store.identity.public_key(),"hosts":store.hosts(),"selected_host_id":store.selected()}),
   )
-}
-pub async fn resolve(hub: &str, address: &str) -> Result<Value, String> {
-  let (user, machine) = tokn_hub_client_core::address::parse_machine_address(address)?;
-  let mut endpoint = canonical_hub(hub)?;
-  endpoint.set_path(&format!("/hub/v1/resolve/{user}/{machine}"));
-  let response: Value = host::call("http.request", json!({"url":endpoint.as_str(),"timeout_ms":10000})).await?;
-  let bytes = directory_body(response, 4096)?;
-  let machine: ResolvedMachine = serde_json::from_slice(&bytes).map_err(|_| "Invalid Hub directory metadata")?;
-  machine.validate_for(address)?;
-  serde_json::to_value(machine).map_err(|_| "Invalid Hub metadata".into())
-}
-pub async fn discover(params: Value) -> Result<Value, String> {
-  let store = load(host::string(&params, "hub_url")?).await?;
-  let group = DiscoveryGroup {
-    namespace: host::string(&params, "namespace")?.into(),
-    secret_digest: host::string(&params, "secret_digest")?.into(),
-  };
-  group.validate()?;
-  if !store
-    .hosts()
-    .iter()
-    .any(|host| host.discovery_group.as_ref() == Some(&group))
-  {
-    return Err("Pair a machine in this discovery group first".into());
-  }
-  let mut endpoint = store.hub.clone();
-  endpoint.set_path(&format!(
-    "/hub/v1/discovery/{}/{}",
-    group.namespace, group.secret_digest
-  ));
-  let response: Value = host::call(
-    "http.request",
-    json!({
-      "url": endpoint.as_str(),
-      "timeout_ms": 10000,
-      "headers": [{"name": DISCOVERY_ADDRESSES_HEADER, "value": "1"}],
-    }),
-  )
-  .await?;
-  let bytes = directory_body(response, MAX_DISCOVERY_RESPONSE)?;
-  let result: DiscoveryResult = serde_json::from_slice(&bytes).map_err(|_| "Invalid Hub discovery metadata")?;
-  result.validate_for(&group)?;
-  if result.retired {
-    store.retire_discovery_group(&group).await?;
-  }
-  serde_json::to_value(result).map_err(|_| "Invalid Hub discovery metadata".into())
 }
 
 pub async fn presence(params: Value) -> Result<Value, String> {
@@ -363,107 +376,6 @@ fn directory_body(mut response: Value, maximum: usize) -> Result<Vec<u8>, String
   }
   serde_json::from_value(body.take()).map_err(|_| "Invalid Hub directory response".into())
 }
-pub async fn remember(params: Value) -> Result<Value, String> {
-  let store = load(host::string(&params, "hub_url")?).await?;
-  let address = host::string(&params, "machine_address")?;
-  let id = host::string(&params, "host_id")?;
-  let resolved: ResolvedMachine =
-    serde_json::from_value(resolve(store.hub.as_str(), address).await?).map_err(|_| "Invalid resolved machine")?;
-  if resolved.host_id != id {
-    return Err("Machine address now identifies another machine".into());
-  }
-  let pinned = store
-    .hosts()
-    .into_iter()
-    .find(|host| host.host_id == id)
-    .ok_or("Pair this machine before saving its address")?;
-  if pinned
-    .machine_address
-    .as_deref()
-    .is_some_and(|previous| previous != address)
-  {
-    let socket = host::Socket::open(&endpoint(&store.hub, id)?).await?;
-    let verified = async {
-      let mut initiator =
-        NoiseInitiator::new_with_entropy(&store.identity, &pinned.host_public_key, host::entropy().await?)?;
-      socket.send(initiator.start()?).await?;
-      let mut channel = initiator.finish(&socket.receive().await?)?;
-      socket
-        .send(channel.encrypt(&InnerMessage::DiscoveryRequest {})?)
-        .await?;
-      match channel.decrypt(&socket.receive().await?)? {
-        InnerMessage::DiscoveryResponse { group } => {
-          if let Some(group) = group {
-            group.validate()?;
-          }
-          Ok::<_, String>(())
-        }
-        InnerMessage::Error { message } => Err(message),
-        _ => Err("Machine returned invalid discovery metadata".into()),
-      }
-    }
-    .await;
-    socket.close().await;
-    verified?;
-  }
-  Ok(json!(store.remember_metadata(resolved).await?))
-}
-pub async fn pair(params: Value) -> Result<Value, String> {
-  let store = load(host::string(&params, "hub_url")?).await?;
-  let id = host::string(&params, "host_id")?;
-  if store.hosts().iter().any(|host| host.host_id == id) {
-    return Err("This machine is already paired".into());
-  }
-  let code = Zeroizing::new(host::string(&params, "code")?.to_owned());
-  let socket = host::Socket::open(&endpoint(&store.hub, id)?).await?;
-  let (pairing, first) =
-    ClientPairing::start_with_entropy(id, &store.identity, &code, host::unix_time()?, host::entropy().await?)?;
-  socket.send(first).await?;
-  let (pairing, confirmation) = pairing.confirm(&socket.receive().await?)?;
-  socket.send(confirmation).await?;
-  let verified = pairing.finish(&socket.receive().await?)?;
-  socket.close().await;
-  if params
-    .get("expected_host_public_key")
-    .and_then(Value::as_str)
-    .is_some_and(|key| key != verified.host_public_key)
-  {
-    return Err("Paired machine key differs from the trusted reference".into());
-  }
-  let mut host = SavedHost {
-    host_id: verified.host_id,
-    host_public_key: verified.host_public_key,
-    machine_address: None,
-    name: None,
-    discovery_group: verified.discovery_group,
-  };
-  if let Some(address) = params.get("machine_address").and_then(Value::as_str) {
-    let resolved: ResolvedMachine =
-      serde_json::from_value(resolve(store.hub.as_str(), address).await?).map_err(|_| "Invalid machine address")?;
-    if resolved.host_id != host.host_id {
-      return Err("Machine address changed during pairing".into());
-    }
-    host.machine_address = Some(resolved.machine_address);
-    host.name = Some(resolved.name);
-  }
-  store.put(host.clone()).await?;
-  Ok(json!(host))
-}
-pub async fn forget(params: Value) -> Result<Value, String> {
-  let store = load(host::string(&params, "hub_url")?).await?;
-  let id = host::string(&params, "host_id")?;
-  connection::close_host(store.hub.as_str(), id).await;
-  let gate = GATE.with(Clone::clone);
-  let _guard = gate.lock().await;
-  let mut saved = clone_saved(&store.saved.borrow());
-  saved.hosts.retain(|host| host.host_id != id);
-  if saved.selected_host_id.as_deref() == Some(id) {
-    saved.selected_host_id = None;
-  }
-  save(&store.hub, &saved).await?;
-  *store.saved.borrow_mut() = saved;
-  Ok(Value::Null)
-}
 
 #[cfg(test)]
 mod tests {
@@ -500,32 +412,6 @@ mod tests {
     ] {
       assert!(canonical_hub(value).is_err());
     }
-  }
-
-  #[test]
-  fn discovery_metadata_is_optional_for_saved_hosts_but_always_validated() {
-    let identity = NoiseIdentity::from_secret([3; 32]).unwrap();
-    let mut saved: Saved = serde_json::from_value(json!({
-      "version":1,
-      "identity":identity.export_secret(),
-      "hosts":[{
-        "host_id":"11111111-2222-4333-8444-555555555555",
-        "host_public_key":identity.public_key(),
-        "machine_address":null,
-        "name":null,
-      }],
-      "selected_host_id":null,
-    }))
-    .unwrap();
-    validate(&saved).unwrap();
-    assert!(saved.hosts[0].discovery_group.is_none());
-    saved.hosts[0].discovery_group = Some(DiscoveryGroup {
-      namespace: "personal".into(),
-      secret_digest: protocol::encode(&[1; 32]),
-    });
-    validate(&saved).unwrap();
-    saved.hosts[0].discovery_group.as_mut().unwrap().namespace = "Personal".into();
-    assert!(validate(&saved).is_err());
   }
 
   #[test]

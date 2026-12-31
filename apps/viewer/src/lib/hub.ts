@@ -104,13 +104,13 @@ export class HubClient {
   constructor(
     private token = "",
     readonly endpoint = window.location.origin,
-    private readonly browser_account?: { user_id?: string },
   ) {}
   get signal(): AbortSignal { return this.lifetime.signal; }
   get access_token(): string { return this.token; }
 
   async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
     if (this.signal.aborted) throw new Error("Hub disconnected");
+    const same_origin = path.startsWith("private/browser") || path.startsWith("private/passkey/") || path === "private/owner-browser";
     const controller = new AbortController();
     const abort = () => controller.abort();
     this.signal.addEventListener("abort", abort, { once: true });
@@ -122,13 +122,12 @@ export class HubClient {
           Accept: "application/json",
           ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-          ...(this.browser_account?.user_id ? { "X-Tokn-Account-Id": this.browser_account.user_id } : {}),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
-        credentials: this.browser_account ? "same-origin" : "omit",
-        // Keep the Origin header on account writes even when the document uses no-referrer.
-        ...(this.browser_account ? { mode: "same-origin", referrerPolicy: "strict-origin" } : {}),
+        credentials: same_origin ? "same-origin" : "omit",
+        // Keep Origin on cookie-bound writes even when the document uses no-referrer.
+        ...(same_origin ? { mode: "same-origin", referrerPolicy: "strict-origin" } : {}),
         redirect: "error",
       });
       if (!response.ok) {
@@ -144,21 +143,31 @@ export class HubClient {
     }
   }
 
-  async authenticate(register: boolean, bootstrap_token?: string): Promise<HubClient> {
+  private async passkey(path: "auth/register" | "auth/login" | "private/passkey", bootstrap_token?: string) {
     if (!window.PublicKeyCredential || !navigator.credentials) {
       throw new Error("Passkeys require a supported browser and HTTPS (or localhost).");
     }
-    const flow = register ? "register" : "login";
-    const start = await this.request<Ceremony<CreationOptions | RequestOptions>>(`auth/${flow}/start`, "POST", { bootstrap_token });
-    const credential = register
+    const start = await this.request<Ceremony<CreationOptions | RequestOptions>>(`${path}/start`, "POST", { bootstrap_token });
+    const credential = path === "auth/register"
       ? await navigator.credentials.create({ publicKey: creationOptions(start.options.publicKey as CreationOptions), signal: this.signal })
       : await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey as RequestOptions), signal: this.signal });
     if (!credential) throw new Error("No passkey was selected. Try again.");
-    const session = await this.request<{ access_token: string }>(`auth/${flow}/finish`, "POST", {
+    return {
       ceremony_id: start.ceremony_id,
       credential: credentialJson(credential as PublicKeyCredential),
-    });
+    };
+  }
+
+  async authenticate(register: boolean, bootstrap_token?: string): Promise<HubClient> {
+    const path = register ? "auth/register" : "auth/login";
+    const proof = await this.passkey(path, bootstrap_token);
+    const session = await this.request<{ access_token: string }>(`${path}/finish`, "POST", proof);
     return new HubClient(session.access_token, this.endpoint);
+  }
+
+  async signInToMachines(): Promise<void> {
+    const proof = await this.passkey("private/passkey");
+    await this.request("private/passkey/finish", "POST", proof);
   }
 
   close() {

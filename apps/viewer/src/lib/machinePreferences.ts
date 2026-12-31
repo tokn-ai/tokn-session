@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { parseMachineTarget } from "./hubAddress";
+import { isHostId } from "./hubAddress";
 import { canonicalHubUrl } from "./hubDeviceStore";
 import { NativePreferenceStore } from "./nativePreferenceStore";
 import { validSshAlias, validWslDistribution } from "./machineViewer";
@@ -35,8 +35,7 @@ function parseSelection(value: unknown): MachineSelection | null {
   if (selection.kind !== "hub" || typeof selection.hub_url !== "string" || selection.hub_url.length > 4096 || typeof selection.host_id !== "string") {
     throw new Error("Invalid saved machine selection");
   }
-  const target = parseMachineTarget(selection.host_id);
-  if (target.host_id !== selection.host_id || target.host_public_key !== undefined) throw new Error("Invalid saved machine ID");
+  if (!isHostId(selection.host_id)) throw new Error("Invalid saved machine ID");
   return { kind: "hub", hub_url: canonicalHubUrl(selection.hub_url), host_id: selection.host_id };
 }
 

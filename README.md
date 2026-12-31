@@ -134,9 +134,9 @@ implementation status.
 
 ## Remote hosts through a Hub
 
-`tokn-session-hub` connects your hosts through one endpoint. Desktop **Start
-hosting** and CLI `connect` open browser account approval when needed, register
-the machine automatically, and go online. Hosts verify
-authenticator codes locally to pair your devices. The client remembers trusted
-keys and reconnects with end-to-end encryption. See
-[host onboarding](docs/hub-pairing.md) and [Hub administration](docs/hub.md).
+Run `tokn-session-hub serve` to [set up a Hub](docs/hub.md#set-up-the-hub).
+Enroll each [host](docs/hub-enrollment.md) once. Use the owner passkey or
+a single-use viewer code to open all your machines from a trusted device.
+Run `tokn-session hub qr` to [open the Hub on a phone](docs/hub.md#open-the-hub-on-a-phone).
+The Hub, connector and installed client share the default directory
+`~/.tokn/sessions/hub/`. Viewer traffic is [encrypted](docs/hub-e2ee.md).

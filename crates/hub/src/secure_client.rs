@@ -1,10 +1,7 @@
 //! Independently installed E2EE endpoint serving the viewer only on loopback.
 //!
-//! The Hub never supplies executable code or a trusted public key to this client.
-use crate::{
-  protocol,
-  secure::{MAX_RECORD, MAX_REQUEST_BODY},
-};
+//! The installed UI receives machine pins from the authenticated Hub roster.
+use crate::{protocol, secure::MAX_REQUEST_BODY};
 use axum::{
   Json,
   body::{Body, Bytes},
@@ -13,7 +10,6 @@ use axum::{
   middleware::Next,
   response::{IntoResponse, Response},
 };
-use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::{
   net::{IpAddr, SocketAddr},
@@ -21,16 +17,11 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
-use tokio_tungstenite::{
-  MaybeTlsStream, WebSocketStream, connect_async_with_config,
-  tungstenite::{Message, protocol::WebSocketConfig},
-};
+use tokio::{sync::Semaphore, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tokn_hub_remote::PinnedRelay;
 use url::{Host, Url};
 
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -52,13 +43,13 @@ impl LocalBoundary {
 }
 
 #[derive(Clone)]
-pub(crate) struct PairedRequest {
+pub(crate) struct ConnectionRequest {
   pub relay: Arc<PinnedRelay>,
   pub requests: Arc<Semaphore>,
   pub shutdown: CancellationToken,
 }
 
-pub(crate) async fn proxy_paired(target: PairedRequest, request: Request) -> Response {
+pub(crate) async fn proxy_connection(target: ConnectionRequest, request: Request) -> Response {
   proxy(State(target), request).await
 }
 
@@ -121,7 +112,7 @@ pub(crate) async fn protect_origin(State(state): State<LocalBoundary>, request: 
   if headers.contains_key(header::ORIGIN) && single(header::ORIGIN) != Some(state.origin.as_str()) {
     return error(StatusCode::FORBIDDEN, "Cross-origin access is not permitted");
   }
-  if request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/paired/") {
+  if request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/connections/") {
     let expected = format!("Bearer {}", state.token);
     let supplied = single(header::AUTHORIZATION).unwrap_or_default();
     if !bool::from(expected.as_bytes().ct_eq(supplied.as_bytes())) {
@@ -148,7 +139,7 @@ pub(crate) async fn protect_origin(State(state): State<LocalBoundary>, request: 
   response
 }
 
-async fn proxy(State(state): State<PairedRequest>, request: Request) -> Response {
+async fn proxy(State(state): State<ConnectionRequest>, request: Request) -> Response {
   let method = request.method().as_str().to_owned();
   let path = request
     .uri()
@@ -156,7 +147,7 @@ async fn proxy(State(state): State<PairedRequest>, request: Request) -> Response
     .map(|path| path.as_str())
     .unwrap_or_default()
     .to_owned();
-  // The paired host enforces its explicit control and runtime permissions.
+  // The enrolled host enforces its explicit control and runtime permissions.
   if !protocol::allowed_route(&method, &path, true) && !protocol::runtime_management_route(&method, &path) {
     return error(StatusCode::FORBIDDEN, "This viewer route is unavailable");
   }
@@ -221,46 +212,6 @@ async fn proxy(State(state): State<PairedRequest>, request: Request) -> Response
   response
 }
 
-pub(crate) async fn connect_endpoint(endpoint: &Url) -> Result<Socket, String> {
-  let ws_config = WebSocketConfig::default()
-    .max_message_size(Some(MAX_RECORD))
-    .max_frame_size(Some(MAX_RECORD));
-  let (socket, _) = tokio::time::timeout(
-    Duration::from_secs(15),
-    connect_async_with_config(endpoint.as_str(), Some(ws_config), false),
-  )
-  .await
-  .map_err(|_| "Hub connection timed out; check the Hub address and host connection")?
-  .map_err(|_| "Could not reach this host through the Hub; check its UUID and that its connector is online")?;
-  Ok(socket)
-}
-
-pub(crate) async fn send_record(socket: &mut Socket, record: Vec<u8>) -> Result<(), String> {
-  tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Binary(record.into())))
-    .await
-    .map_err(|_| "Encrypted connection write timed out; request delivery may be uncertain")?
-    .map_err(|_| "Encrypted connection closed; request delivery may be uncertain".into())
-}
-
-pub(crate) async fn receive_record(socket: &mut Socket, deadline: Instant) -> Result<Vec<u8>, String> {
-  // Relay-controlled Ping/Pong frames never extend the authenticated data deadline.
-  tokio::time::timeout_at(deadline, async {
-    loop {
-      match socket.next().await {
-        Some(Ok(Message::Binary(bytes))) if bytes.len() <= MAX_RECORD => return Ok(bytes.to_vec()),
-        Some(Ok(Message::Ping(bytes))) => socket
-          .send(Message::Pong(bytes))
-          .await
-          .map_err(|_| "Relay disconnected")?,
-        Some(Ok(Message::Pong(_))) => {}
-        _ => return Err("Encrypted connection ended unexpectedly".into()),
-      }
-    }
-  })
-  .await
-  .map_err(|_| "Encrypted host response timed out; requests are not retried")?
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -278,9 +229,9 @@ mod tests {
   use std::path::PathBuf;
   use tower::ServiceExt;
 
-  fn state(host: &NoiseIdentity, endpoint: Url, identity: Arc<NoiseIdentity>) -> PairedRequest {
+  fn state(host: &NoiseIdentity, endpoint: Url, identity: Arc<NoiseIdentity>) -> ConnectionRequest {
     let shutdown = CancellationToken::new();
-    PairedRequest {
+    ConnectionRequest {
       relay: Arc::new(PinnedRelay::new(
         endpoint,
         identity,
@@ -292,7 +243,7 @@ mod tests {
     }
   }
 
-  fn router(state: PairedRequest, boundary: LocalBoundary, web_root: PathBuf) -> Result<Router, String> {
+  fn router(state: ConnectionRequest, boundary: LocalBoundary, web_root: PathBuf) -> Result<Router, String> {
     let app = Router::new()
       .route("/api/v1/{command}", any(proxy))
       .with_state(state)

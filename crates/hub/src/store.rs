@@ -13,16 +13,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use webauthn_rs::prelude::{AuthenticationResult, Passkey};
 
-mod account_machines;
-mod namespaces;
-pub(crate) use account_machines::{
-  ACCOUNT_REQUIRED, ADDRESS_TAKEN, AccountMachineClaim, HOST_CLAIMED, MACHINE_NOT_OWNED, STALE_MACHINE_ADDRESS,
+mod private;
+pub(crate) use private::{
+  ALREADY_PAIRED, BROWSER_SECONDS, DEVICE_DENIED, ENROLL_REQUIRED, INVALID_INVITE, PrivateInvitation, PrivateKind,
+  PrivateRegistration,
 };
-pub use namespaces::{HostCatalogEntry, MachineRecord, NamespaceError};
 
 const MAX_PASSKEYS: u32 = 32;
-const MAX_REGISTERED_HOSTS: u32 = 64;
-const MAX_REGISTRATION_LEDGER: u32 = MAX_REGISTERED_HOSTS + 1024;
+const MAX_REGISTERED_HOSTS: u32 = tokn_hub_client_core::private::MAX_MACHINES as u32;
+const MAX_REGISTRATION_LEDGER: u32 = tokn_hub_client_core::private::MAX_MACHINE_PINS as u32;
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(60);
 const NEW_REGISTRATIONS_PER_WINDOW: u32 = 8;
 
@@ -41,9 +40,12 @@ pub struct Store {
   registrations: Arc<Mutex<RegistrationBudget>>,
 }
 
-enum HostRegistration<'a> {
-  Reconnect,
-  Claim { user_id: &'a str, machine_name: &'a str },
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCatalogEntry {
+  pub host_id: String,
+  pub name: String,
+  pub access: String,
+  pub machine_address: String,
 }
 
 struct RegistrationBudget {
@@ -70,15 +72,38 @@ impl Store {
   pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
     let path = path.as_ref();
     prepare_private_file(path)?;
-    let connection = Connection::open(path).map_err(database_error)?;
+    let mut connection = Connection::open(path).map_err(database_error)?;
     connection
       .busy_timeout(Duration::from_secs(5))
       .map_err(database_error)?;
     connection
-      .execute_batch(
-        "PRAGMA journal_mode = DELETE;
-         PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS metadata (
+      .execute_batch("PRAGMA foreign_keys = ON;")
+      .map_err(database_error)?;
+    let tx = connection
+      .transaction_with_behavior(TransactionBehavior::Immediate)
+      .map_err(database_error)?;
+    // A previous shared installation has no owner-scoped enrollment boundary.
+    // Never initialize over it, even when the account directory happens to be empty.
+    let empty: bool = tx
+      .query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+        [],
+        |row| row.get(0),
+      )
+      .map_err(database_error)?;
+    if !empty
+      && !tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM metadata WHERE key='private_hub' AND value='1')",
+          [],
+          |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    {
+      return Err("Unrecognized or retired shared Hub database. Start with a fresh state path.".into());
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS metadata (
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
          );
@@ -97,29 +122,25 @@ impl Store {
            public_key TEXT NOT NULL UNIQUE,
            revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))
          );
-         CREATE TABLE IF NOT EXISTS hub_accounts (
-           user_id TEXT PRIMARY KEY,
-           username TEXT NOT NULL UNIQUE,
-           email TEXT NOT NULL UNIQUE
-         );
-         CREATE TABLE IF NOT EXISTS account_discovery (
-           user_id TEXT PRIMARY KEY REFERENCES hub_accounts(user_id),
-           secret_digest TEXT NOT NULL UNIQUE
-         );
-         CREATE TABLE IF NOT EXISTS account_machines (
-           host_id TEXT PRIMARY KEY REFERENCES encrypted_hosts(host_id),
-           user_id TEXT NOT NULL REFERENCES hub_accounts(user_id),
-           machine_name TEXT NOT NULL,
-           UNIQUE(user_id, machine_name)
-         );",
-      )
-      .map_err(database_error)?;
-    connection
-      .execute(
-        "INSERT OR IGNORE INTO metadata (key, value) VALUES ('owner_id', ?1)",
-        [Uuid::new_v4().to_string()],
-      )
-      .map_err(database_error)?;
+         CREATE TABLE IF NOT EXISTS private_machines(
+          host_id TEXT PRIMARY KEY REFERENCES encrypted_hosts(host_id),
+          machine_name TEXT UNIQUE NOT NULL, noise_key TEXT UNIQUE NOT NULL);
+         CREATE TABLE IF NOT EXISTS private_invitations(
+          digest BLOB PRIMARY KEY, purpose TEXT NOT NULL CHECK(purpose IN ('host','viewer')), expires_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS private_devices(
+          device_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('browser','native')),
+          token_hash BLOB NOT NULL UNIQUE, native_key TEXT UNIQUE, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS private_grants(
+          public_key TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES private_devices(device_id) ON DELETE CASCADE,
+          expires_at INTEGER NOT NULL);
+         INSERT OR IGNORE INTO metadata(key,value) VALUES('private_hub','1');"
+      ).map_err(database_error)?;
+    tx.execute(
+      "INSERT OR IGNORE INTO metadata (key, value) VALUES ('owner_id', ?1)",
+      [Uuid::new_v4().to_string()],
+    )
+    .map_err(database_error)?;
+    tx.commit().map_err(database_error)?;
     Ok(Self {
       connection: Arc::new(Mutex::new(connection)),
       registrations: Arc::new(Mutex::new(RegistrationBudget {
@@ -127,6 +148,36 @@ impl Store {
         used: 0,
       })),
     })
+  }
+
+  /// Remember only the validated browser origin. A phone QR must never include
+  /// the owner setup fragment, a device token or a local connector override.
+  pub fn save_public_url(&self, value: &str) -> Result<(), String> {
+    let origin = crate::auth::validate_public_url(value)?;
+    self
+      .connection()?
+      .execute(
+        "INSERT OR REPLACE INTO metadata(key,value) VALUES ('public_url',?1)",
+        [origin.as_str()],
+      )
+      .map_err(database_error)?;
+    Ok(())
+  }
+
+  /// QR lookup is read-only, including when no Hub has ever run here.
+  pub fn saved_public_url(path: &Path) -> Result<Option<String>, String> {
+    use rusqlite::OpenFlags;
+    match fs::symlink_metadata(path) {
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+      Ok(meta) if meta.is_file() => {}
+      _ => return Err("Expected a regular Hub database file".into()),
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+      .map_err(database_error)?;
+    conn.query_row(
+      "SELECT value FROM metadata WHERE key='public_url' AND EXISTS (SELECT 1 FROM metadata WHERE key='private_hub' AND value='1')",
+      [],|row| row.get(0)
+    ).optional().map_err(database_error)
   }
 
   pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
@@ -158,7 +209,7 @@ impl Store {
     read_passkeys(&connection)
   }
 
-  /// The empty-account condition is checked inside the write transaction, so two
+  /// The first-owner condition is checked inside the write transaction, so two
   /// simultaneous first registrations cannot both claim this installation.
   pub(crate) fn register_passkey(&self, passkey: &Passkey, first: bool) -> Result<(), String> {
     let credential_id = URL_SAFE_NO_PAD.encode(passkey.cred_id());
@@ -222,8 +273,7 @@ impl Store {
       .prepare(
         "SELECT h.host_id, h.name, h.public_key, h.access FROM hosts h
          JOIN encrypted_hosts e ON e.host_id = h.host_id AND e.public_key = h.public_key
-         JOIN account_machines m ON m.host_id = h.host_id
-         JOIN hub_accounts a ON a.user_id = m.user_id
+         JOIN private_machines m ON m.host_id = h.host_id
          WHERE e.revoked = 0 ORDER BY h.name, h.host_id",
       )
       .map_err(database_error)?;
@@ -234,22 +284,6 @@ impl Store {
       .map_err(database_error)
   }
 
-  pub fn host(&self, host_id: &str) -> Result<Option<HostRecord>, String> {
-    self
-      .connection()?
-      .query_row(
-        "SELECT h.host_id, h.name, h.public_key, h.access FROM hosts h
-         JOIN encrypted_hosts e ON e.host_id = h.host_id AND e.public_key = h.public_key
-         JOIN account_machines m ON m.host_id = h.host_id
-         JOIN hub_accounts a ON a.user_id = m.user_id
-         WHERE h.host_id = ?1 AND e.revoked = 0",
-        [host_id],
-        host_from_row,
-      )
-      .optional()
-      .map_err(database_error)
-  }
-
   pub fn remove_host(&self, host_id: &str) -> Result<(), String> {
     let mut connection = self.connection()?;
     let transaction = connection
@@ -257,6 +291,9 @@ impl Store {
       .map_err(database_error)?;
     transaction
       .execute("UPDATE encrypted_hosts SET revoked = 1 WHERE host_id = ?1", [host_id])
+      .map_err(database_error)?;
+    transaction
+      .execute("DELETE FROM private_machines WHERE host_id=?1", [host_id])
       .map_err(database_error)?;
     transaction
       .execute("DELETE FROM hosts WHERE host_id = ?1", [host_id])
@@ -286,43 +323,30 @@ impl Store {
   }
 
   #[cfg(test)]
-  pub(crate) fn claim_fixture_host(&self, host: HostRecord) -> AccountMachineClaim {
+  pub(crate) fn enroll_fixture_host(&self, host: HostRecord) -> Result<(), String> {
     let machine_name = host.host_id.clone();
-    self
-      .claim_account_host(host, fixture_account(self), &machine_name)
-      .unwrap()
+    let noise_key = crate::secure::NoiseIdentity::generate()?.public_key();
+    let (code, _) = self.create_invitation(PrivateInvitation::Host, 100)?;
+    self.enroll_private_host(
+      host,
+      PrivateRegistration {
+        machine_name: &machine_name,
+        noise_key: &noise_key,
+        code: &code,
+        now: 100,
+      },
+    )
   }
 
-  pub(crate) fn register_tunnel_host(
-    &self,
-    host: HostRecord,
-    discovery_group: Option<&tokn_hub_client_core::discovery::DiscoveryGroup>,
-  ) -> Result<HostRecord, String> {
-    if let Some(group) = discovery_group {
-      group.validate()?;
-    }
-    self
-      .register_host_inner(host, HostRegistration::Reconnect)
-      .map(|(host, _)| host)
-  }
-
-  pub(crate) fn claim_account_host(
-    &self,
-    host: HostRecord,
-    user_id: &str,
-    machine_name: &str,
-  ) -> Result<AccountMachineClaim, String> {
-    self
-      .register_host_inner(host, HostRegistration::Claim { user_id, machine_name })?
-      .1
-      .ok_or_else(|| "Missing account machine assignment".into())
+  pub(crate) fn register_tunnel_host(&self, host: HostRecord) -> Result<HostRecord, String> {
+    self.register_host_inner(host, None)
   }
 
   fn register_host_inner(
     &self,
     host: HostRecord,
-    admission: HostRegistration<'_>,
-  ) -> Result<(HostRecord, Option<AccountMachineClaim>), String> {
+    enrollment: Option<PrivateRegistration<'_>>,
+  ) -> Result<HostRecord, String> {
     if !crate::protocol::valid_host_uuid(&host.host_id)
       || host.name.trim().is_empty()
       || host.name.len() > 128
@@ -349,16 +373,14 @@ impl Store {
         return Err("Host UUID registration is revoked or belongs to a different identity".into());
       }
     }
-    let claimed = registration.is_some() && account_machines::is_owned(&transaction, &host.host_id)?;
-    if !claimed && matches!(admission, HostRegistration::Reconnect) {
-      return Err(ACCOUNT_REQUIRED.into());
-    }
-    if !claimed {
+    let enrolled = registration.is_some() && private::is_enrolled(&transaction, &host.host_id)?;
+    if !enrolled {
+      if enrollment.is_none() {
+        return Err(ENROLL_REQUIRED.into());
+      }
       let active: u32 = transaction
         .query_row(
-          "SELECT COUNT(*) FROM account_machines m
-           JOIN encrypted_hosts e ON e.host_id = m.host_id
-           WHERE e.revoked = 0",
+          "SELECT COUNT(*) FROM private_machines m JOIN encrypted_hosts e ON e.host_id=m.host_id WHERE e.revoked=0",
           [],
           |row| row.get(0),
         )
@@ -379,14 +401,12 @@ impl Store {
       if registration.is_none() || existing.public_key != host.public_key {
         return Err("Host UUID is registered to a different identity".into());
       }
-      if !matches!(admission, HostRegistration::Claim { .. }) {
-        transaction
-          .execute(
-            "UPDATE hosts SET name = ?2, access = ?3 WHERE host_id = ?1",
-            params![host.host_id, host.name, host.access],
-          )
-          .map_err(database_error)?;
-      }
+      transaction
+        .execute(
+          "UPDATE hosts SET name = ?2, access = ?3 WHERE host_id = ?1",
+          params![host.host_id, host.name, host.access],
+        )
+        .map_err(database_error)?;
     } else {
       let total: u32 = transaction
         .query_row("SELECT COUNT(*) FROM encrypted_hosts", [], |row| row.get(0))
@@ -410,15 +430,9 @@ impl Store {
         )
         .map_err(database_error)?;
     }
-    let assignment = match admission {
-      HostRegistration::Claim { user_id, machine_name } => Some(account_machines::bind(
-        &transaction,
-        &host.host_id,
-        user_id,
-        machine_name,
-      )?),
-      _ => None,
-    };
+    if let Some(binding) = enrollment {
+      private::enroll(&transaction, &host.host_id, binding)?;
+    }
     // Only valid new identities consume the budget. Existing hosts can
     // reconnect and name conflicts can be corrected without using a slot.
     if registration.is_none() {
@@ -429,70 +443,8 @@ impl Store {
         .reserve()?;
     }
     transaction.commit().map_err(database_error)?;
-    Ok((host, assignment))
+    Ok(host)
   }
-
-  pub fn discover_machines(
-    &self,
-    group: &tokn_hub_client_core::discovery::DiscoveryGroup,
-  ) -> Result<Option<Vec<tokn_hub_client_core::discovery::DiscoveredMachine>>, String> {
-    use tokn_hub_client_core::discovery::{DiscoveredMachine, MAX_DISCOVERY_MACHINES};
-    group.validate()?;
-    let connection = self.connection()?;
-    let current: bool = connection
-      .query_row(
-        "SELECT EXISTS (SELECT 1 FROM account_discovery d JOIN hub_accounts a ON a.user_id = d.user_id
-       WHERE a.username = ?1 AND d.secret_digest = ?2)",
-        params![group.namespace, group.secret_digest],
-        |row| row.get(0),
-      )
-      .map_err(database_error)?;
-    if !current {
-      return Ok(None);
-    }
-    let mut statement = connection
-      .prepare(
-        "SELECT h.host_id AS machine_id, m.machine_name AS display_name, a.username || ':' || m.machine_name
-       FROM account_machines m
-       JOIN hub_accounts a ON a.user_id = m.user_id
-       JOIN account_discovery d ON d.user_id = a.user_id
-       JOIN hosts h ON h.host_id = m.host_id
-       JOIN encrypted_hosts e ON h.host_id = e.host_id AND h.public_key = e.public_key
-       WHERE a.username = ?1 AND d.secret_digest = ?2 AND e.revoked = 0
-       ORDER BY display_name, machine_id LIMIT ?3",
-      )
-      .map_err(database_error)?;
-    statement
-      .query_map(
-        params![group.namespace, group.secret_digest, MAX_DISCOVERY_MACHINES as u32],
-        |row| {
-          Ok(DiscoveredMachine {
-            host_id: row.get(0)?,
-            name: row.get(1)?,
-            online: false,
-            machine_address: row.get(2)?,
-          })
-        },
-      )
-      .map_err(database_error)?
-      .collect::<Result<Vec<_>, _>>()
-      .map(Some)
-      .map_err(database_error)
-  }
-}
-
-#[cfg(test)]
-fn fixture_account(store: &Store) -> &'static str {
-  const USER_ID: &str = "00000000-0000-4000-8000-000000000001";
-  store
-    .connection()
-    .unwrap()
-    .execute(
-      "INSERT OR IGNORE INTO hub_accounts (user_id, username, email) VALUES (?1, 'fixture', 'fixture@example.invalid')",
-      [USER_ID],
-    )
-    .unwrap();
-  USER_ID
 }
 
 fn host_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostRecord> {
@@ -580,52 +532,41 @@ mod tests {
       access: "view".into(),
     };
     let store = Store::open(&path).unwrap();
-    store.claim_fixture_host(host.clone());
+    store.enroll_fixture_host(host.clone()).unwrap();
     assert!(
       store
-        .register_tunnel_host(
-          HostRecord {
-            public_key: crate::protocol::encode(&[8; 32]),
-            ..host.clone()
-          },
-          None
-        )
+        .register_tunnel_host(HostRecord {
+          public_key: crate::protocol::encode(&[8; 32]),
+          ..host.clone()
+        })
         .is_err()
     );
     assert!(
       store
-        .claim_account_host(
-          HostRecord {
-            host_id: Uuid::new_v4().to_string(),
-            ..host.clone()
-          },
-          fixture_account(&store),
-          "duplicate-key"
-        )
+        .enroll_fixture_host(HostRecord {
+          host_id: Uuid::new_v4().to_string(),
+          ..host.clone()
+        })
         .is_err()
     );
     let mut reconnected = host.clone();
     reconnected.name = "Renamed".into();
     reconnected.access = "control".into();
-    store.register_tunnel_host(reconnected.clone(), None).unwrap();
+    store.register_tunnel_host(reconnected.clone()).unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.host(&host.host_id).unwrap(), Some(reconnected.clone()));
     store.remove_host(&host.host_id).unwrap();
     assert!(
-      store.register_tunnel_host(reconnected, None).is_err(),
+      store.register_tunnel_host(reconnected).is_err(),
       "revocation survives a proved reconnect"
     );
     assert!(
       store
-        .claim_account_host(
-          HostRecord {
-            public_key: crate::protocol::encode(&[8; 32]),
-            ..host.clone()
-          },
-          fixture_account(&store),
-          "replacement"
-        )
+        .enroll_fixture_host(HostRecord {
+          public_key: crate::protocol::encode(&[8; 32]),
+          ..host.clone()
+        })
         .is_err(),
       "revoked UUID remains reserved to its original identity"
     );
@@ -635,7 +576,6 @@ mod tests {
   fn encrypted_registration_storage_has_a_hard_capacity() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join("hub.sqlite3")).unwrap();
-    let user_id = fixture_account(&store);
     let mut first = None;
     let mut unclaimed = None;
     {
@@ -667,8 +607,8 @@ mod tests {
         } else {
           transaction
             .execute(
-              "INSERT INTO account_machines (host_id, user_id, machine_name) VALUES (?1, ?2, ?1)",
-              params![record.host_id, user_id],
+              "INSERT INTO private_machines (host_id, noise_key, machine_name) VALUES (?1, ?2, ?1)",
+              params![record.host_id, record.public_key],
             )
             .unwrap();
           first.get_or_insert(record);
@@ -682,11 +622,11 @@ mod tests {
       public_key: crate::secure::NoiseIdentity::generate().unwrap().public_key(),
       access: "view".into(),
     };
-    store.claim_fixture_host(replacement);
+    store.enroll_fixture_host(replacement).unwrap();
     let unclaimed = unclaimed.unwrap();
     assert!(
       store
-        .claim_account_host(unclaimed.clone(), user_id, "older-host")
+        .enroll_fixture_host(unclaimed.clone())
         .err()
         .unwrap()
         .contains("capacity")
@@ -694,13 +634,10 @@ mod tests {
     let removed = first.unwrap();
     store.remove_host(&removed.host_id).unwrap();
     assert!(store.host(&removed.host_id).unwrap().is_none());
-    store.claim_account_host(unclaimed, user_id, "older-host").unwrap();
+    store.enroll_fixture_host(unclaimed).unwrap();
     assert_eq!(store.hosts().unwrap().len(), MAX_REGISTERED_HOSTS as usize);
     assert!(
-      store
-        .register_tunnel_host(removed, None)
-        .unwrap_err()
-        .contains("revoked"),
+      store.register_tunnel_host(removed).unwrap_err().contains("revoked"),
       "reclaiming active capacity must preserve the revoked routing identity"
     );
   }
@@ -718,7 +655,7 @@ mod tests {
         public_key: crate::secure::NoiseIdentity::generate().unwrap().public_key(),
         access: "view".into(),
       };
-      store.claim_fixture_host(registered.clone());
+      store.enroll_fixture_host(registered.clone()).unwrap();
       first.get_or_insert(registered);
     }
     let next = HostRecord {
@@ -729,7 +666,7 @@ mod tests {
     };
     assert!(
       clone
-        .claim_account_host(next.clone(), fixture_account(&store), "next")
+        .enroll_fixture_host(next.clone())
         .err()
         .unwrap()
         .contains("rate limit")
@@ -737,9 +674,9 @@ mod tests {
     assert!(store.host(&next.host_id).unwrap().is_none());
     let mut reconnect = first.unwrap();
     reconnect.name = "Renamed while registration is limited".into();
-    assert_eq!(clone.register_tunnel_host(reconnect.clone(), None).unwrap(), reconnect);
+    assert_eq!(clone.register_tunnel_host(reconnect.clone()).unwrap(), reconnect);
     clone.registrations.lock().unwrap().window_start = Instant::now() - REGISTRATION_WINDOW;
-    store.claim_fixture_host(next);
+    store.enroll_fixture_host(next).unwrap();
     assert_eq!(
       store.hosts().unwrap().len(),
       (NEW_REGISTRATIONS_PER_WINDOW + 1) as usize
@@ -772,7 +709,7 @@ mod tests {
     };
     assert!(
       store
-        .claim_account_host(host.clone(), fixture_account(&store), "new-host")
+        .enroll_fixture_host(host.clone())
         .err()
         .unwrap()
         .contains("revocation ledger is full")

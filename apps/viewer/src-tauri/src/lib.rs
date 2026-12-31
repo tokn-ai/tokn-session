@@ -2,8 +2,6 @@ mod commands;
 mod device_preferences;
 #[cfg(desktop)]
 mod external_host;
-#[cfg(desktop)]
-mod hub_passkey;
 #[cfg(all(desktop, any(target_os = "linux", target_os = "macos", windows)))]
 mod human_command;
 #[cfg(desktop)]
@@ -31,16 +29,9 @@ pub fn run() {
     .setup(|app| {
       app.manage(local_viewer::LocalViewer::default());
       let paths = tokn_session_storage::SessionPaths::discover()?;
-      app.manage(local_host::LocalHost::unified(paths.clone()));
-      app.manage(native_remote::NativeRemote::new(
-        paths.clone(),
-        app.path().app_config_dir()?.join("hub-client"),
-      ));
-      app.manage(commands::hub_account::DesktopHubAccount::new(
-        app.path().app_config_dir()?.join("hub-client"),
-      )?);
+      app.manage(local_host::LocalHost::new(paths.hub_dir()));
+      app.manage(native_remote::NativeRemote::new(&paths));
       app.manage(device_preferences::DevicePreferences::default());
-      app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
       app.manage(machine_viewer::MachineConnections::default());
       #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -60,35 +51,17 @@ pub fn run() {
       commands::host::local_host_status,
       commands::host::local_host_start,
       commands::host::local_host_stop,
-      commands::host::local_host_rename,
-      commands::host::local_host_open_login,
       commands::host::local_host_stop_external,
       commands::host::local_host_remove_external,
-      commands::host::local_host_pairing,
       commands::host::get_rpc_runtime_access,
       commands::host::set_rpc_runtime_access,
       commands::hub::hub_client_status,
-      commands::hub::hub_client_resolve,
+      commands::hub::hub_client_private,
       commands::hub::hub_client_presence,
-      commands::hub::hub_client_discover,
-      commands::hub::hub_client_remember_metadata,
-      commands::hub::hub_client_pair,
       commands::hub::hub_client_open,
       commands::hub::hub_client_request,
       commands::hub::hub_client_listen,
       commands::hub::hub_client_close,
-      commands::hub::hub_client_forget,
-      commands::hub::hub_client_auth_start,
-      commands::hub::hub_client_auth_finish,
-      commands::hub::hub_client_auth_cancel,
-      commands::hub::hub_client_passkey_credential,
-      commands::hub_account::hub_account_status,
-      commands::hub_account::hub_account_machines,
-      commands::hub_account::hub_account_login_start,
-      commands::hub_account::hub_account_login_poll,
-      commands::hub_account::hub_account_login_cancel,
-      commands::hub_account::hub_account_login_open,
-      commands::hub_account::hub_account_logout,
       commands::local::list_sessions,
       commands::local::open_session_list,
       commands::local::renew_session_lists,
@@ -171,8 +144,6 @@ pub fn run() {
         tauri::async_runtime::block_on(app.state::<local_host::LocalHost>().shutdown(app));
         tauri::async_runtime::block_on(app.state::<local_viewer::LocalViewer>().shutdown());
         tauri::async_runtime::block_on(app.state::<native_remote::NativeRemote>().shutdown());
-        tauri::async_runtime::block_on(app.state::<hub_passkey::PasskeyCallbacks>().cancel_all());
-        app.state::<commands::hub_account::DesktopHubAccount>().cancel();
       }
     });
 }

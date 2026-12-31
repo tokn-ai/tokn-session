@@ -1,36 +1,30 @@
 # tokn-session-hub
 
-Host discovery, authenticator/passkey pairing, remembered devices, and
-end-to-end encrypted session access through a Hub. Direct WebRTC connections
-are preferred, with encrypted Hub relay fallback.
+Run a single-owner Hub for your session hosts. The owner manages passkeys,
+enrolled machines and trusted viewing devices at `/admin`. One approval lets
+a viewer open every machine on the Hub. Each host enforces its own input and
+runtime permissions.
 
 ```sh
 cargo install tokn-session-hub --version 0.1.1 --locked
-tokn-session-hub serve --api-only
+tokn-session-hub serve --web-root /path/to/viewer/dist --public-url https://hub.example.com
 ```
 
-The package installs `tokn-session-hub` and also exposes its server, connector,
-pairing, and authorization modules as a Rust library. `connect` publishes a
-host backed by a separately running `tokn-viewer-api`; `client` opens a paired
-host through a local browser endpoint.
+Forward HTTPS and WebSocket requests to the loopback listener. Build the
+matching Viewer separately, or use `serve --api-only` with your own UI host.
+Follow the setup link in the server log and create an owner passkey.
 
-Native defaults use `~/.tokn/sessions/hub`; desktop client identities remain
-separate under `hub/desktop-client`. Explicit state/key paths still take
-precedence. For an existing `~/.tokn/hub` or desktop client bundle, first stop
-Hub servers, connectors, desktop apps, and their background launchers, then run:
+On a host, obtain a single-use host code from the owner and run
+`tokn-session-hub connect --daemon --hub https://hub.example.com`.
+Plain `connect` uses a standalone loopback Viewer API. The installed `client`
+opens a local browser endpoint and accepts a viewer code.
 
-```sh
-tokn-session-hub migrate-storage --offline
-```
+Run `tokn-session-hub qr` to open the saved Hub on your phone. The QR code
+contains only the public HTTPS URL. Sign in on the phone with your owner
+passkey or a viewer code.
 
-On Unix this moves complete private bundles and leaves compatibility aliases,
-so old launchers reach the same identities and connector locks. Conflicting
-stores are never merged. Retry the same command after an interrupted migration.
-
-Browser assets are built separately and are not embedded in the crate.
-Use `serve --web-root /path/to/viewer/dist` to serve a compiled viewer, or
-`serve --api-only` to run without the UI. `client --web-root` selects its local
-UI directory. See the project's
-[Hub guide](https://github.com/tokn-ai/tokn-session/blob/main/docs/hub.md) and
-[pairing guide](https://github.com/tokn-ai/tokn-session/blob/main/docs/hub-pairing.md)
-for host setup, stable passkey origins, and HTTPS deployment.
+Default state lives in `~/.tokn/sessions/hub/`. The server uses `state.sqlite`
+and desktop clients have a separate `desktop-client/` profile. Use fresh
+state when moving from a shared account Hub. See the
+[Hub guide](https://github.com/tokn-ai/tokn-session/blob/main/docs/hub.md)
+and [host enrollment](https://github.com/tokn-ai/tokn-session/blob/main/docs/hub-enrollment.md).

@@ -1,27 +1,16 @@
-//! Shared local host setup. Never sends authenticator material to the Hub.
+//! Prepare connector keys and local policy. Enrollment is a separate, one-use operation.
 use crate::{
-  connector::{self, ConnectorConfig, PairedHostConfig},
+  connector::{self, ConnectorConfig, HostIdentityConfig},
   onboarding::{self, HostProfile},
-  pairing::TotpSecret,
   secure::NoiseIdentity,
 };
-use std::{
-  fs::{self, OpenOptions},
-  io::Read,
-  path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 use url::Url;
-use zeroize::Zeroizing;
 
 pub struct PreparedHost {
   pub config: ConnectorConfig,
-  pub is_new_secret: bool,
-  pub reference: String,
-  pub passkey_origin: Option<String>,
   pub machine_address: Option<String>,
 }
-
-pub const ACCOUNT_SETUP_REQUIRED: &str = "Sign in with tokn-session-hub auth login, then register this computer with tokn-session-hub register --machine <name>";
 
 /// Suggest a canonical address suffix from a display name and saved machine identity.
 pub fn suggest_machine_name(name: &str, host_id: &str) -> String {
@@ -48,24 +37,11 @@ pub struct HostOptions {
   pub hub: Option<Url>,
   pub name: Option<String>,
   pub viewer_url: Option<Url>,
-  pub passkey_origin: Option<String>,
   pub state_dir: PathBuf,
-  pub totp_secret_file: Option<PathBuf>,
   pub viewer_token: Option<String>,
   pub allow_control: Option<bool>,
   pub insecure_loopback: bool,
   pub ice_servers: Option<Vec<String>>,
-}
-
-/// Check the saved assignment before opening a local API or a remote tunnel.
-pub fn require_account_assignment(
-  state_dir: &Path,
-  profile: Option<&HostProfile>,
-  hub: Option<&Url>,
-) -> Result<String, String> {
-  let profile = profile.ok_or(ACCOUNT_SETUP_REQUIRED)?;
-  let hub_url = hub.map_or(profile.hub_url.as_str(), Url::as_str);
-  crate::account_host::saved_address(state_dir, hub_url, &profile.host_id)?.ok_or_else(|| ACCOUNT_SETUP_REQUIRED.into())
 }
 
 pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
@@ -83,24 +59,8 @@ pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
         .and_then(|profile| Url::parse(&profile.viewer_url).ok())
     })
     .unwrap_or_else(|| Url::parse("http://127.0.0.1:5558").unwrap());
-  let passkey_origin = options
-    .passkey_origin
-    .or_else(|| previous.as_ref().and_then(|profile| profile.passkey_origin.clone()));
-  let passkey_origin = match passkey_origin {
-    Some(origin) => Some(
-      crate::host_passkeys::validate_origin(&origin)?
-        .origin()
-        .ascii_serialization(),
-    ),
-    None => {
-      let origin = onboarding::canonical_hub(&hub)?;
-      crate::host_passkeys::validate_origin(&origin)
-        .ok()
-        .map(|origin| origin.origin().ascii_serialization())
-    }
-  };
   let profile = HostProfile {
-    version: 1,
+    version: 2,
     host_id: previous
       .as_ref()
       .map(|profile| profile.host_id.clone())
@@ -115,7 +75,6 @@ pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
       .allow_control
       .unwrap_or_else(|| previous.as_ref().is_some_and(|profile| profile.allow_control)),
     insecure_loopback: options.insecure_loopback || previous.as_ref().is_some_and(|profile| profile.insecure_loopback),
-    passkey_origin,
     ice_servers: options.ice_servers.unwrap_or_else(|| {
       previous
         .as_ref()
@@ -130,7 +89,7 @@ pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
     for path in [&key_file, &noise_key_file, &state_file] {
       if path.try_exists().map_err(|error| error.to_string())? {
         return Err(
-          "Host configuration is missing for existing identity or pairing state; restore host.json before reconnecting"
+          "Host configuration is missing for existing identity or access policy; restore host.json before reconnecting"
             .into(),
         );
       }
@@ -143,10 +102,11 @@ pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
     name: profile.name.clone(),
     local_token: options.viewer_token,
     viewer_dispatch: None,
+    hub_ip: None,
     allow_control: profile.allow_control,
     insecure_loopback: profile.insecure_loopback,
     ice_servers: profile.ice_servers.clone(),
-    paired: PairedHostConfig {
+    host: HostIdentityConfig {
       host_id: profile.host_id.clone(),
       noise_key_file: noise_key_file.clone(),
       state_file: state_file.clone(),
@@ -158,77 +118,32 @@ pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
       .iter()
       .any(|path| !path.is_file())
   {
-    return Err("Saved host keys or pairing state are missing; restore them before reconnecting".into());
+    return Err("Saved host keys or access policy are missing; restore them before reconnecting".into());
   }
-  if options.totp_secret_file.is_some() && state_file.try_exists().map_err(|e| e.to_string())? {
-    return Err("Authenticator is already configured; importing must not replace existing device trust".into());
-  }
-  let is_new_secret = !state_file.try_exists().map_err(|e| e.to_string())?;
-  // Validate user input and existing private state before creating identities.
-  // An invalid import must be retryable without leaving a half-created host.
-  let new_secret = if is_new_secret {
-    Some(match options.totp_secret_file {
-      Some(path) => read_seed(&path)?,
-      None => TotpSecret::generate(),
-    })
+  let receipt = crate::private_host::read_assignment(&options.state_dir, &profile.hub_url, &profile.host_id)?;
+  if previous.is_some() {
+    onboarding::runtime_management_enabled(&state_file)?;
+    connector::validate_existing_identity(&key_file)?;
+    let identity = NoiseIdentity::load(&noise_key_file)?;
+    if receipt
+      .as_ref()
+      .is_some_and(|saved| saved.host_public_key != identity.public_key())
+    {
+      return Err("Host encryption identity does not match Hub enrollment".into());
+    }
   } else {
-    onboarding::read_totp_secret(&state_file)?;
-    onboarding::validate_host_passkey_origin(&state_file, profile.passkey_origin.as_deref())?;
-    None
-  };
-  connector::initialize_identity(&key_file)?;
-  let noise_identity = NoiseIdentity::load_or_create(&noise_key_file)?;
-  if let Some(secret) = new_secret {
-    onboarding::initialize_host_access(&state_file, &secret)?;
+    connector::initialize_identity(&key_file)?;
+    NoiseIdentity::load_or_create(&noise_key_file)?;
+    onboarding::initialize_host_access(&state_file)?;
   }
   profile.save(&profile_path)?;
-  let machine_address = crate::account_host::saved_address(&options.state_dir, &profile.hub_url, &profile.host_id)?;
   Ok(PreparedHost {
     config,
-    is_new_secret,
-    reference: format!("{}@{}", profile.host_id, noise_identity.public_key()),
-    passkey_origin: profile.passkey_origin,
-    machine_address,
+    machine_address: receipt.map(|saved| saved.machine_address),
   })
 }
 
-pub fn read_seed(path: &Path) -> Result<TotpSecret, String> {
-  let metadata = fs::symlink_metadata(path).map_err(|e| format!("Could not inspect authenticator import: {e}"))?;
-  if !metadata.is_file() {
-    return Err("Authenticator import must be a private regular file".into());
-  }
-  let mut options = OpenOptions::new();
-  options.read(true);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-  }
-  let file = options
-    .open(path)
-    .map_err(|e| format!("Could not open authenticator import: {e}"))?;
-  let metadata = file.metadata().map_err(|e| e.to_string())?;
-  if !metadata.is_file() || metadata.len() > 256 {
-    return Err("Authenticator import must be a Base32 seed of at most 256 bytes".into());
-  }
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no memory side effects.
-    if metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 || metadata.uid() != unsafe { libc::geteuid() } {
-      return Err("Authenticator import must be owned by the current user with mode 0600 and no hard links".into());
-    }
-  }
-  let mut bytes = Zeroizing::new(String::new());
-  file
-    .take(257)
-    .read_to_string(&mut bytes)
-    .map_err(|_| "Authenticator import must contain Base32 text")?;
-  TotpSecret::from_base32(&bytes)
-}
-
-/// Older connectors do not hold a local ownership lock. Check the saved Hub's
-/// public secure route before starting, so the app cannot silently displace one.
+/// Check the saved Hub before starting so the app cannot displace another connector.
 pub async fn existing_host_online(profile: &HostProfile) -> Result<bool, String> {
   let mut url = Url::parse(&profile.hub_url).map_err(|_| "Saved Hub URL is invalid")?;
   let scheme = match url.scheme() {
@@ -274,12 +189,13 @@ pub async fn existing_host_online(profile: &HostProfile) -> Result<bool, String>
 mod tests {
   use super::*;
   use axum::{Router, extract::WebSocketUpgrade, http::StatusCode, response::IntoResponse, routing::get};
+  use std::{fs, path::Path};
 
   #[test]
   fn suggested_names_are_canonical_for_display_labels_and_empty_transliterations() {
     for display in ["Workstation", "  My Computer!  ", "电脑", "---", &"A".repeat(200)] {
       let suggested = suggest_machine_name(display, "11111111-1111-4111-8111-111111111111");
-      tokn_hub_client_core::address::parse_machine_address(&format!("account:{suggested}")).unwrap();
+      tokn_hub_client_core::address::parse_machine_address(&format!("private:{suggested}")).unwrap();
     }
     assert_eq!(suggest_machine_name(" My Computer ", ""), "my-computer");
     assert_eq!(
@@ -288,14 +204,12 @@ mod tests {
     );
   }
 
-  fn discovery_options(path: &Path) -> HostOptions {
+  fn host_options(path: &Path) -> HostOptions {
     HostOptions {
       hub: Some(Url::parse("https://hub.example").unwrap()),
       name: Some("Test host".into()),
       viewer_url: None,
-      passkey_origin: None,
       state_dir: path.to_owned(),
-      totp_secret_file: None,
       viewer_token: None,
       allow_control: None,
       insecure_loopback: false,
@@ -304,83 +218,56 @@ mod tests {
   }
 
   #[test]
-  fn setup_drops_only_retired_discovery_field_and_preserves_identity_and_trust() {
+  fn setup_reuses_identity_and_local_policy_and_rejects_bad_configuration() {
     let directory = tempfile::tempdir().unwrap();
-    let first = prepare_host(discovery_options(directory.path())).unwrap();
-    assert!(first.machine_address.is_none());
-    let access = directory.path().join("host-access.json");
-    let device = NoiseIdentity::generate().unwrap().public_key();
-    onboarding::authorize_device(&access, &device, 30, 900).unwrap();
-    let before = fs::read(&access).unwrap();
+    let first = prepare_host(host_options(directory.path())).unwrap();
+    let access = &first.config.host.state_file;
+    onboarding::set_runtime_management_enabled(access, true).unwrap();
+    let before = fs::read(access).unwrap();
+    let saved = prepare_host(host_options(directory.path())).unwrap();
+    assert!(saved.machine_address.is_none());
+    assert_eq!(first.config.host.host_id, saved.config.host.host_id);
+    assert!(onboarding::runtime_management_enabled(access).unwrap());
     let profile_path = directory.path().join("host.json");
-    let profile = HostProfile::load(&profile_path).unwrap().unwrap();
-    let mut old_profile = serde_json::to_value(&profile).unwrap();
-    old_profile["discovery_namespace"] = serde_json::json!("personal");
-    onboarding::save_configuration(&profile_path, &old_profile).unwrap();
-    let unchanged = prepare_host(discovery_options(directory.path())).unwrap();
-    assert!(unchanged.machine_address.is_none());
-    assert_eq!(unchanged.reference, first.reference);
-    assert_eq!(fs::read(&access).unwrap(), before);
-    assert!(onboarding::is_authorized_at(&access, &device, 930).unwrap());
-    let saved = HostProfile::load(&profile_path).unwrap().unwrap();
-    assert_eq!(saved.host_id, profile.host_id);
-    let mut saved_json: serde_json::Value = serde_json::from_slice(&fs::read(&profile_path).unwrap()).unwrap();
-    assert!(saved_json.get("discovery_namespace").is_none());
-    saved_json["unknown_setting"] = serde_json::json!(true);
-    onboarding::save_configuration(&profile_path, &saved_json).unwrap();
-    let invalid_profile = fs::read(&profile_path).unwrap();
-    assert!(HostProfile::load(&profile_path).is_err());
-    assert!(prepare_host(discovery_options(directory.path())).is_err());
-    assert_eq!(fs::read(profile_path).unwrap(), invalid_profile);
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&profile_path).unwrap()).unwrap();
+    json["unknown_setting"] = serde_json::json!(true);
+    onboarding::save_configuration(&profile_path, &json).unwrap();
+    let invalid = fs::read(&profile_path).unwrap();
+    assert!(prepare_host(host_options(directory.path())).is_err());
+    assert_eq!(fs::read(&profile_path).unwrap(), invalid);
     assert_eq!(fs::read(access).unwrap(), before);
   }
 
   #[test]
-  fn hosting_requires_an_account_assignment_for_the_selected_hub() {
+  fn a_different_hub_cannot_overwrite_an_enrolled_profile() {
     let directory = tempfile::tempdir().unwrap();
-    let state_dir = directory.path();
-    prepare_host(discovery_options(state_dir)).unwrap();
-    let profile = HostProfile::load(&state_dir.join("host.json")).unwrap().unwrap();
-    assert_eq!(
-      require_account_assignment(state_dir, Some(&profile), None).unwrap_err(),
-      ACCOUNT_SETUP_REQUIRED
-    );
-    onboarding::save_configuration(
-      &state_dir.join("host-account.json"),
-      &serde_json::json!({
-        "hub_origin": profile.hub_url,
-        "claim": {
-          "host_id": profile.host_id,
-          "machine_address": "alice:workstation",
-          "group": {"namespace": "alice", "secret_digest": "A".repeat(43)}
-        }
-      }),
-    )
-    .unwrap();
-    assert_eq!(
-      require_account_assignment(state_dir, Some(&profile), None).unwrap(),
-      "alice:workstation"
-    );
-    let another_hub = Url::parse("https://another-hub.example").unwrap();
-    assert_eq!(
-      require_account_assignment(state_dir, Some(&profile), Some(&another_hub)).unwrap_err(),
-      ACCOUNT_SETUP_REQUIRED
-    );
+    let config = prepare_host(host_options(directory.path())).unwrap().config;
+    let receipt = crate::private_host::Membership {
+      hub_origin: onboarding::canonical_hub(&config.hub_url).unwrap(),
+      host_id: config.host.host_id,
+      host_public_key: NoiseIdentity::load(&config.host.noise_key_file).unwrap().public_key(),
+      machine_address: "private:workstation".into(),
+    };
+    onboarding::save_configuration(&directory.path().join(crate::private_host::RECEIPT), &receipt).unwrap();
+    let mut options = host_options(directory.path());
+    options.hub = Some("https://other.example".parse().unwrap());
+    assert!(prepare_host(options).is_err());
+    let saved = prepare_host(host_options(directory.path())).unwrap();
+    assert_eq!(saved.machine_address.as_deref(), Some("private:workstation"));
+    assert_eq!(saved.config.hub_url, config.hub_url);
   }
 
   #[test]
-  fn orphan_pairing_state_cannot_start_with_new_host_keys() {
+  fn orphan_access_policy_cannot_start_with_new_host_keys() {
     let directory = tempfile::tempdir().unwrap();
     let access = directory.path().join("host-access.json");
-    onboarding::initialize_host_access(&access, &TotpSecret::generate()).unwrap();
+    onboarding::initialize_host_access(&access).unwrap();
     let original = fs::read(&access).unwrap();
     let result = prepare_host(HostOptions {
       hub: Some(Url::parse("https://hub.example").unwrap()),
       name: None,
       viewer_url: None,
-      passkey_origin: None,
       state_dir: directory.path().to_owned(),
-      totp_secret_file: None,
       viewer_token: None,
       allow_control: None,
       insecure_loopback: false,
@@ -420,14 +307,13 @@ mod tests {
       axum::serve(listener, router).await.unwrap();
     });
     let profile = HostProfile {
-      version: 1,
+      version: 2,
       host_id: "550e8400-e29b-41d4-a716-446655440000".into(),
       hub_url: format!("http://{address}"),
       name: "Test".into(),
       viewer_url: "http://127.0.0.1:5558".into(),
       allow_control: false,
       insecure_loopback: true,
-      passkey_origin: None,
       ice_servers: Vec::new(),
     };
     assert!(!existing_host_online(&profile).await.unwrap());
@@ -436,7 +322,7 @@ mod tests {
     task.abort();
   }
   #[tokio::test]
-  async fn legacy_online_connector_is_detected_without_replacing_it() {
+  async fn online_connector_is_detected_without_replacing_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let host_id = "550e8400-e29b-41d4-a716-446655440000";
@@ -451,14 +337,13 @@ mod tests {
       axum::serve(listener, router).await.unwrap();
     });
     let mut profile = HostProfile {
-      version: 1,
+      version: 2,
       host_id: host_id.into(),
       hub_url: format!("http://{address}"),
       name: "Test".into(),
       viewer_url: "http://127.0.0.1:5558".into(),
       allow_control: false,
       insecure_loopback: true,
-      passkey_origin: None,
       ice_servers: Vec::new(),
     };
     assert!(existing_host_online(&profile).await.unwrap());

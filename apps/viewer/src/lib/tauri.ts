@@ -374,20 +374,11 @@ export function startLocalHost(request: import("./types").StartLocalHostRequest)
 export function stopLocalHost(): Promise<import("./types").LocalHostStatus> {
   return localHostCommand("local_host_stop");
 }
-export function renameLocalHost(request: import("./types").RenameLocalHostRequest): Promise<import("./types").LocalHostStatus> {
-  return localHostCommand("local_host_rename", { request });
-}
-export function openLocalHostLogin(): Promise<void> {
-  return localHostCommand("local_host_open_login");
-}
 export function stopExternalLocalHost(): Promise<import("./types").LocalHostStatus> {
   return localHostCommand("local_host_stop_external");
 }
 export function removeExternalLocalHost(): Promise<import("./types").LocalHostStatus> {
   return localHostCommand("local_host_remove_external");
-}
-export function getLocalHostPairing(): Promise<import("./types").LocalHostPairing> {
-  return localHostCommand("local_host_pairing");
 }
 export async function listenForLocalHostStatus(handler: (status: import("./types").LocalHostStatus) => void): Promise<UnlistenFn> {
   if (!viewerCapabilities().hosting) throw new Error("Host setup is available in the desktop app.");

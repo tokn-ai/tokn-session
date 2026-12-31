@@ -6,7 +6,6 @@ export interface ViewerHost {
     local_machine: boolean;
     device_preferences: boolean;
     native_hub: boolean;
-    passkeys: boolean;
     native_translation: boolean;
     runtime_management: boolean;
     hosting: boolean;
@@ -21,7 +20,7 @@ let installed: ViewerHost | undefined;
 const desktop: ViewerHost = {
   kind: "desktop",
   capabilities: { local_machine: true, device_preferences: true, native_hub: true,
-    passkeys: true, native_translation: true, runtime_management: true, hosting: true },
+    native_translation: true, runtime_management: true, hosting: true },
   invoke: async (command, payload) => {
     const { invoke } = await import("@tauri-apps/api/core");
     return payload === undefined ? invoke(command) : invoke(command, payload);
@@ -37,7 +36,7 @@ const desktop: ViewerHost = {
 const browser: ViewerHost = {
   kind: "browser",
   capabilities: { local_machine: false, device_preferences: false, native_hub: false,
-    passkeys: true, native_translation: false, runtime_management: false, hosting: false },
+    native_translation: false, runtime_management: false, hosting: false },
   invoke: async () => { throw new Error("This host service is unavailable in the browser."); },
   listen: async () => { throw new Error("This host service is unavailable in the browser."); },
 };

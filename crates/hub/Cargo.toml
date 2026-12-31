@@ -3,7 +3,7 @@ name = "tokn-session-hub"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Host pairing, encrypted session tunnels, and Hub administration."
+description = "Machine enrollment, encrypted session tunnels, and Hub administration."
 readme = "README.md"
 license.workspace = true
 repository.workspace = true
@@ -17,7 +17,6 @@ clap = { version = "4", features = ["derive", "env"] }
 dirs.workspace = true
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = { version = "0.3", features = ["sink"] }
-jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc = "0.2"
 rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
@@ -30,6 +29,7 @@ subtle = "2"
 tokn-hub-client-core.workspace = true
 tokn-hub-remote.workspace = true
 tokn-hub-transport.workspace = true
+tokn-session-daemon.workspace = true
 tokn-session-storage.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

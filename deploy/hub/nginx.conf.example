@@ -58,6 +58,11 @@ server {
     proxy_pass http://127.0.0.1:5559;
   }
 
+  location ^~ /hub/v1/private/passkey/ {
+    limit_req zone=tokn_hub_auth burst=20 nodelay;
+    proxy_pass http://127.0.0.1:5559;
+  }
+
   location = /hub/v1/tunnel {
     limit_req zone=tokn_hub_handshake burst=20 nodelay;
     proxy_pass http://127.0.0.1:5559;

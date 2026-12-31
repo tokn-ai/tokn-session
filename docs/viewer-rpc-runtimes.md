@@ -193,14 +193,13 @@ confirms the same profile revision and no runtime, a separate New attempt action
 can request a fresh admission. Active or quarantined instances exclude it.
 
 Desktop commands and full-token direct HTTP administration expose the same
-profile and lifecycle APIs. Encrypted Hub clients additionally require all of:
-active paired Native/BrowserSession trust, agent control, and the separate
-host-owned **Remote runtime management** opt-in (off by default). The local
-desktop switch and `tokn-session-hub runtime-management --enable|--disable`
-manage that opt-in; remote clients cannot enable it themselves. This permission
-allows configuring executables and their environment on the host. Shares,
-enrollment clients, and legacy grants cannot manage runtimes. See
-[Hub pairing](hub-pairing.md) for connector compatibility and permission storage.
+profile and lifecycle APIs. Encrypted Hub clients also require a current
+device grant, agent control and the host-owned **Remote runtime management**
+opt-in (off by default). Use the desktop switch or
+`tokn-session-hub runtime-management --enable|--disable` on the host.
+Remote clients cannot grant themselves this permission, which allows
+configuring executables and their environment. See
+[host enrollment](hub-enrollment.md) for permission storage.
 
 `rpc-runtimes-changed` and `rpc-session-workers-changed` carry empty
 invalidations. The visible settings page reloads bounded public inventory.

@@ -71,7 +71,15 @@ enum Ceremony {
     state: PasskeyRegistration,
     authorization: RegistrationAuthorization,
   },
-  Authentication(PasskeyAuthentication),
+  Authentication(PasskeyAuthentication, LoginPurpose),
+}
+
+/// Bind the challenge to the requested privilege. A Viewer sign-in must
+/// never be exchangeable for an administrator bearer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginPurpose {
+  Admin,
+  Viewer,
 }
 
 enum RegistrationAuthorization {
@@ -253,7 +261,7 @@ impl AuthState {
       let oldest = memory
         .ceremonies
         .iter()
-        .filter(|(_, pending)| matches!(&pending.ceremony, Ceremony::Authentication(_)))
+        .filter(|(_, pending)| matches!(&pending.ceremony, Ceremony::Authentication(..)))
         .min_by_key(|(_, pending)| pending.expires_at)
         .map(|(id, _)| id.clone());
       if let Some(oldest) = oldest {
@@ -368,7 +376,7 @@ struct RegistrationStart {
 }
 
 #[derive(Serialize)]
-struct ChallengeResponse<T> {
+pub(crate) struct ChallengeResponse<T> {
   ceremony_id: String,
   options: T,
 }
@@ -380,7 +388,7 @@ struct RegistrationFinish {
 }
 
 #[derive(Deserialize)]
-struct AuthenticationFinish {
+pub(crate) struct AuthenticationFinish {
   ceremony_id: String,
   credential: PublicKeyCredential,
 }
@@ -490,7 +498,15 @@ async fn login_start(
   State(auth): State<AuthState>,
   headers: HeaderMap,
 ) -> Result<Json<ChallengeResponse<RequestChallengeResponse>>, AuthError> {
-  auth.check_origin(&headers)?;
+  begin_login(&auth, &headers, LoginPurpose::Admin)
+}
+
+pub(crate) fn begin_login(
+  auth: &AuthState,
+  headers: &HeaderMap,
+  purpose: LoginPurpose,
+) -> Result<Json<ChallengeResponse<RequestChallengeResponse>>, AuthError> {
+  auth.check_origin(headers)?;
   let passkeys = auth.inner.store.passkeys().map_err(AuthError::internal)?;
   if passkeys.is_empty() {
     return Err(AuthError::new(StatusCode::CONFLICT, "Complete Hub setup first"));
@@ -500,7 +516,7 @@ async fn login_start(
     .webauthn
     .start_passkey_authentication(&passkeys)
     .map_err(|error| AuthError::internal(format!("Start login: {error}")))?;
-  let ceremony_id = auth.insert_ceremony(Ceremony::Authentication(state))?;
+  let ceremony_id = auth.insert_ceremony(Ceremony::Authentication(state, purpose))?;
   Ok(Json(ChallengeResponse { ceremony_id, options }))
 }
 
@@ -509,20 +525,32 @@ async fn login_finish(
   headers: HeaderMap,
   Json(request): Json<AuthenticationFinish>,
 ) -> Result<Json<TokenResponse>, AuthError> {
-  auth.check_origin(&headers)?;
-  let Ceremony::Authentication(state) = auth.take_ceremony(&request.ceremony_id)? else {
+  verify_login(&auth, &headers, request, LoginPurpose::Admin)?;
+  Ok(Json(auth.issue_session()?))
+}
+
+pub(crate) fn verify_login(
+  auth: &AuthState,
+  headers: &HeaderMap,
+  request: AuthenticationFinish,
+  purpose: LoginPurpose,
+) -> Result<(), AuthError> {
+  auth.check_origin(headers)?;
+  let Ceremony::Authentication(state, expected) = auth.take_ceremony(&request.ceremony_id)? else {
     return Err(AuthError::new(
       StatusCode::BAD_REQUEST,
       "Expected an authentication request",
     ));
   };
+  if purpose != expected {
+    return Err(AuthError::unauthorized());
+  }
   let result = auth
     .inner
     .webauthn
     .finish_passkey_authentication(&request.credential, &state)
     .map_err(|_| AuthError::new(StatusCode::UNAUTHORIZED, "Passkey login could not be verified"))?;
-  auth.inner.store.update_passkey(&result).map_err(AuthError::internal)?;
-  Ok(Json(auth.issue_session()?))
+  auth.inner.store.update_passkey(&result).map_err(AuthError::internal)
 }
 
 async fn logout(State(auth): State<AuthState>, headers: HeaderMap) -> Result<StatusCode, AuthError> {
@@ -534,7 +562,8 @@ async fn logout(State(auth): State<AuthState>, headers: HeaderMap) -> Result<Sta
   Ok(StatusCode::NO_CONTENT)
 }
 
-fn validate_public_url(value: &str) -> Result<Url, String> {
+/// Validate the public browser origin used by the Hub and its passkeys.
+pub fn validate_public_url(value: &str) -> Result<Url, String> {
   let url = Url::parse(value).map_err(|error| format!("Invalid Hub public URL: {error}"))?;
   let domain = url
     .domain()

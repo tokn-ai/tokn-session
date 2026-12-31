@@ -133,7 +133,7 @@ export function createApellHost(bridge: AppletBridge): ViewerHost {
   return {
     kind: "apell",
     capabilities: { local_machine: false, device_preferences: true, native_hub: true,
-      passkeys: false, native_translation: false, runtime_management: false, hosting: false },
+      native_translation: false, runtime_management: false, hosting: false },
     invoke: async <T>(command: string, params: Record<string, unknown> = {}): Promise<T> => {
       if (disposed) throw new Error("The applet view is closed.");
       if (command === "hub_client_request") return request<T>(params);

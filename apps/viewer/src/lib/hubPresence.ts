@@ -1,12 +1,12 @@
+import { isHostId } from "./hubAddress";
 import type { PresenceRequest, PresenceResult } from "./types";
 
 export const MAX_PRESENCE_HOSTS = 128;
 const MAX_RESPONSE = 24 * 1024;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export function validatePresenceIds(host_ids: string[]): void {
   if (!Array.isArray(host_ids) || host_ids.length > MAX_PRESENCE_HOSTS
-    || host_ids.some((id) => typeof id !== "string" || !UUID.test(id)) || new Set(host_ids).size !== host_ids.length) {
+    || host_ids.some((id) => !isHostId(id)) || new Set(host_ids).size !== host_ids.length) {
     throw new Error("Invalid machine presence request.");
   }
 }

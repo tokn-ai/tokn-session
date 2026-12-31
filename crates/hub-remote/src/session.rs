@@ -9,7 +9,6 @@ use std::{
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokn_hub_client_core::{
-  discovery::DiscoveryGroup,
   exchange::StreamResponse,
   protocol::RESPONSE_WINDOW,
   secure::{InnerMessage, MAX_STREAMS, NoiseIdentity, NoiseInitiator, SecureChannel},
@@ -119,13 +118,6 @@ impl Session {
       .map_err(|_| self.error())?;
     *last_id = id;
     Ok(stream)
-  }
-
-  pub async fn discovery(&self) -> Result<Option<DiscoveryGroup>, String> {
-    match self.request_reply(InnerMessage::DiscoveryRequest {}).await? {
-      InnerMessage::DiscoveryResponse { group } => Ok(group),
-      _ => Err("Machine returned invalid discovery metadata".into()),
-    }
   }
 
   pub async fn request_reply(&self, request: InnerMessage) -> Result<InnerMessage, String> {

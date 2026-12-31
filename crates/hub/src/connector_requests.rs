@@ -1,7 +1,7 @@
 //! One ordered Noise connection carries independent, credit-limited HTTP exchanges.
 use super::{
-  ConnectorConfig, DirectManager, Host, InnerMessage, NegotiatedPeer, RecordOutput, SecureChannel, discovery_group,
-  forward_device, protocol,
+  ConnectorConfig, DirectManager, Host, InnerMessage, NegotiatedPeer, RecordOutput, SecureChannel, forward_device,
+  protocol,
 };
 use crate::secure::MAX_STREAMS;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -25,7 +25,6 @@ impl Reply {
       InnerMessage::End {}
         | InnerMessage::Error { .. }
         | InnerMessage::DirectAnswer { .. }
-        | InnerMessage::DiscoveryResponse { .. }
         | InnerMessage::DirectConfig { .. }
     )
   }
@@ -122,12 +121,6 @@ impl Requests<'_> {
     self.last_open = id;
     self.peer.verify()?;
     match frame {
-      InnerMessage::DiscoveryRequest {} => {
-        return Ok(Some(match discovery_group(self.peer.config) {
-          Ok(group) => InnerMessage::DiscoveryResponse { group },
-          Err(message) => InnerMessage::Error { message },
-        }));
-      }
       InnerMessage::DirectConfigRequest {} | InnerMessage::DirectOffer { .. } if !self.peer.relay => {
         return Ok(Some(error(
           "Negotiate direct connections through the encrypted Hub channel",
@@ -181,10 +174,7 @@ impl Requests<'_> {
   fn input(&mut self, id: u32, frame: InnerMessage) -> Result<Option<InnerMessage>, String> {
     if matches!(
       frame,
-      InnerMessage::DeviceRequest { .. }
-        | InnerMessage::DiscoveryRequest {}
-        | InnerMessage::DirectConfigRequest {}
-        | InnerMessage::DirectOffer { .. }
+      InnerMessage::DeviceRequest { .. } | InnerMessage::DirectConfigRequest {} | InnerMessage::DirectOffer { .. }
     ) {
       return self.open(id, frame);
     }

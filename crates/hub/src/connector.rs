@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{net::TcpStream, sync::mpsc, task::JoinSet};
 use tokio_tungstenite::{
-  MaybeTlsStream, WebSocketStream, connect_async_with_config,
+  MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async_with_config,
   tungstenite::{Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
@@ -36,7 +36,7 @@ pub type ViewerDispatch = Arc<
 mod secure_transport;
 
 #[derive(Clone)]
-pub struct PairedHostConfig {
+pub struct HostIdentityConfig {
   pub host_id: String,
   pub noise_key_file: PathBuf,
   pub state_file: PathBuf,
@@ -45,6 +45,9 @@ pub struct PairedHostConfig {
 #[derive(Clone)]
 pub struct ConnectorConfig {
   pub hub_url: Url,
+  /// Optional per-process address for a named TLS endpoint. The Hub URL
+  /// still determines the origin, HTTP Host, TLS name and saved membership.
+  pub hub_ip: Option<IpAddr>,
   pub local_url: Url,
   pub key_file: PathBuf,
   pub name: String,
@@ -54,14 +57,17 @@ pub struct ConnectorConfig {
   pub insecure_loopback: bool,
   /// Explicit STUN discovery servers; relay fallback needs no third-party service.
   pub ice_servers: Vec<String>,
-  pub paired: PairedHostConfig,
+  pub host: HostIdentityConfig,
 }
 
 impl ConnectorConfig {
   pub fn validate(&self) -> Result<Url, String> {
+    if self.hub_ip.is_some() && (self.hub_url.domain().is_none() || !matches!(self.hub_url.scheme(), "https" | "wss")) {
+      return Err("A Hub IP override requires an HTTPS Hub hostname".into());
+    }
     crate::secure::validate_ice_servers(&self.ice_servers)?;
-    if !protocol::valid_host_uuid(&self.paired.host_id) {
-      return Err("Paired host identity must be a canonical random UUID".into());
+    if !protocol::valid_host_uuid(&self.host.host_id) {
+      return Err("Host identity must be a canonical random UUID".into());
     }
     if self.name.trim().is_empty() || self.name.len() > 128 || self.name.chars().any(char::is_control) {
       return Err("Host name must contain 1–128 bytes and no control characters".into());
@@ -266,12 +272,12 @@ pub async fn run_owned(
     .map_err(|e| e.to_string())?;
   let direct = secure_transport::DirectManager::new(
     secure.clone(),
-    config.paired.host_id.clone(),
+    config.host.host_id.clone(),
     config.clone(),
     client.clone(),
     shutdown.clone(),
   );
-  eprintln!("Host identity: {}", config.paired.host_id);
+  eprintln!("Host identity: {}", config.host.host_id);
   eprintln!("Host encryption public key: {}", secure.public_key());
   let mut backoff = 1u64;
   loop {
@@ -317,10 +323,14 @@ async fn connect_once(
     CONNECTOR_VERSION_HEADER,
     HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
   );
-  let (mut socket, response) = tokio::time::timeout(
-    Duration::from_secs(15),
-    connect_async_with_config(request, Some(ws_config), false),
-  )
+  let (mut socket, response) = tokio::time::timeout(Duration::from_secs(15), async {
+    if let Some(ip) = config.hub_ip {
+      let stream = TcpStream::connect((ip, endpoint.port_or_known_default().unwrap_or(443))).await?;
+      client_async_tls_with_config(request, stream, Some(ws_config), None).await
+    } else {
+      connect_async_with_config(request, Some(ws_config), false).await
+    }
+  })
   .await
   .map_err(|_| "Hub connection timed out")?
   .map_err(|e| format!("Could not connect to Hub: {e}"))?;
@@ -338,7 +348,17 @@ async fn connect_once(
   let mut tasks = JoinSet::new();
   let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
   let mut last_received = Instant::now();
+  // WebRTC peers can survive a relay disconnect. Their private permissions
+  // may only live as long as the Hub connection supplying the directory.
+  struct ClearTrust(Arc<secure_transport::Host>);
+  impl Drop for ClearTrust {
+    fn drop(&mut self) {
+      self.0.clear_private();
+    }
+  }
+  let _clear = ClearTrust(secure.clone());
   let mut ready = false;
+  let mut trusted = false;
   loop {
     tokio::select! {
       incoming = socket.next() => {
@@ -353,16 +373,19 @@ async fn connect_once(
                 return Err(registration_failure(&message));
               }
               Frame::Ready { host_id, allow_control } if !ready => {
-                if host_id != config.paired.host_id { return Err("Hub returned an incorrect host identity".into()); }
+                if host_id != config.host.host_id { return Err("Hub returned an incorrect host identity".into()); }
                 ready = true;
-                notify(status, ConnectorStatus::Online);
                 enqueue(&outgoing, Frame::SecureOnly {}).await?;
                 eprintln!("Connected to Hub as {host_id} ({})", if config.allow_control && allow_control { "control enabled" } else { "view access" });
                 if let Some(version) = hub_version {
                   eprintln!("Hub version: {version}");
                 }
               }
-              Frame::SecureOpen { channel_id } if ready => {
+              Frame::PrivateTrust{host_id,host_public_key,devices} if ready=>{
+                secure.update_private(&host_id,&host_public_key,devices)?;
+                if !trusted {trusted=true;notify(status,ConnectorStatus::Online);}
+              }
+              Frame::SecureOpen { channel_id } if ready && trusted => {
                 if secure_channels.contains_key(&channel_id) { return Err("Hub reused an active secure channel".into()); }
                 if secure_channels.len() >= protocol::MAX_REQUESTS {
                   enqueue(&outgoing, Frame::SecureClose { channel_id }).await?;
@@ -373,7 +396,7 @@ async fn connect_once(
                 let outgoing = outgoing.clone();
                 let config = config.clone();
                 let client = client.clone();
-                let host_id = config.paired.host_id.clone();
+                let host_id = config.host.host_id.clone();
                 let direct = direct.clone();
                 let abort = tasks.spawn(async move {
                   let _ = secure_transport::run(&secure, &host_id, &config, &client, &outgoing, channel_id, received, Some(&direct)).await;
@@ -440,25 +463,22 @@ async fn authenticate(socket: &mut Socket, config: &ConnectorConfig, key: &Signi
     return Err("Unsupported Hub protocol or invalid challenge".into());
   }
   let public_key = protocol::encode(key.verifying_key().as_bytes());
-  let paired = &config.paired;
-  let discovery_group = secure_transport::discovery_group(config)?;
-  let signature = key.sign(&protocol::discovery_registration_proof(
+  let host_config = &config.host;
+  let signature = key.sign(&protocol::registration_proof(
     &nonce,
-    &paired.host_id,
+    &host_config.host_id,
     &public_key,
     &config.name,
     config.allow_control,
-    discovery_group.as_ref(),
   ));
   send(
     socket,
     &Frame::Register {
       version: protocol::VERSION,
-      host_id: paired.host_id.clone(),
+      host_id: host_config.host_id.clone(),
       public_key,
       name: config.name.clone(),
       allow_control: config.allow_control,
-      discovery_group,
       signature: protocol::encode(&signature.to_bytes()),
     },
   )
@@ -510,10 +530,11 @@ mod tests {
       name: "Test host".into(),
       local_token: None,
       viewer_dispatch: None,
+      hub_ip: None,
       allow_control: false,
       insecure_loopback: false,
       ice_servers: Vec::new(),
-      paired: PairedHostConfig {
+      host: HostIdentityConfig {
         host_id: "f1b8648d-5a2c-469d-85a2-c462cf440111".into(),
         noise_key_file: PathBuf::from("unused-noise"),
         state_file: PathBuf::from("unused-access"),
@@ -523,7 +544,8 @@ mod tests {
 
   #[test]
   fn targets_are_fixed_loopback_and_hub_requires_tls() {
-    let valid = config("https://hub.example.com", "http://127.0.0.1:5558");
+    let mut valid = config("https://hub.example.com", "http://127.0.0.1:5558");
+    valid.hub_ip = Some("192.0.2.1".parse().unwrap());
     assert_eq!(
       valid.validate().unwrap().as_str(),
       "wss://hub.example.com/hub/v1/tunnel"
@@ -545,6 +567,10 @@ mod tests {
     assert!(local.validate().is_err());
     local.insecure_loopback = true;
     assert!(local.validate().is_ok());
+    local.hub_ip = valid.hub_ip;
+    assert!(local.validate().is_err());
+    local.hub_url = "https://127.0.0.1/".parse().unwrap();
+    assert!(local.validate().is_err());
   }
 
   #[test]

@@ -30,7 +30,7 @@ export function RpcRuntimeAccessSettings({ active }: { active: boolean }) {
     finally { pending.current = false; if (alive.current) setBusy(false); }
   }
   return <div className="settings-page__card"><div className="settings-page__row">
-    <div><label htmlFor={id}>Remote runtime management</label><p id={`${id}-description`}>Allow paired clients with agent control to configure and launch runtimes on this computer.</p></div>
+    <div><label htmlFor={id}>Remote runtime management</label><p id={`${id}-description`}>Allow trusted viewers with agent control to configure and launch runtimes on this computer.</p></div>
     <input id={id} type="checkbox" checked={access?.enabled ?? false} disabled={busy || !access?.available} onChange={(event) => { void change(event.currentTarget.checked); }} aria-describedby={`${id}-description`} />
   </div>{access?.reason && <p className="settings-page__hint">{access.reason}</p>}{error && <p className="settings-page__error" role="alert">{error}</p>}</div>;
 }
