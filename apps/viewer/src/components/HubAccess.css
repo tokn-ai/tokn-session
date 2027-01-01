@@ -1,4 +1,38 @@
-@import "./PairedConnection.css";
+
+.hub-device-pair, .hub-invitation, .hub-private-actions > div {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 24px;
+  background: var(--surface);
+  min-width: 0;
+}
+.hub-device-pair { max-width: 460px; margin: 36px auto 0; }
+.hub-owner-access { display: grid; gap: 12px; }
+.hub-owner-access h2, .hub-owner-access p { margin: 0; }
+.hub-owner-access p { margin-bottom: 8px; }
+.hub-login .hub-trust-browser { display: flex; align-items: center; gap: 10px; line-height: 1.5; }
+.hub-login .hub-trust-browser input { flex: 0 0 16px; width: 16px; height: 16px; margin: 0; padding: 0; }
+.hub-device-pair p, .hub-private-admin p, .hub-device-access p { color: var(--text-soft); font-size: 14px; line-height: 1.55; }
+.hub-device-pair form { margin-top: 24px; }
+.hub-device-pair input { box-sizing: border-box; min-width: 0; width: 100%; padding: 11px 12px; border: 1px solid var(--border-strong); border-radius: 8px; color: inherit; background: var(--surface-raised); }
+.hub-device-access { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+.hub-device-access p { margin: 0; overflow-wrap: anywhere; }
+.hub-device-access strong { color: var(--text); }
+.hub-device-access button, .hub-private-admin button { font-size: 13px; }
+.hub-private-actions { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+.hub-private-actions > div { display: flex; flex-direction: column; align-items: flex-start; }
+.hub-private-actions p { flex: 1; }
+.hub-private-admin h2, .hub-invitation h3 { font-size: 17px; margin: 0; }
+.hub-private-admin > h2 { margin: 32px 0 16px; }
+.hub-invitation { margin-top: 16px; }
+.hub-invitation .hub-actions { margin: 16px 0; }
+.hub-invitation code { overflow-wrap: anywhere; }
+.hub-invitation .hub-actions code { font-size: 18px; font-weight: 600; margin-right: 12px; }
+.hub-private-admin .hub-host p { margin: 0 0 6px; }
+@media (max-width: 600px) {
+  .hub-device-pair, .hub-invitation, .hub-private-actions > div { padding: 16px; }
+}
+
 
 .hub-access .hub-content { max-width: 1040px; }
 .hub-header .hub-actions a { color: var(--text-soft); text-decoration: none; font-size: 13px; }
@@ -34,20 +68,12 @@
 .hub-access input:not([type="radio"]) {
   width: 100%; min-height: 42px; box-sizing: border-box; border: 1px solid var(--border-strong); border-radius: 8px; padding: 10px 12px; color: var(--text); background: var(--surface-raised); font: inherit;
 }
-.hub-input-help summary { cursor: pointer; color: var(--text-soft); }
 .hub-app-footer { display: flex; justify-content: flex-end; margin-top: 28px; }
 .hub-app-footer a { color: var(--text-muted); text-decoration: none; font-size: 11px; }
 .hub-app-footer a:hover { color: var(--text); text-decoration: underline; }
 .hub-machine-form > label { font-size: 13px; font-weight: 600; }
-.hub-auth-method { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
-.hub-auth-method legend { padding: 0 4px; font-size: 12px; color: var(--text-muted); }
-.hub-auth-method label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.hub-auth-method input { margin: 0; accent-color: var(--text); }
-.hub-machine-form .machine-hint { margin: 0; line-height: 1.6; opacity: 1; color: var(--text-soft); }
 .hub-home .hub-connect-primary { color: var(--app-bg); background: var(--text); }
 .hub-home .hub-connect-primary:hover:not(:disabled) { background: var(--text-soft); }
-.hub-input-help { font-size: 12px; line-height: 1.6; }
-.hub-input-help p { color: var(--text-soft); margin-bottom: 0; }
 .hub-progress { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 20px; font-size: 13px; background: var(--surface); }
 .hub-feedback { margin: 0 0 20px; font-size: 13px; line-height: 1.6; }
 .hub-admin-host { flex-wrap: wrap; }
@@ -62,3 +88,11 @@
 }
 
 @media (max-width: 600px) { .hub-this-machine { flex-wrap: wrap; } }
+
+.hub-machine-reference {
+  display: block;
+  margin-top: 8px;
+  max-width: 640px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}

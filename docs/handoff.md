@@ -100,77 +100,25 @@ prompt navigation, tool output, inspection, keyboard retries and live appends
 at desktop and phone widths and saves screenshots. See the
 [viewer workflow](../apps/viewer/README.md#using-the-viewer).
 
-Hubs require account ownership for all machines. Accounts have Hub-specific
-usernames and stable UUIDs. Email codes, GitHub OAuth and Apell Account OIDC use
-the same renewable 90-day browser session. Providers share the browser flow;
-Apell Account verifies the issuer, signed ID token, nonce and UserInfo subject.
-On Apell sign-in, a verified email matching a Hub account offers a confirmation
-to link to that account and sign in. Providers can also be connected in the Hub
-profile. Provider tokens do not persist. CLI and viewer device
-approval remains explicit for every sign-in method. Issue and revoke scoped
-automation keys in **Hub account**.
-Desktop **Start hosting** and CLI `connect` automatically sign in through browser
-approval and claim `username:machine` when an account assignment is missing.
-The shared Rust account client keeps credentials private and reuses valid saved
-logins. Registration proves the host key; `register` remains an explicit script
-command. Rename works from the app or CLI, retaining the UUID, keys, and pairings
-while retiring the old address. Machines inherit account discovery and reconnect
-using the host key. Previously unclaimed encrypted hosts reuse their identities
-during automatic registration.
-See [Hub accounts](hub.md#hub-accounts-and-cli-login).
+[Session Hub](hub.md) has one passkey owner. `tokn-session-hub serve`
+uses `~/.tokn/sessions/hub/state.sqlite`. The CLI, connector and local
+client share this directory by default. `tokn-session hub qr` invokes
+`tokn-session-hub qr` and shows only the public origin from server, connector
+or client state. Use `--hub` for ambiguous origins.
 
-Browser account sign-in and direct viewer connection share a responsive,
-theme-aware `AuthLayout`. Account email/code/username steps move keyboard focus
-to the active field and announce resends. Email verification uses six digit boxes
-with automatic advance, keyboard navigation, full-code paste and autofill support.
-Loading and connection failures use the same layout; authentication and explicit
-CLI approval remain separate from presentation.
-Machines is the browser home page. Its top-right account control offers **Sign in**
-when signed out, or a username menu with **Profile**, **Settings** and **Sign out**.
-Profile, Machines and Hub administration share one browser document and support
-Back and Forward. The browser keeps one live machine and its viewer data while
-browsing other pages. **Resume** returns to it. Signing out, switching accounts,
-or leaving the document clears the in-memory machine workspace. Sign-out also
-clears the account roster and invalidates pending refreshes. The signed-in
-account page shows profile, CLI access and key metadata by default.
-CLI approval, key creation and revocation use native floating dialogs; CLI links
-open their review dialog after sign-in but never approve automatically. Dialogs
-restore focus, clear drafts/secrets on dismissal and stay open during mutations.
-CLI device codes use eight character boxes grouped four-and-four, sharing email
-code entry's keyboard and paste behavior while retaining the native code format.
+Machines uses the owner passkey or a single-use viewer code for device
+access. Administration is separate at `/admin` and trusts the current
+browser by default. A host code from administration or `host-code` enrolls
+one connector. Trusted devices receive the current roster and pin each host
+key. Browser, desktop and Apell refresh connector presence every 15 seconds
+while visible and on focus. Browser navigation preserves the connected
+machine and checks its pin before restoring the view. See
+`crates/hub/src/server/tests/private.rs`.
 
-The Hub username is the namespace for an account's machine addresses and its
-discovery group. Pairing one host provides the encrypted group reference, and
-authenticated opens refresh it for previously paired devices. Discovery and per-host
-authorization remain independent. See [discovery groups](hub-pairing.md#discovery-groups).
-The shared gallery combines Hub account machines with saved and discovered
-machines in the browser, Apell and desktop. Apell and desktop viewers share the
-device approval UI and read-only account grant. Apell keeps its credential in
-guest secure storage; desktop keeps it in its private client configuration,
-separately from credentials used to register and host machines.
-Each Hub host UUID appears once. Cards lead with the display name and show the
-assigned address, connector status and pairing action. The gear on a paired card
-opens a dialog with its saved reference, passkey setup where supported, and Forget.
-Opening a paired card uses the saved host key.
-A plus tile opens the **Add machine** dialog. Closing it cancels pending pairing
-and clears its code.
-Discovery shows one entry per username while keeping independently learned
-discovery references separate. The Hub explicitly marks references absent from
-account discovery as retired; browser, desktop, and Apell remove only that exact
-cached reference while preserving machine pins. Empty current groups and network
-failures retain references. Opening a saved machine learns its current group.
-**Set up discovery** stays collapsed below the gallery.
-Group results cache independently across host-list refreshes; removed
-groups and Hub changes cancel requests and exclude stale results. Unknown groups
-never trigger directory requests.
-Initial Hub connections use a focused progress panel. Address entry appears when
-needed or after cancellation; failures offer retry or an editable address.
-All gallery cards use batched Hub connector presence, including saved UUID-only
-machines outside discovery groups. Checks refresh every 15 seconds while visible
-and on focus; failures show **Status unavailable**, never an inferred offline
-state. Browser, desktop and Apell share the bounded presence contract. The Hub
-and connector exchange package versions during the WebSocket upgrade. The
-gallery displays the live connector version when the Hub reports one.
+Shared accounts, per-machine pairing, host passkeys and legacy storage
+discovery are retired. Use fresh state for a shared installation. Upgrade
+connectors, server and Viewer together. The [host enrollment guide](hub-enrollment.md)
+covers permissions and reconnects.
 Browser and guest WASM builds share compiler path remapping so local builds can
 be packaged without embedding workstation source paths.
 
@@ -180,9 +128,7 @@ and applet bridge; desktop retains local history, hosting, creation and native
 services. Phone layout depends on viewport size, not runtime identity. The
 standalone Android/iOS Tauri entry, generated project/configuration and mobile
 release workflow are removed; mobile delivery uses the `.apel` applet.
-Apell shares the Machines page, account menu, profile summary and machine cards
-with the browser. Its account credential and durable machine trust are separate.
-Account sign-in requires a Hub with viewer-device approval support.
+Apell shares the Machines page and keeps its device credential in secure storage.
 See [the Apell applet](viewer-apell.md) for guest/host boundaries and verification.
 Cargo and CI use the merged Apell service revision; the Wasmi test resolves
 relative guest paths from the workspace root rather than its crate directory.
@@ -547,7 +493,7 @@ with external networking disabled.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
 fences, cross-process profile leases, cancellation-safe receipts, and awaited
-shutdown. Encrypted remote management requires paired control plus a separate
+shutdown. Encrypted remote management requires a current device grant, agent control plus a separate
 host-owned opt-in, disabled by default. Host-verified session bindings recover
 native state and reserve ownership before the shared conversation controls use
 them. Per-session leases prevent a different profile from taking over the same
@@ -747,11 +693,8 @@ Native storage defaults share `~/.tokn/sessions` through the storage crate:
 the index stays in place, Hub state moves under `hub`, the desktop client keeps
 its separate identity in `hub/desktop-client`, and native viewer preferences,
 machine bookmarks, and reader settings live under `viewer`. Desktop hydration
-precedes workspace startup and browser storage remains origin-local. Legacy
-Hub bundles require explicit offline migration; complete bundle relocation and
-compatibility aliases preserve identity and ownership locks. Existing external
-hosting remains inspectable/stoppable while migration is pending. See
-[native storage](native-storage.md) for migration and override behavior.
+precedes workspace startup and browser storage remains origin-local. See
+[native storage](native-storage.md) for the current layout and overrides.
 
 Settings opens from Machines or the viewer status bar without unmounting the
 conversation or its subscriptions. A bounded versioned viewer-preference store
@@ -763,7 +706,7 @@ locations resolved without parsing histories. Tauri permits the existing local
 reader Apply and hosting dialog; HTTP/Hub connections remain read-only and
 session shares cannot inspect machine-wide configuration. Dirty reader drafts
 survive live status refreshes; delayed requests stay bound to their original
-machine. Hosting/pairing secrets load only through the existing explicit setup.
+machine. The hosting dialog clears enrollment codes on submit or dismissal.
 See [settings ownership](viewer-settings.md) for persistence and capabilities.
 
 The local desktop can register existing project folders and start daemon-owned
@@ -1049,91 +992,19 @@ HTTPS/WebSocket termination and a loopback systemd service for the Hub and
 browser UI. Keep host identities, rendered configurations and operational
 records outside the repository. Persistent state stays outside versioned releases.
 
-Desktop **Machines → This machine → Host this computer** now owns optional
-hosting for the app lifetime. Machines opens a floating hosting dialog; local
-and remote session connection panels show its status and quick on/off switch
-for this computer. One desktop provider retains status across navigation;
-dialog dismissal clears pairing secrets and restores keyboard focus. The panels
-keep configuration on Machines and report externally owned connectors with a
-disabled switch. The floating dialog reports the installed macOS API and connector
-independently, including an orphaned API that still owns the indexer. Verified
-external stop unloads the connector before the API for this login. Remove background
-hosting confirms removal, unloads both, and removes their verified LaunchAgent files
-so they do not start at login; saved identity, pairing trust, and binaries remain.
-Unknown services stay manual. Definition, loaded arguments, and the complete launcher
-shape are verified before either service changes; partial failures publish current status. Status checks inspect ownership locks and the saved Hub for
-older connectors; the Hub’s explicit 502 “Host is offline” response is offline,
-while unrelated gateway failures remain unavailable. Visible
-clients refresh status every 15 seconds and on focus. It reuses `~/.tokn/sessions/hub` trust, offers Hub/name and
-remote-input settings, Start/Stop, status events, and an on-demand pairing
-reference/QR/URI/current-code display. Secrets stay in the local command response
-and are cleared from display when hidden. The Desktop connector uses an
-ephemeral loopback listener on the daemon's Viewer API with a separate hosted
-credential and keeps its endpoint in memory. App exit stops hosting and leaves
-the local daemon running.
-Shared `host_setup` prepares CLI/app profiles; connector ownership locks prevent
-updated processes from competing. The app also probes the saved Hub's secure
-route for older online connectors before modifying configuration, and refuses
-silent takeover. Saved-host startup requires that check to succeed. Hosting
-starts explicitly on each app launch. See [desktop hosting](hub-pairing.md#host-from-the-desktop-app).
+Desktop **Host this computer** shares the CLI’s connector profile and
+ownership lock. The app checks for a running connector before hosting. The
+macOS dialog can stop and remove verified background services. Closing the
+app stops its connector and leaves the local daemon running. The CLI’s
+`connect --daemon` rebinds the hosted endpoint after daemon replacement.
 
-Remote app/browser clients use the Hub for discovery, pairing and encrypted
-WebRTC negotiation, then prefer direct connections with encrypted Hub relay
-fallback. `hub-transport` supplies a bounded record interface for future native
-tunnels. Web, remote desktop, the local viewer proxy and Apell share concurrent
-viewer requests and live events on one authenticated channel per active
-physical path. Device grants are checked for every request. Discovery and
-direct negotiation reuse the relay channel. Switching to a direct channel
-authenticates its pinned host once. Direct peers survive Hub reconnects, and
-event streams can resume without resubmitting commands. No public STUN service is enabled by default;
-host `--stun-server` settings persist and reach authenticated clients. The panel
-shows Direct/Relayed separately from encryption. See [transports](hub-transports.md).
-Hub serves the browser UI and forwards encrypted records when needed; endpoints run the shared Rust pairing/Noise
-implementation (`hub-client-core`, compiled to WASM for browsers).
-`connect --hub …` saves UUID/keys/config, displays a local TOTP setup QR, and
-prints a machine reference `UUID@host_public_key`. Open the Hub URL or choose
-Hub in the app, then enter the machine and authenticator code. The host verifies
-pairing with HMAC-SHA-256. App pairing grants persistent access using owner-only
-native key files. Browser TOTP pairing only grants five-minute passkey enrollment;
-passkey sign-in grants at most eight hours to a fresh in-memory tab key. New tabs,
-reloads, and reopened windows require sign-in; live-tab network reconnects retain
-authorization. IndexedDB v2 holds metadata/pins only and deletes legacy secrets.
-Pagehide clears active content and keys; BFCache restoration reloads. Host state
-v2 distinguishes native, browser enrollment, and browser session grants. Version-one
-host state fails closed and its SHA-1 upgrade command is removed. Owner-signed
-invitations, owner-key generation, grant/revoke CLI commands, and plaintext Hub
-tunnels are removed. Supported access uses account-owned hosts, pairing v2,
-SHA-256 authenticators, and host-verified device/passkey authorization.
-The authenticator CLI also shows its saved machine reference and current TOTP
-with seconds remaining in trusted-terminal output, plus the full setup URI and
-explicit manual settings/mismatch guidance; exports stay Base32-only.
-Reference lookup reads existing keys without generating replacements.
-Enrolled host-owned passkeys authorize tab keys on their original Noise
-channel; a new device needs the full machine reference to pin the host first.
-Native passkey prompts use the Hub browser origin and a one-shot loopback form
-callback carrying only the credential. Hub administration lives at `/admin`.
-Account registration assigns permanent `username:host` addresses.
-Exact public lookup returns routing metadata, never a Noise key;
-UUID/key pins remain authoritative. Addresses survive revocation as reservations
-and cannot move between hosts. Machines separates saved-machine reconnects
-from code/passkey onboarding; its panel shows the machine, Hub, and encryption state.
-Legacy saved UUID pins remain valid. First-device passkey access still requires a
-trusted `UUID@key` or `username:host@key` reference.
-Browser code delivery trusts Hub; a malicious code publisher can read decrypted
-content even though the relay cannot decrypt traffic. The optional installed
-`client` helper uses current pairing and encrypted access.
-Switching cancels requests and streams; host-local
-revocation is rechecked every second. Agent input requires saved host
-`--allow-control`; `--allow-control=false` disables it. Seed import/export supports
-user-managed synchronization; replay and five-attempt/five-minute limits persist
-per host. Same-seed hosts share enrollment trust, not asymmetric identities.
-SPAKE2/HKDF/HMAC pairing is experimental and unaudited; normal traffic uses Noise
-IK. Hub registrations have bounded capacity/rate and persistent UUID tombstones.
-Hub machine access uses host-verified pairing. See [onboarding](hub-pairing.md)
-and [Hub administration](hub.md). Remote connections
-require HTTPS termination; the host API stays on loopback. Browser builds need
-the `wasm32-unknown-unknown` Rust target and pinned `wasm-bindgen-cli` 0.2.126;
-`pnpm build` generates bindings before bundling them.
+The connector accepts grants only for its saved `host-enrollment.json`
+receipt. It checks device access on every stream and clears grants if the
+Hub disconnects. Browser and desktop negotiate direct WebRTC on the
+encrypted relay. Each physical carrier authenticates the pinned host and
+multiplexes requests and events. Device revocation cuts off both carriers.
+See [encrypted access](hub-e2ee.md) and [transports](hub-transports.md).
+
 The Hub viewer-route allowlist includes session open and release, scoped event streams,
 resource details, inspection and lease renewal. Encrypted tunnel tests cover forwarding request bodies.
 
@@ -1142,7 +1013,7 @@ resource details, inspection and lease renewal. Encrypted tunnel tests cover for
 Desktop Local sends Tauri commands to the per-user daemon, which owns `viewer-core` and streams events back.
 The desktop app starts in Machines on a new installation, with This machine and
 remembered remote machines. It reopens the last successful Local, Hub, SSH or WSL selection.
-Opening a different Hub only browses its saved machines. Navigation preferences
+Opening a different Hub shows its current machine directory. Navigation preferences
 store Hub origins and UUIDs, while device identities remain in their existing
 trust stores. Local initialization is lazy, retryable, and independent of Hub
 access; failed or canceled opens keep the last successful selection. Viewer
@@ -1349,7 +1220,7 @@ mounted sidebar across resizing, containing keyboard focus, and focusing search
 on open. Provider filters wrap and include a reset action. Both desktop and browser reserve
 remaining height for the timeline. Reader controls live in the bottom status bar
 and open a floating Connection panel; index status is also a clickable panel
-trigger. Browser, Hub and paired-host connections use the same bottom placement,
+trigger. Browser, Hub and installed client connections use the same bottom placement,
 with host switching and sign-out actions in their Connection panel. Panels dismiss
 on Escape, outside click, or keyboard focus leaving.
 Session rows show a title, distinct preview, provider and recency rather than

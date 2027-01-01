@@ -34,19 +34,60 @@ async fn wait_for(mut predicate: impl FnMut() -> bool) {
   .expect("condition timed out");
 }
 
-fn claim_fixture_connector(store: &Store, config: &ConnectorConfig) {
-  let paired = &config.paired;
+fn enroll_connector(store: &Store, config: &ConnectorConfig) {
+  use crate::store::{PrivateInvitation, PrivateRegistration};
   let key = connector::load_key(&config.key_file).unwrap();
-  let claim = store.claim_fixture_host(HostRecord {
-    host_id: paired.host_id.clone(),
-    name: config.name.clone(),
-    public_key: protocol::encode(key.verifying_key().as_bytes()),
-    access: if config.allow_control { "control" } else { "view" }.into(),
-  });
-  let hub_origin = crate::onboarding::canonical_hub(&config.hub_url).unwrap();
-  let receipt = paired.state_file.with_file_name("host-account.json");
-  crate::onboarding::save_configuration(&receipt, &serde_json::json!({"hub_origin": hub_origin, "claim": claim}))
+  let host = &config.host;
+  let noise_key = crate::secure::NoiseIdentity::load(&host.noise_key_file)
+    .unwrap()
+    .public_key();
+  let (code, _) = store.create_invitation(PrivateInvitation::Host, 100).unwrap();
+  store
+    .enroll_private_host(
+      HostRecord {
+        host_id: host.host_id.clone(),
+        name: config.name.clone(),
+        public_key: protocol::encode(key.verifying_key().as_bytes()),
+        access: if config.allow_control { "control" } else { "view" }.into(),
+      },
+      PrivateRegistration {
+        code: &code,
+        machine_name: "desktop",
+        noise_key: &noise_key,
+        now: 100,
+      },
+    )
     .unwrap();
+  crate::onboarding::save_configuration(
+    &host.state_file.with_file_name(crate::private_host::RECEIPT),
+    &crate::private_host::Membership {
+      hub_origin: crate::onboarding::canonical_hub(&config.hub_url).unwrap(),
+      host_id: host.host_id.clone(),
+      machine_address: "private:desktop".into(),
+      host_public_key: noise_key,
+    },
+  )
+  .unwrap();
+}
+
+fn trust_device(store: &Store, device: &crate::secure::NoiseIdentity) -> String {
+  use crate::store::{PrivateInvitation, PrivateKind};
+  let now = crate::private::now().unwrap();
+  let (code, _) = store.create_invitation(PrivateInvitation::Viewer, now).unwrap();
+  store
+    .private_access(
+      PrivateKind::Native,
+      None,
+      &tokn_hub_client_core::private::DeviceRequest {
+        code: Some(code),
+        public_key: device.public_key(),
+        name: Some("Viewer".into()),
+      },
+      now,
+    )
+    .unwrap()
+    .roster
+    .device_id
 }
 
 async fn hub(tunnels: HubTunnels) -> (url::Url, JoinHandle<()>) {
@@ -134,7 +175,6 @@ async fn signatures_bind_fresh_challenge_identity_name_and_permission() {
       public_key: public_key.clone(),
       name: if attempt == 3 { "Different name" } else { "Host" }.into(),
       allow_control: attempt == 2,
-      discovery_group: None,
       signature: protocol::encode(&signature.to_bytes()),
     };
     socket
@@ -147,15 +187,15 @@ async fn signatures_bind_fresh_challenge_identity_name_and_permission() {
     if attempt < 4 {
       assert!(
         !matches!(reply, Some(Ok(ClientMessage::Text(_)))),
-        "invalid proof must not reach account policy"
+        "invalid proof must not reach enrollment policy"
       );
     } else {
       let Some(Ok(ClientMessage::Text(text))) = reply else {
-        panic!("expected account registration rejection")
+        panic!("expected enrollment rejection")
       };
       assert!(matches!(
         serde_json::from_str::<Frame>(&text).unwrap(),
-        Frame::RegistrationRejected { message } if message == crate::store::ACCOUNT_REQUIRED
+        Frame::RegistrationRejected { message } if message == crate::store::ENROLL_REQUIRED
       ));
     }
   }
@@ -200,7 +240,6 @@ async fn encrypted_registration_proof_binds_uuid_and_reports_replacement_or_revo
       public_key,
       name: "Host".into(),
       allow_control: false,
-      discovery_group: None,
       signature: protocol::encode(&signing_key.sign(&proof).to_bytes()),
     };
     socket
@@ -210,7 +249,7 @@ async fn encrypted_registration_proof_binds_uuid_and_reports_replacement_or_revo
     let reply = next_frame(&mut socket).await;
     if attempt == 2 {
       assert!(
-        matches!(reply, Some(Frame::RegistrationRejected { message }) if message == crate::store::ACCOUNT_REQUIRED)
+        matches!(reply, Some(Frame::RegistrationRejected { message }) if message == crate::store::ENROLL_REQUIRED)
       );
       store
         .register_encrypted_host(HostRecord {
@@ -222,18 +261,20 @@ async fn encrypted_registration_proof_binds_uuid_and_reports_replacement_or_revo
         .unwrap();
     } else if attempt == 3 {
       assert!(
-        matches!(reply, Some(Frame::RegistrationRejected { message }) if message == crate::store::ACCOUNT_REQUIRED)
+        matches!(reply, Some(Frame::RegistrationRejected { message }) if message == crate::store::ENROLL_REQUIRED)
       );
       assert!(
         !tunnels.online(&host_id),
         "a preexisting registration does not grant access"
       );
-      store.claim_fixture_host(HostRecord {
-        host_id: host_id.clone(),
-        name: "Host".into(),
-        public_key: registered_public_key.clone(),
-        access: "view".into(),
-      });
+      store
+        .enroll_fixture_host(HostRecord {
+          host_id: host_id.clone(),
+          name: "Host".into(),
+          public_key: registered_public_key.clone(),
+          access: "view".into(),
+        })
+        .unwrap();
     } else if attempt == 4 {
       assert!(matches!(reply, Some(Frame::Ready { host_id: registered, .. }) if registered == host_id));
     } else if attempt >= 5 {
@@ -256,67 +297,6 @@ async fn encrypted_registration_proof_binds_uuid_and_reports_replacement_or_revo
   task.abort();
 }
 
-#[tokio::test]
-async fn encrypted_registration_proof_binds_discovery_group_and_cannot_be_stripped() {
-  use tokn_hub_client_core::discovery::DiscoveryGroup;
-  let directory = tempfile::tempdir().unwrap();
-  let store = Store::open(directory.path().join("hub.sqlite")).unwrap();
-  let tunnels = HubTunnels::new(store.clone());
-  let (mut endpoint, task) = hub(tunnels.clone()).await;
-  endpoint.set_scheme("ws").unwrap();
-  endpoint.set_path(protocol::TUNNEL_PATH);
-  let host_id = uuid::Uuid::new_v4().to_string();
-  let key = SigningKey::generate(&mut OsRng);
-  let public_key = protocol::encode(key.verifying_key().as_bytes());
-  let group = store
-    .claim_fixture_host(HostRecord {
-      host_id: host_id.clone(),
-      name: "Host".into(),
-      public_key: public_key.clone(),
-      access: "view".into(),
-    })
-    .group;
-  let other = DiscoveryGroup {
-    namespace: group.namespace.clone(),
-    secret_digest: protocol::encode(&[2; 32]),
-  };
-  for sent_group in [Some(other), None, Some(group.clone())] {
-    let (mut socket, _) = connect_async(endpoint.as_str()).await.unwrap();
-    let Some(Frame::Challenge { nonce, .. }) = next_frame(&mut socket).await else {
-      panic!("challenge missing")
-    };
-    let signature = key.sign(&protocol::discovery_registration_proof(
-      &nonce,
-      &host_id,
-      &public_key,
-      "Host",
-      false,
-      Some(&group),
-    ));
-    let expected = sent_group.as_ref() == Some(&group);
-    let frame = Frame::Register {
-      version: protocol::VERSION,
-      host_id: host_id.clone(),
-      public_key: public_key.clone(),
-      name: "Host".into(),
-      allow_control: false,
-      discovery_group: sent_group,
-      signature: protocol::encode(&signature.to_bytes()),
-    };
-    socket
-      .send(ClientMessage::Text(serde_json::to_string(&frame).unwrap().into()))
-      .await
-      .unwrap();
-    assert_eq!(
-      matches!(next_frame(&mut socket).await, Some(Frame::Ready { .. })),
-      expected
-    );
-  }
-  assert_eq!(store.discover_machines(&group).unwrap().unwrap().len(), 1);
-  tunnels.shutdown();
-  task.abort();
-}
-
 type TestSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[test]
@@ -327,8 +307,8 @@ fn registration_diagnostics_never_expose_database_details() {
     "Hub could not register this host; contact its administrator"
   );
   assert_eq!(
-    registration_diagnostic(crate::store::ACCOUNT_REQUIRED),
-    crate::store::ACCOUNT_REQUIRED
+    registration_diagnostic(crate::store::ENROLL_REQUIRED),
+    crate::store::ENROLL_REQUIRED
   );
 }
 
@@ -363,7 +343,6 @@ async fn signed_socket(endpoint: &url::Url, key: &SigningKey, host_id: Option<&s
       public_key,
       name: "Host".into(),
       allow_control: false,
-      discovery_group: None,
       signature: protocol::encode(&key.sign(&proof).to_bytes()),
     })
     .unwrap()
@@ -401,12 +380,14 @@ async fn legacy_authentication_is_rejected_without_taking_claimed_host_capacity(
     .unwrap();
   let claimed_key = SigningKey::generate(&mut OsRng);
   let host_id = uuid::Uuid::new_v4().to_string();
-  store.claim_fixture_host(HostRecord {
-    host_id: host_id.clone(),
-    name: "Claimed".into(),
-    public_key: protocol::encode(claimed_key.verifying_key().as_bytes()),
-    access: "view".into(),
-  });
+  store
+    .enroll_fixture_host(HostRecord {
+      host_id: host_id.clone(),
+      name: "Claimed".into(),
+      public_key: protocol::encode(claimed_key.verifying_key().as_bytes()),
+      access: "view".into(),
+    })
+    .unwrap();
   let tunnels = HubTunnels::with_limits(store, 1, 1);
   let (mut endpoint, task) = hub(tunnels.clone()).await;
   endpoint.set_scheme("ws").unwrap();
@@ -421,8 +402,9 @@ async fn legacy_authentication_is_rejected_without_taking_claimed_host_capacity(
   let mut claimed = signed_socket(&endpoint, &claimed_key, Some(&host_id)).await;
   assert!(matches!(next_frame(&mut claimed).await, Some(Frame::Ready { .. })));
   assert!(tunnels.online(&host_id));
+  assert!(matches!(next_frame(&mut claimed).await,Some(Frame::PrivateTrust {devices, ..}) if devices.is_empty()));
   assert_eq!(tunnels.approved.available_permits(), 0);
-  // The same account-owned identity can replace its connection while full.
+  // The same enrolled identity can replace its connection while full.
   let mut replacement = signed_socket(&endpoint, &claimed_key, Some(&host_id)).await;
   assert!(matches!(next_frame(&mut replacement).await, Some(Frame::Ready { .. })));
   assert!(next_frame(&mut claimed).await.is_none());
@@ -437,9 +419,8 @@ async fn legacy_authentication_is_rejected_without_taking_claimed_host_capacity(
 #[tokio::test]
 async fn accepted_agent_input_is_not_replayed_after_tunnel_reconnect() {
   use crate::{
-    connector::PairedHostConfig,
-    onboarding::{authorize_device, initialize_host_access},
-    pairing::TotpSecret,
+    connector::HostIdentityConfig,
+    onboarding::initialize_host_access,
     secure::{InnerMessage, NoiseIdentity},
   };
   let directory = tempfile::tempdir().unwrap();
@@ -470,9 +451,8 @@ async fn accepted_agent_input_is_not_replayed_after_tunnel_reconnect() {
   let host_key = NoiseIdentity::load_or_create(&noise_key_file).unwrap().public_key();
   let recipient = NoiseIdentity::generate().unwrap();
   let state_file = directory.path().join("access.json");
-  initialize_host_access(&state_file, &TotpSecret::generate()).unwrap();
-  let now = crate::secure_client::unix_time().unwrap();
-  authorize_device(&state_file, &recipient.public_key(), now / 30, now).unwrap();
+  initialize_host_access(&state_file).unwrap();
+  trust_device(&store, &recipient);
   let mut endpoint = hub_url.clone();
   endpoint.set_scheme("ws").unwrap();
   endpoint.set_path(&format!("/hub/v1/secure/{host_id}"));
@@ -483,16 +463,17 @@ async fn accepted_agent_input_is_not_replayed_after_tunnel_reconnect() {
     name: "Input host".into(),
     local_token: None,
     viewer_dispatch: None,
+    hub_ip: None,
     allow_control: true,
     insecure_loopback: true,
     ice_servers: Vec::new(),
-    paired: PairedHostConfig {
+    host: HostIdentityConfig {
       host_id: host_id.clone(),
       noise_key_file,
       state_file,
     },
   };
-  claim_fixture_connector(&store, &config);
+  enroll_connector(&store, &config);
   let stop = CancellationToken::new();
   let connector_task = tokio::spawn(connector::run(config, stop.clone()));
   wait_for(|| tunnels.online(&host_id)).await;
@@ -608,10 +589,9 @@ async fn device_request(
 }
 
 #[tokio::test]
-async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust() {
+async fn enrollment_persists_through_reconnect_and_device_revocation_stops_streams() {
   use crate::{
-    connector::PairedHostConfig,
-    pairing::{ClientPairing, TotpSecret},
+    connector::HostIdentityConfig,
     secure::{InnerMessage, NoiseIdentity},
   };
   let directory = tempfile::tempdir().unwrap();
@@ -623,8 +603,8 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
   let updates_requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
   let forwarded_updates = updates_requests.clone();
   let updates_response = serde_json::json!({
-    "subscription_id": "paired-updates",
-    "session_key": "paired-session",
+    "subscription_id": "encrypted-updates",
+    "session_key": "encrypted-session",
     "level": "all",
     "generation": "generation-one",
     "base_revision": null,
@@ -682,8 +662,7 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
   let noise_file = directory.path().join("host-noise.json");
   let host_identity = NoiseIdentity::load_or_create(&noise_file).unwrap();
   let state_file = directory.path().join("access.json");
-  let secret = TotpSecret::generate();
-  crate::onboarding::initialize_host_access(&state_file, &secret).unwrap();
+  crate::onboarding::initialize_host_access(&state_file).unwrap();
   let config = ConnectorConfig {
     hub_url: hub_url.clone(),
     local_url,
@@ -691,16 +670,17 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
     name: "Paired host".into(),
     local_token: None,
     viewer_dispatch: None,
+    hub_ip: None,
     allow_control: false,
     insecure_loopback: true,
     ice_servers: Vec::new(),
-    paired: PairedHostConfig {
+    host: HostIdentityConfig {
       host_id: host_id.clone(),
       noise_key_file: noise_file,
       state_file: state_file.clone(),
     },
   };
-  claim_fixture_connector(&store, &config);
+  enroll_connector(&store, &config);
   let stop = CancellationToken::new();
   let connector_task = tokio::spawn(connector::run(config.clone(), stop.clone()));
   wait_for(|| tunnels.online(&host_id)).await;
@@ -709,44 +689,7 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
   endpoint.set_scheme("ws").unwrap();
   endpoint.set_path(&format!("/hub/v1/secure/{host_id}"));
   let recipient = NoiseIdentity::generate().unwrap();
-  let (mut socket, mut channel) = encrypted_socket(&endpoint, &recipient, &host_identity.public_key()).await;
-  send_request(&mut socket, &mut channel, 1, "GET", "/api/v1/health", &[]).await;
-  assert!(matches!(
-    channel.decrypt(&next_binary(&mut socket).await.unwrap()).unwrap(),
-    InnerMessage::Error { .. }
-  ));
-  assert!(
-    next_binary(&mut socket).await.is_none(),
-    "knowing a host's public key does not authorize an unpaired device"
-  );
-  assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-  let now = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .unwrap()
-    .as_secs();
-  let code = secret.code_at(now);
-  let (pending, hello) = ClientPairing::start(&host_id, &recipient, &code, now).unwrap();
-  let (mut socket, _) = connect_async(endpoint.as_str()).await.unwrap();
-  socket.send(ClientMessage::Binary(hello.into())).await.unwrap();
-  let (waiting, confirm) = pending.confirm(&next_binary(&mut socket).await.unwrap()).unwrap();
-  socket.send(ClientMessage::Binary(confirm.into())).await.unwrap();
-  let paired = waiting.finish(&next_binary(&mut socket).await.unwrap()).unwrap();
-  assert_eq!(paired.host_public_key, host_identity.public_key());
-  assert_eq!(paired.client_public_key, recipient.public_key());
-  assert!(crate::onboarding::is_authorized(&state_file, &recipient.public_key()).unwrap());
-  drop(socket);
-
-  // A fresh exchange with the accepted time step must fail, even with a new
-  // client key and PAKE ephemeral. Authorization consumes the step locally.
-  let other = NoiseIdentity::generate().unwrap();
-  let (_, replay) = ClientPairing::start(&host_id, &other, &code, now).unwrap();
-  let (mut socket, _) = connect_async(endpoint.as_str()).await.unwrap();
-  socket.send(ClientMessage::Binary(replay.into())).await.unwrap();
-  assert!(next_binary(&mut socket).await.is_none());
-  assert!(!crate::onboarding::is_authorized(&state_file, &other.public_key()).unwrap());
-  drop(socket);
-
+  let device_id = trust_device(&store, &recipient);
   stop.cancel();
   connector_task.await.unwrap().unwrap();
   wait_for(|| !tunnels.online(&host_id)).await;
@@ -756,7 +699,7 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
   let (mut socket, mut channel) = device_request(
     &endpoint,
     &recipient,
-    &paired.host_public_key,
+    &host_identity.public_key(),
     "GET",
     "/api/v1/health",
     &[],
@@ -778,8 +721,8 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
 
   let updates_request = serde_json::json!({
     "request": {
-      "subscription_id": "paired-updates",
-      "session_key": "paired-session",
+      "subscription_id": "encrypted-updates",
+      "session_key": "encrypted-session",
       "level": "all",
       "cursor": null,
       "detail_keys": [],
@@ -843,7 +786,8 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
     device_reply(&mut channel, &next_binary(&mut socket).await.unwrap(), 4),
     InnerMessage::Chunk { .. }
   ));
-  std::fs::write(&state_file, "{}").unwrap();
+  store.revoke_device(&device_id).unwrap();
+  tunnels.sync_private();
   assert!(matches!(
     channel.decrypt(&next_binary(&mut socket).await.unwrap()).unwrap(),
     InnerMessage::Error { .. }
@@ -860,6 +804,7 @@ async fn authenticator_pairing_registers_only_encrypted_hosts_and_persists_trust
 async fn blind_channels_accept_opaque_bytes_and_cancel_only_the_saturated_channel() {
   let (outgoing, mut commands) = mpsc::channel(8);
   let connection = Arc::new(Connection {
+    trust: tokio::sync::watch::channel(None).0,
     capacity: Weak::new(),
     outgoing,
     secure_channels: Mutex::new(HashMap::new()),

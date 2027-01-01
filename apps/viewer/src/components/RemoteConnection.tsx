@@ -6,7 +6,7 @@ import { HostQuickControl } from "./HostSetup";
 import { CloseIcon } from "./Icons";
 import "./ConnectionPanel.css";
 
-/** The same compact connection entry point for direct, Hub, and paired viewers. */
+/** Shared connection controls for direct and Hub viewers. */
 export function RemoteConnection({ name, state, hub_url, method, encrypted = false, transport, children }: {
   name: string;
   state: ConnectionState;

@@ -1,7 +1,6 @@
 import type { DeviceIdentity, CryptoApi } from "./hubCrypto";
-import type { DiscoveryGroup, SavedHubHost } from "./types";
-import { parseMachineAddress } from "./hubAddress";
-import { discoveryGroupKey, validateDiscoveryGroup } from "./hubDiscovery";
+import type { SavedHubHost } from "./types";
+import { isHostId, isMachineAddress } from "./hubAddress";
 export type { SavedHubHost } from "./types";
 export interface HubDeviceRecord {
   version: 2;
@@ -9,16 +8,12 @@ export interface HubDeviceRecord {
   hosts: SavedHubHost[];
   selected_host_id: string | null;
 }
-export interface LegacyHubDeviceRecord extends Omit<HubDeviceRecord, "version"> {
-  version: 1;
-  device_secret: string;
-}
-export type StoredHubDeviceRecord = HubDeviceRecord | LegacyHubDeviceRecord;
 export interface DeviceStorage {
-  update(hub_url: string, change: (record: StoredHubDeviceRecord | undefined) => HubDeviceRecord): Promise<HubDeviceRecord>;
+  update(hub_url: string, change: (record: HubDeviceRecord | undefined) => HubDeviceRecord): Promise<HubDeviceRecord>;
 }
 const KEY = /^[A-Za-z0-9_-]{43}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// A removed host keeps its pin, even when the live directory is full.
+const MAX_MACHINE_PINS = 64 + 1024;
 
 export function canonicalHubUrl(value: string): string {
   const url = new URL(value);
@@ -32,56 +27,42 @@ export function canonicalHubUrl(value: string): string {
   }
   return url.origin;
 }
+
+export function validMachineName(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && new TextEncoder().encode(value).length <= 128
+    && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+}
 export function validateHost(host: SavedHubHost): SavedHubHost {
-  if (!UUID.test(host.host_id) || !KEY.test(host.host_public_key)) throw new Error("Invalid machine reference.");
-  if (host.machine_address !== undefined) parseMachineAddress(host.machine_address);
-  if (host.name !== undefined && (typeof host.name !== "string" || !host.name.trim() || new TextEncoder().encode(host.name).length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(host.name))) {
-    throw new Error("Invalid saved machine name.");
+  if (!isHostId(host?.host_id) || typeof host.host_public_key !== "string" || !KEY.test(host.host_public_key)) {
+    throw new Error("Invalid machine identity.");
   }
+  if (host.machine_address !== undefined && !isMachineAddress(host.machine_address)) throw new Error("Invalid machine address.");
+  if (host.name !== undefined && !validMachineName(host.name)) throw new Error("Invalid machine name.");
   return {
     host_id: host.host_id, host_public_key: host.host_public_key,
     ...(host.machine_address === undefined ? {} : { machine_address: host.machine_address }),
     ...(host.name === undefined ? {} : { name: host.name }),
-    ...(host.discovery_group === undefined ? {} : { discovery_group: validateDiscoveryGroup(host.discovery_group) }),
   };
 }
 export function machineReference(host: SavedHubHost): string {
   return `${host.machine_address ?? host.host_id}@${host.host_public_key}`;
 }
 export function hubHostLabel(host: SavedHubHost): string {
-  return host.machine_address ?? host.name ?? `Machine ${host.host_id.slice(0, 8)}`;
-}
-export function parseMachineReference(value: string): SavedHubHost {
-  const match = /^([^@]+)@([^@]+)$/.exec(value.trim());
-  if (!match) throw new Error("Paste the complete machine reference printed by the host connector.");
-  return validateHost({ host_id: match[1], host_public_key: match[2] });
-}
-function validateRecord(record: StoredHubDeviceRecord, hub_url: string): HubDeviceRecord {
-  if (!record || (record.version !== 1 && record.version !== 2) || record.hub_url !== hub_url
-    || (record.version === 1 && !KEY.test(record.device_secret))
-    || !Array.isArray(record.hosts) || record.hosts.length > 64) throw new Error("Saved device state is invalid. Restore it before reconnecting.");
-  const hosts = record.hosts.map(validateHost);
-  if (new Set(hosts.map((host) => host.host_id)).size !== hosts.length
-    || new Set(hosts.flatMap((host) => host.machine_address ? [host.machine_address] : [])).size !== hosts.filter((host) => host.machine_address).length
-    || (record.selected_host_id !== null && !hosts.some((host) => host.host_id === record.selected_host_id))) {
-    throw new Error("Saved device state is invalid. Restore it before reconnecting.");
-  }
-  // Drop legacy private keys atomically while retaining independently pinned hosts.
-  return { version: 2, hub_url, hosts, selected_host_id: record.selected_host_id };
+  return host.name ?? host.machine_address ?? `Machine ${host.host_id.slice(0, 8)}`;
 }
 
-function mergeHost(hosts: SavedHubHost[], host: SavedHubHost, require_existing = false): SavedHubHost[] {
-  const previous = hosts.find((entry) => entry.host_id === host.host_id);
-  if (!previous && require_existing) throw new Error("This machine was forgotten. Pair it again before saving its address.");
-  if (previous && previous.host_public_key !== host.host_public_key) throw new Error("This machine's saved encryption key changed. Verify its identity before pairing again.");
-  if (host.machine_address && hosts.some((entry) => entry.host_id !== host.host_id && entry.machine_address === host.machine_address)) {
-    throw new Error("This address belongs to another remembered machine. Its saved identity was preserved.");
-  }
-  if (!require_existing && previous?.machine_address && host.machine_address && previous.machine_address !== host.machine_address) {
-    throw new Error("This machine's saved address changed. Its saved identity was preserved.");
-  }
-  if (!previous && hosts.length >= 64) throw new Error("Remove a saved machine before adding another.");
-  return previous ? hosts.map((entry) => entry.host_id === host.host_id ? { ...entry, ...host } : entry) : [...hosts, host];
+function validateRecord(record: HubDeviceRecord | undefined, hub_url: string): HubDeviceRecord {
+  const invalid = new Error("Invalid saved machine pins. Restore the browser’s site data or clear it and sign in again.");
+  if (record?.version !== 2 || record.hub_url !== hub_url
+    || !Array.isArray(record.hosts) || record.hosts.length > MAX_MACHINE_PINS) throw invalid;
+  const hosts = record.hosts.map((pin) => {
+    const { host_id, host_public_key } = validateHost(pin);
+    if (Object.keys(pin).length !== 2) throw invalid;
+    return { host_id, host_public_key };
+  });
+  if (new Set(hosts.map((host) => host.host_id)).size !== hosts.length
+    || (record.selected_host_id !== null && !hosts.some((host) => host.host_id === record.selected_host_id))) throw invalid;
+  return { version: 2, hub_url, hosts, selected_host_id: record.selected_host_id };
 }
 
 export class IndexedDeviceStorage implements DeviceStorage {
@@ -97,7 +78,7 @@ export class IndexedDeviceStorage implements DeviceStorage {
     });
     return this.database;
   }
-  async update(hub_url: string, change: (record: StoredHubDeviceRecord | undefined) => HubDeviceRecord): Promise<HubDeviceRecord> {
+  async update(hub_url: string, change: (record: HubDeviceRecord | undefined) => HubDeviceRecord): Promise<HubDeviceRecord> {
     const database = await this.open();
     return new Promise((resolve, reject) => {
       const transaction = database.transaction("devices", "readwrite");
@@ -106,7 +87,7 @@ export class IndexedDeviceStorage implements DeviceStorage {
       let result: HubDeviceRecord;
       let failure: unknown;
       read.onsuccess = () => {
-        try { result = change(read.result as StoredHubDeviceRecord | undefined); store.put(result); }
+        try { result = change(read.result as HubDeviceRecord | undefined); store.put(result); }
         catch (error) { failure = error; transaction.abort(); }
       };
       transaction.oncomplete = () => resolve(result);
@@ -134,62 +115,29 @@ export class HubDeviceStore {
   get hosts(): SavedHubHost[] { return this.record.hosts.map(validateHost); }
   get selected_host_id(): string | null { return this.record.selected_host_id; }
   async refresh(): Promise<void> {
-    this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
-      return current;
-    });
+    this.record = await this.storage.update(this.hub_url, (stored) => validateRecord(stored, this.hub_url));
   }
-  async saveHost(host: SavedHubHost): Promise<void> {
-    host = validateHost(host);
+  /** Pin a private directory in one transaction. Display names come from the
+   * current roster. A removed machine keeps its original identity pin. */
+  async pinDirectory(machines: SavedHubHost[]): Promise<void> {
     this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
-      return { ...current, hosts: mergeHost(current.hosts, host) };
-    });
-  }
-  async rememberMetadata(host: SavedHubHost): Promise<void> {
-    host = validateHost(host);
-    if (!host.machine_address || !host.name) throw new Error("Machine address and name are required.");
-    this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
-      // Metadata cannot recreate a pin forgotten in another tab, or change
-      // which machine the user selected while directory lookup was pending.
-      const previous = current.hosts.find((entry) => entry.host_id === host.host_id);
-      return { ...current, hosts: mergeHost(current.hosts, { ...host, discovery_group: previous?.discovery_group }, true) };
-    });
-  }
-  async rememberDiscoveryGroup(host: SavedHubHost, group: DiscoveryGroup | null): Promise<void> {
-    const verified = group === null ? undefined : validateDiscoveryGroup(group);
-    this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
-      const previous = current.hosts.find((entry) => entry.host_id === host.host_id);
-      if (!previous) throw new Error("This machine was forgotten. Pair it again before saving its group.");
-      if (previous.host_public_key !== host.host_public_key) throw new Error("This machine's saved encryption key changed.");
-      return { ...current, hosts: current.hosts.map((entry) => entry.host_id === host.host_id ? { ...entry, discovery_group: verified } : entry) };
-    });
-  }
-  async retireDiscoveryGroup(group: DiscoveryGroup): Promise<void> {
-    const key = discoveryGroupKey(validateDiscoveryGroup(group));
-    this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
-      return { ...current, hosts: current.hosts.map((host) => {
-        if (!host.discovery_group || discoveryGroupKey(host.discovery_group) !== key) return host;
-        const retained = { ...host };
-        delete retained.discovery_group;
-        return retained;
-      }) };
+      const current = validateRecord(stored, this.hub_url);
+      const pins = new Map(current.hosts.map((host) => [host.host_id, host]));
+      for (const machine of machines) {
+        const { host_id, host_public_key } = validateHost(machine);
+        const saved = pins.get(host_id);
+        if (saved && saved.host_public_key !== host_public_key) throw new Error("A machine’s encryption key changed. Its saved identity was preserved.");
+        pins.set(host_id, { host_id, host_public_key });
+      }
+      if (pins.size > MAX_MACHINE_PINS) throw new Error("This browser has reached its machine pin limit.");
+      return { ...current, hosts: [...pins.values()] };
     });
   }
   async selectHost(host_id: string | null): Promise<void> {
     this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
+      const current = validateRecord(stored, this.hub_url);
       if (host_id !== null && !current.hosts.some((host) => host.host_id === host_id)) throw new Error("This machine is not saved on this device.");
       return { ...current, selected_host_id: host_id };
-    });
-  }
-  async forgetHost(host_id: string): Promise<void> {
-    this.record = await this.storage.update(this.hub_url, (stored) => {
-      const current = validateRecord(stored!, this.hub_url);
-      return { ...current, hosts: current.hosts.filter((host) => host.host_id !== host_id), selected_host_id: current.selected_host_id === host_id ? null : current.selected_host_id };
     });
   }
 }

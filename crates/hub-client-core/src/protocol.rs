@@ -30,8 +30,6 @@ pub enum Frame {
     public_key: String,
     name: String,
     allow_control: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    discovery_group: Option<crate::discovery::DiscoveryGroup>,
     signature: String,
   },
   /// Advisory registration failure. Never changes endpoint-owned trust.
@@ -41,6 +39,13 @@ pub enum Frame {
   Ready {
     host_id: String,
     allow_control: bool,
+  },
+  /// Only accepted by a connector explicitly enrolled in a private Hub.
+  /// The authenticated connector socket carries full replacements, never deltas.
+  PrivateTrust {
+    host_id: String,
+    host_public_key: String,
+    devices: Vec<crate::private::DeviceGrant>,
   },
   /// Opaque, end-to-end authenticated channels. The Hub never parses records.
   SecureOpen {
@@ -80,29 +85,6 @@ pub fn registration_proof(nonce: &str, host_id: &str, public_key: &str, name: &s
     allow_control,
   ))
   .expect("string tuple")
-}
-
-pub fn discovery_registration_proof(
-  nonce: &str,
-  host_id: &str,
-  public_key: &str,
-  name: &str,
-  allow_control: bool,
-  discovery_group: Option<&crate::discovery::DiscoveryGroup>,
-) -> Vec<u8> {
-  match discovery_group {
-    None => registration_proof(nonce, host_id, public_key, name, allow_control),
-    Some(group) => serde_json::to_vec(&(
-      "tokn-hub-discovery-host-v1",
-      nonce,
-      host_id,
-      public_key,
-      name,
-      allow_control,
-      group,
-    ))
-    .expect("validated discovery registration tuple"),
-  }
 }
 
 pub fn valid_host_uuid(host_id: &str) -> bool {
@@ -161,7 +143,7 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
 }
 
 /// Runtime configuration/lifecycle is a separate host administration capability.
-/// Keep it out of `allowed_route`: paired devices must never inherit process
+/// Keep it out of `allowed_route`: trusted devices must never inherit process
 /// administration from their agent-input permission.
 pub fn runtime_management_route(method: &str, path: &str) -> bool {
   method == "POST"
@@ -278,7 +260,7 @@ mod tests {
   }
 
   #[test]
-  fn runtime_routes_require_an_independent_paired_host_permission() {
+  fn runtime_routes_require_an_independent_host_permission() {
     for command in [
       "get_rpc_runtime_profiles",
       "validate_rpc_runtime_profile",

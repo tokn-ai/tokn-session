@@ -21,17 +21,16 @@ vi.mock("../lib/platform", async (original) => ({
   invokeHost: vi.fn(),
   listenHost: vi.fn().mockResolvedValue(vi.fn()),
 }));
-vi.mock("../components/HubAccess", () => ({ HubAccess: ({ initial_hub_url, startup_host_id, on_local, on_machine_open, on_hub_ready, local_error, desktop_machines, account_control }: {
+vi.mock("../components/HubAccess", () => ({ HubAccess: ({ initial_hub_url, startup_host_id, on_local, on_machine_open, on_hub_ready, local_error, desktop_machines }: {
   initial_hub_url: string; startup_host_id: string | null; on_local: () => void; local_error?: string;
   on_machine_open: (selection: HubMachineSelection) => void; on_hub_ready: (hub_url: string) => void;
-  account_control?: import("react").ReactNode;
   desktop_machines?: (before_open: () => void) => import("react").ReactNode;
 }) => <main><h1>Machines</h1><p>Hub: {initial_hub_url}</p><p>Reopen: {startup_host_id ?? "none"}</p>
-  {account_control}
   {desktop_machines?.(() => {})}
   {local_error && <p role="alert">{local_error}</p>}<button onClick={on_local}>Open This machine</button>
   <button onClick={() => on_machine_open(selection)}>Open remote machine</button>
   <button onClick={() => on_hub_ready("https://other.example")}>Load another Hub</button>
+  <button onClick={() => on_hub_ready("https://private.example")}>Load private Hub</button>
 </main> }));
 vi.mock("./ViewerPage", () => ({ ViewerPage: ({ on_open_machines, remote, machine_label, connection }: {
   on_open_machines: () => void; remote?: boolean; machine_label?: string; connection?: import("react").ReactNode;
@@ -226,26 +225,11 @@ it("reopens the exact remembered remote without initializing local sessions", ()
   expect(readMachinePreferences().selected_machine).toEqual(selection);
 });
 
-it("opens a desktop viewer approval in the browser and cancels the same attempt when dismissed", async () => {
-  const hub_url = "https://other.example";
-  vi.mocked(invoke).mockImplementation(async (command) => {
-    if (command === "hub_account_status") return { supported: true } as never;
-    if (command === "hub_account_login_start") return {
-      user_code: "ABCD-EFGH", verification_url: `${hub_url}/account?user_code=ABCD-EFGH&device=viewer`,
-      expires_at: Math.floor(Date.now() / 1000) + 120, interval_ms: 5000,
-    } as never;
-    return undefined as never;
-  });
+it("remembers private Hubs without looking for a Hub account", () => {
   render(<DesktopWorkspace />);
-  fireEvent.click(screen.getByRole("button", { name: "Load another Hub" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
-  expect(await screen.findByText("ABCD-EFGH")).toBeVisible();
-  const start = vi.mocked(invoke).mock.calls.find(([command]) => command === "hub_account_login_start")?.[1];
-  expect(start).toMatchObject({ hub_url, attempt_id: expect.any(String) });
-  fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("hub_account_login_open", start));
-  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("hub_account_login_cancel", start));
+  fireEvent.click(screen.getByRole("button", { name: "Load private Hub" }));
+  expect(readMachinePreferences().hub_urls).toContain("https://private.example");
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "hub_account_status")).toBe(false);
 });
 
 it("opens local sessions only after initialization succeeds and remembers Local for restart", async () => {

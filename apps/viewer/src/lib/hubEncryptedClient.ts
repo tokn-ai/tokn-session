@@ -1,10 +1,9 @@
-import { credentialJson, creationOptions, decodeBase64Url, requestOptions } from "./hub";
+import { decodeBase64Url } from "./hub";
 import type { CryptoApi, DeviceIdentity, NoiseChannel } from "./hubCrypto";
 import { canonicalHubUrl, validateHost, type SavedHubHost } from "./hubDeviceStore";
 import { VIEWER_API_VERSION, eventFrameLimit, parseEvent, type ConnectionState, type UnlistenFn, type ViewerClient } from "./transport";
 import { browserDirectPeer, browserSocket, disconnected, PeerRetiredError, RelayCarrier, type DirectPeer, type DirectPeerFactory, type RecordCarrier, type RecordTransport } from "./hubTransport";
-import type { DiscoveryGroup, TransportState } from "./types";
-import { validateDiscoveryGroup } from "./hubDiscovery";
+import type { TransportState } from "./types";
 import type { SocketFactory } from "./hubTransport";
 import { createUuid } from "./id";
 import { HUB_CHUNK_BYTES, MAX_HUB_STREAMS, HubSession, type HubStream, type HubFrame } from "./hubSession";
@@ -13,52 +12,13 @@ export type { SocketFactory } from "./hubTransport";
 const MAX_BODY = 1024 * 1024;
 const MAX_RESPONSE = 128 * 1024 * 1024;
 const REQUEST_TIMEOUT = 120_000;
-type Message = HubFrame;
 type Handler = (event: { payload: unknown }) => void;
-export interface PasskeyProvider {
-  create(options: Parameters<typeof creationOptions>[0], signal: AbortSignal): Promise<Record<string, unknown>>;
-  get(options: Parameters<typeof requestOptions>[0], signal: AbortSignal): Promise<Record<string, unknown>>;
-}
-export const browserPasskeys: PasskeyProvider = {
-  async create(options, signal) {
-    if (!navigator.credentials || !window.PublicKeyCredential) throw new Error("Passkeys require HTTPS (or localhost) and a supported browser.");
-    const credential = await navigator.credentials.create({ publicKey: creationOptions(options), signal });
-    if (!credential) throw new Error("No passkey was created.");
-    return credentialJson(credential as PublicKeyCredential);
-  },
-  async get(options, signal) {
-    if (!navigator.credentials || !window.PublicKeyCredential) throw new Error("Passkeys require HTTPS (or localhost) and a supported browser.");
-    const credential = await navigator.credentials.get({ publicKey: requestOptions(options), signal });
-    if (!credential) throw new Error("No passkey was selected.");
-    return credentialJson(credential as PublicKeyCredential);
-  },
-};
-
 const aborted = disconnected;
 function socketUrl(hub_url: string, host_id: string): string {
   const url = new URL(canonicalHubUrl(hub_url));
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.pathname = `/hub/v1/secure/${encodeURIComponent(host_id)}`;
   return url.toString();
-}
-
-export async function pairHubHost(hub_url: string, host_id: string, code: string, identity: DeviceIdentity, crypto: CryptoApi, signal: AbortSignal, factory: SocketFactory = browserSocket): Promise<SavedHubHost> {
-  const socket = await new RelayCarrier(socketUrl(hub_url, host_id), factory).open(signal);
-  let pairing: ReturnType<CryptoApi["ClientPairing"]["start"]> | undefined;
-  let confirmation: ReturnType<NonNullable<typeof pairing>["confirm"]> | undefined;
-  try {
-    pairing = crypto.ClientPairing.start(host_id, identity, code, Math.floor(Date.now() / 1000));
-    socket.send(pairing.record());
-    const reply = await socket.read(15_000);
-    const current_pairing = pairing; pairing = undefined;
-    confirmation = current_pairing.confirm(reply);
-    socket.send(confirmation.record());
-    const ack = await socket.read(15_000);
-    const current_confirmation = confirmation; confirmation = undefined;
-    const result = JSON.parse(current_confirmation.finish(ack)) as SavedHubHost;
-    if (result.host_id !== host_id) throw new Error("Pairing confirmed a different machine.");
-    return validateHost(result);
-  } finally { socket.close(); pairing?.free(); confirmation?.free(); }
 }
 
 async function openChannel(host: SavedHubHost, identity: DeviceIdentity, crypto: CryptoApi, signal: AbortSignal, carrier: RecordCarrier): Promise<{ socket: RecordTransport; channel: NoiseChannel }> {
@@ -77,58 +37,6 @@ async function openChannel(host: SavedHubHost, identity: DeviceIdentity, crypto:
   finally { initiator?.free(); }
 }
 
-/** Refresh group metadata only through a channel pinned to an authorized host. */
-export async function readHubDiscoveryGroup(hub_url: string, host: SavedHubHost, identity: DeviceIdentity, crypto: CryptoApi, signal: AbortSignal, factory: SocketFactory = browserSocket): Promise<DiscoveryGroup | null> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  if (signal.aborted) abort();
-  signal.addEventListener("abort", abort, { once: true });
-  const deadline = setTimeout(abort, 5000);
-  let opened: { socket: RecordTransport; channel: NoiseChannel } | undefined;
-  try {
-    opened = await openChannel(host, identity, crypto, controller.signal, new RelayCarrier(socketUrl(hub_url, host.host_id), factory));
-    opened.socket.send(opened.channel.encrypt_json(JSON.stringify({ type: "discovery_request" })));
-    const message = receiveMessage(opened.channel, await opened.socket.read(5000));
-    if (controller.signal.aborted) throw aborted();
-    return discoveryGroupFrom(message);
-  } finally {
-    opened?.socket.close(); opened?.channel.free();
-    clearTimeout(deadline); signal.removeEventListener("abort", abort);
-  }
-}
-function discoveryGroupFrom(message: HubFrame): DiscoveryGroup | null {
-  if (message.type !== "discovery_response" || !("group" in message)) throw new Error("Machine returned invalid discovery metadata.");
-  return message.group === null ? null : validateDiscoveryGroup(message.group);
-}
-
-function receiveMessage(channel: NoiseChannel, record: Uint8Array): Message {
-  const message = JSON.parse(channel.decrypt_json(record)) as Message;
-  if (message.type === "error") throw new Error(String(message.message));
-  return message;
-}
-
-/** Passkey ceremonies remain inside one host-authenticated Noise channel. */
-export async function authenticateHubHost(hub_url: string, host: SavedHubHost, identity: DeviceIdentity, crypto: CryptoApi, register: boolean, signal: AbortSignal, provider: PasskeyProvider = browserPasskeys, factory: SocketFactory = browserSocket): Promise<void> {
-  const { socket, channel } = await openChannel(host, identity, crypto, signal, new RelayCarrier(socketUrl(hub_url, host.host_id), factory));
-  try {
-    const flow = register ? "register" : "login";
-    socket.send(channel.encrypt_json(JSON.stringify({ type: "auth_request", operation: `${flow}_start`, payload: {} })));
-    const start = receiveMessage(channel, await socket.read(30_000));
-    if (start.type !== "auth_response") throw new Error("Machine returned an unexpected passkey challenge.");
-    const payload = start.payload as { options: { publicKey: Parameters<typeof creationOptions>[0] | Parameters<typeof requestOptions>[0] } };
-    const credential = register
-      ? await provider.create(payload.options.publicKey as Parameters<typeof creationOptions>[0], signal)
-      : await provider.get(payload.options.publicKey as Parameters<typeof requestOptions>[0], signal);
-    if (signal.aborted) throw aborted();
-    socket.send(channel.encrypt_json(JSON.stringify({ type: "auth_request", operation: `${flow}_finish`, payload: { credential } })));
-    const finish = receiveMessage(channel, await socket.read(30_000));
-    if (finish.type !== "auth_response" || (finish.payload as { authorized?: boolean }).authorized !== true) {
-      throw new Error("Machine did not confirm passkey authentication.");
-    }
-    const confirmed = finish.payload as { device_public_key?: string };
-    if (confirmed.device_public_key && confirmed.device_public_key !== identity.public_key()) throw new Error("Machine authorized a different device identity.");
-  } finally { socket.close(); channel.free(); }
-}
 
 export class EncryptedHubClient implements ViewerClient {
   readonly endpoint: string;
@@ -252,10 +160,6 @@ export class EncryptedHubClient implements ViewerClient {
     const session = this.sessions.get(carrier);
     this.sessions.delete(carrier);
     void session?.then((session) => drain ? session.retire() : session.close(), () => {});
-  }
-
-  async discoveryGroup(signal: AbortSignal): Promise<DiscoveryGroup | null> {
-    return discoveryGroupFrom(await this.control({ type: "discovery_request" }, this.direct ?? this.relay, 5000, signal));
   }
 
   private async request(method: string, command: string, payload?: unknown, carrier: RecordCarrier = this.direct ?? this.relay) {

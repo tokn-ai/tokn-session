@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { EncryptedHubClient, authenticateHubHost, pairHubHost, readHubDiscoveryGroup, type SocketFactory } from "./hubEncryptedClient";
+import { EncryptedHubClient, type SocketFactory } from "./hubEncryptedClient";
 import type { CryptoApi, DeviceIdentity } from "./hubCrypto";
 import { VIEWER_API_VERSION } from "./transport";
 import { encodeBase64Url } from "./hub";
@@ -7,14 +7,13 @@ import { PeerRetiredError, RelayCarrier, type DirectPeer, type DirectPeerFactory
 
 const viewerHealth = JSON.stringify({ version: VIEWER_API_VERSION });
 const host = { host_id: "550e8400-e29b-41d4-a716-446655440000", host_public_key: "H".repeat(43) };
-const identity: DeviceIdentity = { public_key: () => "D".repeat(43), export_secret: () => "S".repeat(43), free: () => {} };
+const identity: DeviceIdentity = { public_key: () => "D".repeat(43), free: () => {} };
 const encode = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
 const decode = (value: Uint8Array) => new TextDecoder().decode(value);
 const bytes = (value: string) => encodeBase64Url(new TextEncoder().encode(value).buffer);
 function crypto(): CryptoApi {
   return {
-    DeviceIdentity: { generate: () => identity, from_secret: () => identity },
-    ClientPairing: { start: () => ({ record: () => encode("pair"), free: vi.fn(), confirm: () => ({ record: () => encode("confirm"), free: vi.fn(), finish: () => JSON.stringify(host) }) }) },
+    DeviceIdentity: { generate: () => identity },
     NoiseInitiator: { start: (_identity, pin) => ({ record: () => encode("noise"), free: vi.fn(), finish: (reply) => {
       if (decode(reply) !== "noise-reply") throw new Error("bad pin");
       return { encrypt_json: (message) => encode(message), decrypt_json: (record) => decode(record), remote_public_key: () => pin, free: vi.fn() };
@@ -39,8 +38,6 @@ class TestSocket {
   send(record: Uint8Array) {
     const wire = decode(record);
     if (wire === "noise") { this.handshakes++; this.push("noise-reply"); return; }
-    if (wire === "pair") { this.push("host-pair"); return; }
-    if (wire === "confirm") { this.push("host-ack"); return; }
     const envelope = JSON.parse(wire) as Record<string, unknown>;
     this.envelopes.push(envelope);
     this.stream_id = envelope.type === "stream" ? Number(envelope.stream_id) : undefined;
@@ -108,49 +105,6 @@ it("stops at health when the machine uses the previous timeline protocol", async
   await expect(EncryptedHubClient.connect("https://hub.example", host, identity, crypto(), undefined, factory))
     .rejects.toThrow("unsupported viewer API version");
   expect(sockets.map((socket) => socket.request?.path)).toEqual(["/api/v1/health"]);
-  expect(sockets[0].closed).toBe(true);
-});
-
-it("pairs directly through Hub and returns only a host-confirmed machine pin", async () => {
-  const { factory, sockets } = harness();
-  expect(await pairHubHost("https://hub.example", host.host_id, "123456", identity, crypto(), new AbortController().signal, factory)).toEqual(host);
-  expect(sockets[0].url).toBe(`wss://hub.example/hub/v1/secure/${host.host_id}`);
-  expect(sockets[0].closed).toBe(true);
-});
-
-it("reads discovery metadata through a pinned encrypted exchange and closes its socket", async () => {
-  const group = { namespace: "personal", secret_digest: "A".repeat(43) };
-  const { factory, sockets } = harness((socket, message) => {
-    if (message.type === "discovery_request") socket.push({ type: "discovery_response", group });
-  });
-  expect(await readHubDiscoveryGroup("https://hub.example", host, identity, crypto(), new AbortController().signal, factory)).toEqual(group);
-  expect(sockets[0].messages).toEqual([{ type: "discovery_request" }]);
-  expect(sockets[0].closed).toBe(true);
-});
-
-it("bounds old-host discovery metadata waits and closes the abandoned encrypted exchange", async () => {
-  vi.useFakeTimers();
-  const { factory, sockets } = harness(() => {});
-  const pending = readHubDiscoveryGroup("https://hub.example", host, identity, crypto(), new AbortController().signal, factory);
-  const rejected = expect(pending).rejects.toThrow();
-  await vi.advanceTimersByTimeAsync(5000);
-  await rejected;
-  expect(sockets[0].closed).toBe(true);
-});
-
-it("keeps passkey start and finish on one encrypted channel bound to its own device", async () => {
-  const { factory, sockets } = harness((socket, message) => {
-    if (message.operation === "login_start") socket.push({ type: "auth_response", payload: { options: { publicKey: { challenge: "challenge" } } } });
-    if (message.operation === "login_finish") socket.push({ type: "auth_response", payload: { authorized: true, registered: false, device_public_key: identity.public_key() } });
-  });
-  const get = vi.fn().mockResolvedValue({ id: "credential" });
-  await authenticateHubHost("https://hub.example", host, identity, crypto(), false, new AbortController().signal, { create: vi.fn(), get }, factory);
-  expect(sockets).toHaveLength(1);
-  expect(sockets[0].messages).toEqual([
-    { type: "auth_request", operation: "login_start", payload: {} },
-    { type: "auth_request", operation: "login_finish", payload: { credential: { id: "credential" } } },
-  ]);
-  expect(get).toHaveBeenCalledWith({ challenge: "challenge" }, expect.any(AbortSignal));
   expect(sockets[0].closed).toBe(true);
 });
 
@@ -312,34 +266,30 @@ it("applies one request deadline including the wait for response headers", async
   expect(sockets[0].messages).toContainEqual({ type: "cancel" }); client.close();
 });
 
-it("uses one handshake for health, discovery, an event stream and interleaved commands", async () => {
+it("uses one handshake for health, an event stream and interleaved commands", async () => {
   const { factory, sockets } = harness((socket, message) => {
-    if (message.type === "discovery_request") socket.push({ type: "discovery_response", group: null });
     if (message.type === "request_end" && ["/api/v1/events", "/api/v1/health"].includes(String(socket.request?.path))) viewerReply(socket);
   });
   const client = await EncryptedHubClient.connect("https://hub.example", host, identity, crypto(), undefined, factory);
   const event = vi.fn();
   await client.listen("session-updated", event);
-  await expect(client.discoveryGroup(new AbortController().signal)).resolves.toBeNull();
   const listing = client.invoke("list_sessions");
   const progress = client.invoke("get_session_index_progress");
   const socket = sockets[0];
   await vi.waitFor(() => expect(socket.messages.filter((message) => message.type === "request_end")).toHaveLength(4));
   expect(sockets).toHaveLength(1);
   expect(socket.handshakes).toBe(1);
-  const opening = socket.envelopes.filter((envelope) => ["device_request", "discovery_request"].includes(
-    String((envelope.frame as Record<string, unknown>).type),
-  ));
-  expect(opening.map((envelope) => envelope.stream_id)).toEqual([1, 2, 3, 4, 5]);
+  const opening = socket.envelopes.filter((envelope) => (envelope.frame as Record<string, unknown>).type === "device_request");
+  expect(opening.map((envelope) => envelope.stream_id)).toEqual([1, 2, 3, 4]);
   const header = { type: "response", status: 200, content_type: "application/json" };
-  socket.push(header, 5);
   socket.push(header, 4);
-  socket.push({ type: "chunk", data: bytes('{"progress":1}') }, 5);
+  socket.push(header, 3);
+  socket.push({ type: "chunk", data: bytes('{"progress":1}') }, 4);
   socket.push({ type: "chunk", data: bytes("event: session-updated\ndata: 12\n\n") }, 2);
-  socket.push({ type: "end" }, 5);
-  await expect(progress).resolves.toEqual({ progress: 1 });
-  socket.push({ type: "chunk", data: bytes('["s1"]') }, 4);
   socket.push({ type: "end" }, 4);
+  await expect(progress).resolves.toEqual({ progress: 1 });
+  socket.push({ type: "chunk", data: bytes('["s1"]') }, 3);
+  socket.push({ type: "end" }, 3);
   await expect(listing).resolves.toEqual(["s1"]);
   expect(event).toHaveBeenCalledExactlyOnceWith({ payload: 12 });
   client.close();
@@ -359,18 +309,20 @@ it("shares a handshake in flight and limits the number of concurrent streams", a
   client.close();
 });
 
-it("discards a late discovery response after cancellation and keeps concurrent commands alive", async () => {
+it("discards a late response after timeout and keeps concurrent commands alive", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { factory, sockets } = harness(() => {});
   const client = new EncryptedHubClient("https://hub.example", host, identity, crypto(), factory);
-  const abort = new AbortController();
-  const discovery = client.discoveryGroup(abort.signal);
-  const listing = client.invoke("list_sessions");
+  const expired = expect(client.invoke("list_sessions")).rejects.toThrow("timed out");
   await vi.waitFor(() => expect(sockets[0]?.messages).toContainEqual({ type: "request_end" }));
-  abort.abort();
-  await expect(discovery).rejects.toThrow("disconnected");
+  await vi.advanceTimersByTimeAsync(60_000);
+  const listing = client.invoke("list_sessions");
+  await vi.waitFor(() => expect(sockets[0].streams.size).toBe(2));
+  await vi.advanceTimersByTimeAsync(60_000);
+  await expired;
   const socket = sockets[0];
-  await vi.waitFor(() => expect(socket.envelopes).toContainEqual({ type: "stream", stream_id: 1, frame: { type: "cancel" } }));
-  socket.push({ type: "discovery_response", group: null }, 1);
+  expect(socket.envelopes).toContainEqual({ type: "stream", stream_id: 1, frame: { type: "cancel" } });
+  socket.push({ type: "response", status: 200, content_type: "application/json" }, 1);
   socket.push({ type: "response", status: 200, content_type: "application/json" }, 2);
   socket.push({ type: "chunk", data: bytes('["s2"]') }, 2);
   socket.push({ type: "end" }, 2);

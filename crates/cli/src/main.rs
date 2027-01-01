@@ -1,5 +1,6 @@
 mod args;
 mod browser;
+mod hub;
 mod reading;
 mod runtime;
 mod session_control;
@@ -30,6 +31,7 @@ fn run() -> Result<(), String> {
         DaemonCommand::Stop => runtime.block_on(tokn_session_daemon::stop()),
       }
     }
+    Command::HubQr(options) => hub::qr(&options),
     Command::Runtime(command) => command.run(),
     Command::Tools(command) => command.run(),
     Command::Help => {

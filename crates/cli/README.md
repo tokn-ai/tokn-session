@@ -23,6 +23,11 @@ a root session with its children. Unknown provider records remain visible in
 normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
 
+With `tokn-session-hub` installed alongside the CLI or on `PATH`, run
+`tokn-session hub qr` to [open the saved Hub on a phone](../../docs/hub.md#open-the-hub-on-a-phone).
+It reads the saved origin from `~/.tokn/sessions/hub/`. Use `--hub` to choose
+an explicit HTTPS origin or `--state-dir` for a different directory.
+
 `resume` opens the terminal session picker. Supply a session ID or path to open
 its history directly. The browser follows the latest committed window. Page Up
 and Page Down move across overlapping windows. Press `G` for the latest turns

@@ -3,7 +3,7 @@ name = "tokn-hub-client-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Portable pairing and Noise encryption for native and browser clients."
+description = "Portable Hub directory types and Noise encryption for native and browser clients."
 readme = "README.md"
 license.workspace = true
 repository.workspace = true
@@ -16,21 +16,15 @@ default = ["browser"]
 # The browser wrapper uses JS entropy. Wasmi guests disable default features and
 # supply fresh host entropy explicitly to the portable cryptographic APIs.
 browser = ["system-rng", "dep:wasm-bindgen", "dep:getrandom02", "dep:getrandom03"]
-system-rng = ["rand/getrandom", "snow/use-getrandom", "spake2/getrandom"]
+system-rng = ["rand/getrandom", "snow/use-getrandom"]
 
 [dependencies]
 base64 = "0.22"
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-data-encoding = "2"
-hkdf = "0.12"
-hmac = "0.12"
 rand = { version = "0.8", default-features = false, features = ["alloc", "std_rng"] }
 rand_chacha = "0.3"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519"] }
-spake2 = { version = "0.4", default-features = false }
 url = "2"
 uuid = "1"
 zeroize = "1"
@@ -39,7 +33,6 @@ zeroize = "1"
 libc = "0.2"
 rand = { version = "0.8", features = ["std"] }
 snow = { version = "0.10", default-features = false, features = ["use-getrandom"] }
-spake2 = { version = "0.4", features = ["getrandom"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"], optional = true }

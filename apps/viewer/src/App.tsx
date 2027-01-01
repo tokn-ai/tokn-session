@@ -3,10 +3,9 @@ import "./App.css";
 import { RemoteConnection } from "./components/RemoteConnection";
 import { ViewerPage } from "./pages/ViewerPage";
 import { isDesktop, RemoteClient, selectMachine, type ConnectionState } from "./lib/transport";
-import { PairedConnection } from "./components/PairedConnection";
+import { InstalledHubConnection } from "./components/InstalledHubConnection";
 import { detectHub, hubErrorMessage, type HubStatus } from "./lib/hub";
 import { BrowserHub } from "./pages/BrowserHub";
-import { NativePasskey } from "./components/NativePasskey";
 import { DesktopWorkspace } from "./pages/DesktopWorkspace";
 import { RemoteWorkspace } from "./pages/RemoteWorkspace";
 import { viewerHost } from "./lib/platform";
@@ -112,8 +111,7 @@ interface AppProps { initial_token?: string; bootstrap_token?: string; }
 function AppContent({ initial_token, bootstrap_token }: AppProps) {
   if (viewerHost().kind === "apell") return <RemoteWorkspace />;
   if (isDesktop()) return <DesktopWorkspace />;
-  if (window.location.pathname === "/passkey") return <NativePasskey />;
-  if (window.location.pathname === "/connect") return <PairedConnection initial_token={initial_token} />;
+  if (window.location.pathname === "/connect") return <InstalledHubConnection initial_token={initial_token} />;
   return initial_token ? <BrowserViewer initial_token={initial_token} /> : <BrowserGateway bootstrap_token={bootstrap_token} />;
 }
 

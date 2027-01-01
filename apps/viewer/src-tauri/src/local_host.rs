@@ -1,6 +1,5 @@
 //! App-owned hosting reuses local trust, never installs a background service.
 use crate::local_viewer::LocalViewer;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
   future::Future,
@@ -12,19 +11,14 @@ use std::{
   time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_opener::OpenerExt;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokn_session_hub::{
-  account_client::{AccountClient, LoginChallenge},
   connector::{self, ConnectorStatus, HostLease},
   host_setup::{self, HostOptions},
   onboarding::HostProfile,
-  pairing::TOTP_PERIOD,
-  secure::NoiseIdentity,
 };
 use tokn_viewer_core::runtimes::{RuntimeExecutionKind, RuntimeInfo, RuntimeKind, RuntimeOwnership};
-use zeroize::Zeroize;
 
 const HOST_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_HANDOFF_POLL: Duration = Duration::from_millis(100);
@@ -51,20 +45,6 @@ async fn wait_for_daemon_exit(
       }
     }
   }
-}
-
-async fn configure_hosted_endpoint(
-  config: &mut connector::ConnectorConfig,
-  client: &tokn_session_daemon::DaemonClient,
-) -> Result<(), String> {
-  let endpoint = client.hosted_client().await?;
-  config.local_url = url::Url::parse(&format!("http://127.0.0.1:{}", endpoint.port())).map_err(|e| e.to_string())?;
-  config.local_token = None;
-  config.viewer_dispatch = Some(Arc::new(move |method, path, body| {
-    let endpoint = endpoint.clone();
-    Box::pin(async move { endpoint.request(method, &path, body).await })
-  }));
-  Ok(())
 }
 
 async fn host_through_daemon(
@@ -95,7 +75,7 @@ async fn host_through_daemon(
       result = async {
         let next = clients.wait_for(|candidate| candidate.is_some())
           .await.map_err(|_| "Local Viewer disconnected")?.clone().ok_or("Local Viewer disconnected")?;
-        configure_hosted_endpoint(&mut config, &next).await?;
+        tokn_session_hub::daemon_host::bind(&mut config, &next).await?;
         Ok::<_, String>(next)
       } => client = result?,
     }
@@ -110,9 +90,7 @@ pub enum HostPhase {
   External,
   Background,
   Unavailable,
-  SigningIn,
   Registering,
-  Renaming,
   Connecting,
   Online,
   Reconnecting,
@@ -125,10 +103,7 @@ pub struct HostStatus {
   pub name: String,
   pub machine_address: Option<String>,
   pub machine_name: Option<String>,
-  pub account_username: Option<String>,
-  pub login: Option<LoginChallenge>,
   pub allow_control: bool,
-  pub machine_reference: Option<String>,
   pub error: Option<String>,
   pub external_stop_supported: bool,
   pub external_remove_supported: bool,
@@ -142,10 +117,7 @@ impl Default for HostStatus {
       name: "This computer".into(),
       machine_address: None,
       machine_name: None,
-      account_username: None,
-      login: None,
       allow_control: false,
-      machine_reference: None,
       error: None,
       external_stop_supported: false,
       external_remove_supported: false,
@@ -153,36 +125,17 @@ impl Default for HostStatus {
     }
   }
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
 pub struct StartHostRequest {
+  #[serde(default)]
+  pub enrollment_code: Option<String>,
   pub hub_url: String,
   pub name: String,
   pub allow_control: bool,
   #[serde(default)]
   pub machine_name: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RenameHostRequest {
-  pub machine_name: String,
-}
-#[derive(Serialize)]
-pub struct HostPairing {
-  pub machine_reference: String,
-  pub discovery_group: Option<tokn_hub_client_core::discovery::DiscoveryGroup>,
-  pub qr_data_url: String,
-  pub setup_uri: String,
-  pub current_code: String,
-  pub host_time: u64,
-  pub expires_at: u64,
-}
-impl Drop for HostPairing {
-  fn drop(&mut self) {
-    self.qr_data_url.zeroize();
-    self.setup_uri.zeroize();
-    self.current_code.zeroize();
-  }
 }
 #[derive(Clone, Serialize)]
 pub struct RpcRuntimeAccess {
@@ -203,7 +156,6 @@ struct RunningHost {
   instance_id: String,
   started_at_ms: i64,
   configuration: Option<StartHostRequest>,
-  connection: Arc<Mutex<(HostPhase, Option<String>)>>,
 }
 impl RunningHost {
   async fn stop(mut self) {
@@ -226,7 +178,6 @@ impl Drop for RunningHost {
 
 pub struct LocalHost {
   state_dir: PathBuf,
-  paths: Option<tokn_session_storage::SessionPaths>,
   operation: AsyncMutex<Option<RunningHost>>,
   status: Arc<Mutex<HostStatus>>,
   closed: AtomicBool,
@@ -249,33 +200,12 @@ impl LocalHost {
   pub fn new(state_dir: PathBuf) -> Self {
     Self {
       state_dir,
-      paths: None,
       operation: AsyncMutex::new(None),
       status: Arc::new(Mutex::new(HostStatus::default())),
       closed: AtomicBool::new(false),
       closing: CancellationToken::new(),
       pending_setup: Mutex::new(None),
     }
-  }
-  pub fn unified(paths: tokn_session_storage::SessionPaths) -> Self {
-    Self {
-      paths: Some(paths.clone()),
-      ..Self::new(paths.hub_dir())
-    }
-  }
-  async fn storage_path(&self, writable: bool) -> Result<PathBuf, String> {
-    let Some(paths) = self.paths.clone() else {
-      return Ok(self.state_dir.clone());
-    };
-    tokio::task::spawn_blocking(move || {
-      if writable {
-        tokn_session_hub::storage::default_state_dir_for_paths(&paths)
-      } else {
-        tokn_session_hub::storage::inspect_state_dir_for_paths(&paths)
-      }
-    })
-    .await
-    .map_err(|_| "Host storage resolution task failed")?
   }
   pub async fn status(&self) -> Result<HostStatus, String> {
     let Ok(running) = self.operation.try_lock() else {
@@ -286,7 +216,7 @@ impl LocalHost {
     if owned {
       return Ok(self.status.lock().unwrap().clone());
     }
-    detected_status(self.storage_path(false).await?).await
+    detected_status(self.state_dir.clone()).await
   }
 
   pub async fn start(&self, app: AppHandle, request: StartHostRequest) -> Result<HostStatus, String> {
@@ -300,7 +230,6 @@ impl LocalHost {
     {
       let mut status = self.status.lock().unwrap().clone();
       status.phase = HostPhase::Stopped;
-      status.login = None;
       status.error = Some(error.clone());
       publish(&app, &self.status, status);
     }
@@ -320,53 +249,10 @@ impl LocalHost {
     })
   }
 
-  async fn sign_in(
-    &self,
-    app: &AppHandle,
-    state_dir: PathBuf,
-    hub: &url::Url,
-    cancellation: &CancellationToken,
-  ) -> Result<tokn_session_hub::account_client::SignedInAccount, String> {
-    let callback_app = app.clone();
-    let callback_state = self.status.clone();
-    let callback_cancellation = cancellation.clone();
-    AccountClient::new(state_dir)?
-      .ensure_signed_in(hub, cancellation, move |challenge| {
-        if callback_cancellation.is_cancelled() {
-          return;
-        }
-        update_status(&callback_app, &callback_state, |status| {
-          status.phase = HostPhase::SigningIn;
-          status.login = Some(challenge.clone());
-        });
-        let _ = callback_app
-          .opener()
-          .open_url(&challenge.verification_url, None::<&str>);
-      })
-      .await
-  }
-
-  pub async fn open_login(&self, app: &AppHandle) -> Result<(), String> {
-    let challenge = self
-      .status
-      .lock()
-      .unwrap()
-      .login
-      .clone()
-      .ok_or("There is no pending Hub sign-in")?;
-    if self.pending_setup.lock().unwrap().is_none() {
-      return Err("There is no pending Hub sign-in".into());
-    }
-    app
-      .opener()
-      .open_url(challenge.verification_url, None::<&str>)
-      .map_err(|_| "Could not open the Hub sign-in page".into())
-  }
-
   async fn start_locked(
     &self,
     app: AppHandle,
-    request: StartHostRequest,
+    mut request: StartHostRequest,
     running: &mut Option<RunningHost>,
   ) -> Result<HostStatus, String> {
     if self.closed.load(Ordering::Acquire) {
@@ -377,9 +263,11 @@ impl LocalHost {
     }
     let setup = self.begin_setup()?;
     let cancellation = &setup.cancellation;
+    // Never copy a one-time secret into status or restart configuration.
+    let enrollment_code = request.enrollment_code.take().map(zeroize::Zeroizing::new);
     let configuration = request.clone();
     let hub = tokn_hub_remote::canonical_hub(&request.hub_url)?;
-    let state_dir = self.storage_path(true).await?;
+    let state_dir = self.state_dir.clone();
     let path = state_dir.clone();
     let (lease, previous) = tokio::task::spawn_blocking(move || {
       let lease = HostLease::acquire(&path.join("host-enrollment.key"))?;
@@ -408,9 +296,7 @@ impl LocalHost {
         hub: Some(configured_hub),
         name: Some(request.name),
         viewer_url: None,
-        passkey_origin: None,
         state_dir: path,
-        totp_secret_file: None,
         viewer_token: None,
         allow_control: Some(request.allow_control),
         insecure_loopback,
@@ -419,19 +305,22 @@ impl LocalHost {
     })
     .await
     .map_err(|_| "Host setup task failed")??;
-    let host_id = &prepared.config.paired.host_id;
+    let host_id = &prepared.config.host.host_id;
     let machine_name = configuration.machine_name.as_deref().filter(|name| !name.is_empty());
     let machine_address = if let Some(address) = &prepared.machine_address {
-      let (_, saved_name) = tokn_hub_client_core::address::parse_machine_address(address)?;
+      if enrollment_code.is_some() {
+        return Err("This machine already has a Hub assignment".into());
+      }
+      let saved_name = tokn_hub_client_core::address::parse_machine_address(address)?;
       if machine_name.is_some_and(|requested| requested != saved_name) {
-        return Err("Use Rename to change this computer's registered machine name".into());
+        return Err("Use the machine name saved at enrollment".into());
       }
       address.clone()
     } else {
       let machine_name = machine_name
         .map(str::to_owned)
         .unwrap_or_else(|| host_setup::suggest_machine_name(&prepared.config.name, host_id));
-      tokn_hub_client_core::address::parse_machine_address(&format!("account:{machine_name}"))?;
+      tokn_hub_client_core::address::parse_machine_address(&format!("private:{machine_name}"))?;
       publish(
         &app,
         &self.status,
@@ -444,26 +333,22 @@ impl LocalHost {
           ..Default::default()
         },
       );
-      let account = self.sign_in(&app, state_dir.clone(), &hub, cancellation).await?;
-      let mut status = self.status.lock().unwrap().clone();
-      status.phase = HostPhase::Registering;
-      status.account_username = Some(account.username);
-      status.login = None;
-      publish(&app, &self.status, status);
+
+      let code = enrollment_code.ok_or("Enter a host enrollment code from Hub administration")?;
       if cancellation.is_cancelled() {
         return Err("Hosting setup canceled".into());
       }
-      tokn_session_hub::account_host::claim(&prepared.config, &machine_name, &account.token).await?
+      tokn_session_hub::private_host::enroll(&prepared.config, &machine_name, &code).await?
     };
     if cancellation.is_cancelled() {
       return Err("Hosting setup canceled".into());
     }
-    let (account_username, machine_name) = tokn_hub_client_core::address::parse_machine_address(&machine_address)?;
+    let machine_name = tokn_hub_client_core::address::parse_machine_address(&machine_address)?.to_owned();
     let local = app.state::<LocalViewer>();
     let client = local.service(&app).await?;
     let clients = local.clients()?;
     let mut config = prepared.config;
-    configure_hosted_endpoint(&mut config, &client).await?;
+    tokn_session_hub::daemon_host::bind(&mut config, &client).await?;
     if cancellation.is_cancelled() {
       return Err("Hosting setup canceled".into());
     }
@@ -473,10 +358,7 @@ impl LocalHost {
       name: config.name.clone(),
       machine_address: Some(machine_address),
       machine_name: Some(machine_name),
-      account_username: Some(account_username),
-      login: None,
       allow_control: config.allow_control,
-      machine_reference: Some(prepared.reference),
       error: None,
       external_stop_supported: false,
       external_remove_supported: false,
@@ -487,8 +369,6 @@ impl LocalHost {
     let callback_app = app.clone();
     let callback_state = self.status.clone();
     let callback_shutdown = shutdown.clone();
-    let connection = Arc::new(Mutex::new((HostPhase::Connecting, None)));
-    let callback_connection = connection.clone();
     let sink = Arc::new(move |connection| {
       if callback_shutdown.is_cancelled() {
         return;
@@ -498,20 +378,13 @@ impl LocalHost {
         ConnectorStatus::Online => (HostPhase::Online, None),
         ConnectorStatus::Reconnecting { error } => (HostPhase::Reconnecting, Some(error)),
       };
-      *callback_connection.lock().unwrap() = current.clone();
       update_status(&callback_app, &callback_state, |status| {
-        if !matches!(
-          status.phase,
-          HostPhase::SigningIn | HostPhase::Registering | HostPhase::Renaming
-        ) {
-          (status.phase, status.error) = current;
-        }
+        (status.phase, status.error) = current;
       });
     });
     let task_shutdown = shutdown.clone();
     let state = self.status.clone();
     let task_app = app.clone();
-    let task_connection = connection.clone();
     let task = tokio::spawn(async move {
       let result = host_through_daemon(config, lease, client, clients, task_shutdown.clone(), sink).await;
       let stopped = task_shutdown.is_cancelled();
@@ -520,12 +393,9 @@ impl LocalHost {
         let error = result
           .err()
           .unwrap_or_else(|| "Host service stopped unexpectedly".into());
-        *task_connection.lock().unwrap() = (HostPhase::Error, Some(error.clone()));
         update_status(&task_app, &state, |status| {
-          if !matches!(status.phase, HostPhase::SigningIn | HostPhase::Renaming) {
-            status.phase = HostPhase::Error;
-            status.error = Some(error);
-          }
+          status.phase = HostPhase::Error;
+          status.error = Some(error);
         });
       }
     });
@@ -535,127 +405,11 @@ impl LocalHost {
       instance_id: uuid::Uuid::new_v4().to_string(),
       started_at_ms: crate::runtime_management::now_ms(),
       configuration: Some(configuration),
-      connection,
     });
     crate::runtime_management::changed(&app);
     Ok(self.status.lock().unwrap().clone())
   }
 
-  pub async fn rename(&self, app: AppHandle, request: RenameHostRequest) -> Result<HostStatus, String> {
-    tokn_hub_client_core::address::parse_machine_address(&format!("account:{}", request.machine_name))?;
-    let mut running = self
-      .operation
-      .try_lock()
-      .map_err(|_| "A hosting operation is already in progress")?;
-    if self.closed.load(Ordering::Acquire) {
-      return Err("App hosting is shutting down".into());
-    }
-    let setup = self.begin_setup()?;
-    let state_dir = self.storage_path(true).await?;
-    let path = state_dir.clone();
-    let app_owned = running.is_some();
-    let (lease, profile) = tokio::task::spawn_blocking(move || {
-      let lease = if app_owned {
-        None
-      } else {
-        Some(HostLease::acquire(&path.join("host-enrollment.key"))?)
-      };
-      let profile = HostProfile::load(&path.join("host.json"))?.ok_or("Start hosting to set up this computer first")?;
-      host_setup::require_account_assignment(&path, Some(&profile), None)?;
-      Ok::<_, String>((lease, profile))
-    })
-    .await
-    .map_err(|_| "Host ownership task failed")??;
-    let _lease = lease;
-    if !app_owned {
-      let background = crate::external_host::inspect(&state_dir, Some(&profile)).await?;
-      if background.has_loaded()
-        || background.api.error.is_some()
-        || background.connector.error.is_some()
-        || host_setup::existing_host_online(&profile).await?
-      {
-        return Err("Stop external hosting before renaming this computer".into());
-      }
-    }
-    let path = state_dir.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-      host_setup::prepare_host(HostOptions {
-        hub: None,
-        name: None,
-        viewer_url: None,
-        passkey_origin: None,
-        state_dir: path,
-        totp_secret_file: None,
-        viewer_token: None,
-        allow_control: None,
-        insecure_loopback: false,
-        ice_servers: None,
-      })
-    })
-    .await
-    .map_err(|_| "Host configuration task failed")??;
-    let initial = if !app_owned {
-      let status_path = state_dir.clone();
-      Some(
-        tokio::task::spawn_blocking(move || profile_status(&status_path, Some(&profile)))
-          .await
-          .map_err(|_| "Host status task failed")??,
-      )
-    } else {
-      None
-    };
-    update_status(&app, &self.status, |status| {
-      if let Some(initial) = initial {
-        *status = initial;
-      }
-      status.phase = HostPhase::Renaming;
-      status.error = None;
-    });
-    let result = async {
-      let account = self
-        .sign_in(&app, state_dir, &prepared.config.hub_url, &setup.cancellation)
-        .await?;
-      if setup.cancellation.is_cancelled() {
-        return Err("Machine rename canceled".into());
-      }
-      update_status(&app, &self.status, |status| {
-        status.phase = HostPhase::Renaming;
-        status.login = None;
-      });
-      tokn_session_hub::account_host::rename(&prepared.config, &request.machine_name, &account.token).await
-    }
-    .await;
-    let renamed = result
-      .as_ref()
-      .ok()
-      .map(|address| tokn_hub_client_core::address::parse_machine_address(address))
-      .transpose()?;
-    if let Some((_, machine_name)) = &renamed
-      && let Some(configuration) = running.as_mut().and_then(|host| host.configuration.as_mut())
-    {
-      configuration.machine_name = Some(machine_name.clone());
-    }
-    let status = update_status(&app, &self.status, |status| {
-      status.login = None;
-      if let Some(host) = running.as_ref() {
-        (status.phase, status.error) = host.connection.lock().unwrap().clone();
-      } else {
-        status.phase = HostPhase::Stopped;
-      }
-      if let Some((username, machine_name)) = renamed {
-        status.machine_address = result.as_ref().ok().cloned();
-        status.account_username = Some(username);
-        status.machine_name = Some(machine_name);
-      }
-      if let Err(error) = &result {
-        status.error = Some(error.clone());
-      }
-    });
-    result.map(|_| status)
-  }
-
-  /// Restart only this app's exact current instance. The saved enrollment,
-  /// authorization, and profile are reused by the normal checked start path.
   pub async fn restart(&self, app: AppHandle, expected_instance_id: &str) -> Result<(), String> {
     let mut running = self.operation.lock().await;
     if self.closed.load(Ordering::Acquire) {
@@ -665,7 +419,7 @@ impl LocalHost {
     let request = restart_configuration(host, expected_instance_id)?;
     // Capture the prior identity while its owned task and lease still exist.
     // Local task completion alone does not acknowledge remote deregistration.
-    let path = self.storage_path(false).await?.join("host.json");
+    let path = self.state_dir.clone().join("host.json");
     let profile = tokio::task::spawn_blocking(move || HostProfile::load(&path))
       .await
       .map_err(|_| "Host configuration task failed")??
@@ -698,10 +452,7 @@ impl LocalHost {
     if let Some(host) = running.as_ref() {
       return vec![hosting_runtime(self.status.lock().unwrap().clone(), Some(host))];
     }
-    let observed = match self.storage_path(false).await {
-      Ok(path) => detected_status(path).await,
-      Err(error) => Err(error),
-    };
+    let observed = detected_status(self.state_dir.clone()).await;
     let status = observed.unwrap_or_else(|error| HostStatus {
       phase: HostPhase::Unavailable,
       error: Some(error),
@@ -774,7 +525,6 @@ impl LocalHost {
     let mut status = self.status.lock().unwrap().clone();
     status.phase = HostPhase::Stopped;
     status.error = None;
-    status.login = None;
     publish(app, &self.status, status.clone());
     Ok(status)
   }
@@ -793,7 +543,7 @@ impl LocalHost {
     self.manage_background(app, true).await
   }
   async fn manage_background(&self, app: &AppHandle, remove: bool) -> Result<HostStatus, String> {
-    let state_dir = self.storage_path(false).await?;
+    let state_dir = self.state_dir.clone();
     let observed = detected_status(state_dir.clone()).await?;
     if !(if remove {
       observed.external_remove_supported
@@ -826,16 +576,16 @@ impl LocalHost {
     }
     Ok(status)
   }
-  /// Runtime administration is a host-local opt-in, independent of pairing.
+  /// Runtime administration is a host-local opt-in, independent of Hub trust.
   pub async fn rpc_runtime_access(&self) -> Result<RpcRuntimeAccess, String> {
-    let directory = self.storage_path(false).await?;
+    let directory = self.state_dir.clone();
     tokio::task::spawn_blocking(move || runtime_access(&directory))
       .await
       .map_err(|_| "Runtime access inspection failed")?
   }
 
   pub async fn set_rpc_runtime_access(&self, request: RpcRuntimeAccessRequest) -> Result<RpcRuntimeAccess, String> {
-    let directory = self.storage_path(false).await?;
+    let directory = self.state_dir.clone();
     tokio::task::spawn_blocking(move || {
       let current = runtime_access(&directory)?;
       if !current.available {
@@ -855,12 +605,6 @@ impl LocalHost {
     self.closed.store(true, Ordering::Release);
     self.closing.cancel();
     let _ = self.stop(app).await;
-  }
-  pub async fn pairing(&self) -> Result<HostPairing, String> {
-    let path = self.storage_path(false).await?;
-    tokio::task::spawn_blocking(move || pairing(&path))
-      .await
-      .map_err(|_| "Pairing display task failed")?
   }
 }
 fn runtime_access(directory: &std::path::Path) -> Result<RpcRuntimeAccess, String> {
@@ -1036,65 +780,21 @@ fn profile_status(path: &std::path::Path, profile: Option<&HostProfile>) -> Resu
   let Some(profile) = profile else {
     return Ok(HostStatus::default());
   };
-  let machine_address = tokn_session_hub::account_host::saved_address(path, &profile.hub_url, &profile.host_id)?;
-  let (account_username, machine_name) = match &machine_address {
-    Some(address) => {
-      let (username, machine_name) = tokn_hub_client_core::address::parse_machine_address(address)?;
-      (Some(username), Some(machine_name))
-    }
-    None => (
-      None,
-      Some(host_setup::suggest_machine_name(&profile.name, &profile.host_id)),
-    ),
+
+  let machine_address = tokn_session_hub::private_host::saved_address(path, &profile.hub_url, &profile.host_id)?;
+  let machine_name = match machine_address.as_deref() {
+    Some(address) => tokn_hub_client_core::address::parse_machine_address(address)?.to_owned(),
+    None => host_setup::suggest_machine_name(&profile.name, &profile.host_id),
   };
-  let machine_reference = machine_address
-    .as_ref()
-    .map(|_| {
-      let identity = NoiseIdentity::load(&path.join("host-noise.key"))?;
-      Ok::<_, String>(format!("{}@{}", profile.host_id, identity.public_key()))
-    })
-    .transpose()?;
   Ok(HostStatus {
-    phase: HostPhase::Stopped,
     hub_url: profile.hub_url.clone(),
     name: profile.name.clone(),
     machine_address,
-    machine_name,
-    account_username,
-    login: None,
+    machine_name: Some(machine_name),
     allow_control: profile.allow_control,
-    machine_reference,
-    error: None,
-    external_stop_supported: false,
-    external_remove_supported: false,
-    background_services: Default::default(),
+    ..HostStatus::default()
   })
 }
-fn pairing(path: &std::path::Path) -> Result<HostPairing, String> {
-  let profile = HostProfile::load(&path.join("host.json"))?.ok_or(host_setup::ACCOUNT_SETUP_REQUIRED)?;
-  let discovery_group =
-    tokn_session_hub::account_host::saved_discovery_group(path, &profile.hub_url, &profile.host_id)?
-      .ok_or(host_setup::ACCOUNT_SETUP_REQUIRED)?;
-  let identity = NoiseIdentity::load(&path.join("host-noise.key"))?;
-  let secret = tokn_session_hub::onboarding::read_totp_secret(&path.join("host-access.json"))?;
-  let setup_uri = secret.provisioning_uri(&profile.name)?;
-  let svg = qrcode::QrCode::new(setup_uri.as_bytes())
-    .map_err(|_| "Could not render authenticator QR")?
-    .render::<qrcode::render::svg::Color>()
-    .min_dimensions(220, 220)
-    .build();
-  let now = tokn_session_hub::secure_client::unix_time()?;
-  Ok(HostPairing {
-    machine_reference: format!("{}@{}", profile.host_id, identity.public_key()),
-    discovery_group: Some(discovery_group),
-    qr_data_url: format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)),
-    setup_uri,
-    current_code: secret.code_at(now),
-    host_time: now,
-    expires_at: now + TOTP_PERIOD - now % TOTP_PERIOD,
-  })
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1106,12 +806,12 @@ mod tests {
     let _operation = host.operation.lock().await;
     let setup = host.begin_setup().unwrap();
     assert!(host.begin_setup().is_err());
-    host.status.lock().unwrap().phase = HostPhase::SigningIn;
+    host.status.lock().unwrap().phase = HostPhase::Registering;
     let status = tokio::time::timeout(Duration::from_millis(100), host.status())
       .await
       .unwrap()
       .unwrap();
-    assert!(matches!(status.phase, HostPhase::SigningIn));
+    assert!(matches!(status.phase, HostPhase::Registering));
     let cancellation = setup.cancellation.clone();
     host.pending_setup.lock().unwrap().as_ref().unwrap().cancel();
     assert!(cancellation.is_cancelled());
@@ -1142,9 +842,7 @@ mod tests {
       hub: Some(url::Url::parse("https://hub.example").unwrap()),
       name: Some("Test machine".into()),
       viewer_url: None,
-      passkey_origin: None,
       state_dir: path.to_owned(),
-      totp_secret_file: None,
       viewer_token: None,
       allow_control: Some(false),
       insecure_loopback: false,
@@ -1153,116 +851,25 @@ mod tests {
     .unwrap()
   }
 
-  fn save_account_assignment(path: &std::path::Path, profile: &HostProfile) {
-    let hub_origin = tokn_session_hub::onboarding::canonical_hub(&url::Url::parse(&profile.hub_url).unwrap()).unwrap();
+  fn save_enrollment(path: &std::path::Path, profile: &HostProfile) {
+    let identity = tokn_session_hub::secure::NoiseIdentity::load(&path.join("host-noise.key")).unwrap();
     tokn_session_hub::onboarding::save_configuration(
-      &path.join("host-account.json"),
+      &path.join("host-enrollment.json"),
       &serde_json::json!({
-        "hub_origin": hub_origin,
-        "claim": {
-          "host_id": profile.host_id,
-          "machine_address": "alice:workstation",
-          "group": {"namespace": "alice", "secret_digest": "A".repeat(43)}
-        }
+        "hub_origin":tokn_session_hub::onboarding::canonical_hub(&profile.hub_url.parse().unwrap()).unwrap(),
+        "host_id":profile.host_id,
+        "host_public_key":identity.public_key(),
+        "machine_address":"private:workstation",
       }),
     )
     .unwrap();
   }
 
   #[test]
-  fn pairing_display_reuses_identity_and_sha256_secret_without_changing_trust() {
+  fn inspecting_unconfigured_host_does_not_create_state() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    let prepared = setup(path);
-    let profile = HostProfile::load(&path.join("host.json")).unwrap().unwrap();
-    save_account_assignment(path, &profile);
-    let state = path.join("host-access.json");
-    let device = NoiseIdentity::generate().unwrap().public_key();
-    tokn_session_hub::onboarding::authorize_device(&state, &device, 10, 300).unwrap();
-    let before = std::fs::read(&state).unwrap();
-    let display = pairing(path).unwrap();
-    assert_eq!(display.machine_reference, prepared.reference);
-    let uri = url::Url::parse(&display.setup_uri).unwrap();
-    let parameters: std::collections::HashMap<_, _> = uri.query_pairs().collect();
-    assert_eq!(parameters["algorithm"], "SHA256");
-    assert_eq!(parameters["digits"], "6");
-    assert_eq!(parameters["period"], "30");
-    assert_eq!(
-      display.current_code,
-      tokn_session_hub::onboarding::read_totp_secret(&state)
-        .unwrap()
-        .code_at(display.host_time)
-    );
-    assert!((1..=30).contains(&(display.expires_at - display.host_time)));
-    let svg = STANDARD
-      .decode(display.qr_data_url.strip_prefix("data:image/svg+xml;base64,").unwrap())
-      .unwrap();
-    assert!(String::from_utf8(svg).unwrap().contains("<svg"));
-    assert_eq!(std::fs::read(&state).unwrap(), before);
-    assert_eq!(
-      saved_status(path).unwrap().machine_reference.as_deref(),
-      Some(prepared.reference.as_str())
-    );
-  }
-
-  #[test]
-  fn legacy_profile_cannot_show_pairing_until_the_machine_is_registered() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    setup(path);
-    let profile_file = path.join("host.json");
-    let mut profile: serde_json::Value = serde_json::from_slice(&std::fs::read(&profile_file).unwrap()).unwrap();
-    profile["discovery_namespace"] = "personal".into();
-    std::fs::write(&profile_file, serde_json::to_vec(&profile).unwrap()).unwrap();
-    assert_eq!(pairing(path).err().unwrap(), host_setup::ACCOUNT_SETUP_REQUIRED);
-    let status = saved_status(path).unwrap();
-    assert!(status.machine_address.is_none());
-    assert!(status.machine_reference.is_none());
-  }
-
-  #[test]
-  fn pairing_display_prefers_the_account_discovery_group_and_keeps_the_machine_reference() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    let prepared = setup(path);
-    let profile_file = path.join("host.json");
-    let mut old_profile: serde_json::Value = serde_json::from_slice(&std::fs::read(&profile_file).unwrap()).unwrap();
-    old_profile["discovery_namespace"] = "legacy".into();
-    std::fs::write(&profile_file, serde_json::to_vec(&old_profile).unwrap()).unwrap();
-    let profile = HostProfile::load(&profile_file).unwrap().unwrap();
-    let group = tokn_hub_client_core::discovery::DiscoveryGroup {
-      namespace: "alice".into(),
-      secret_digest: "A".repeat(43),
-    };
-    save_account_assignment(path, &profile);
-    let display = pairing(path).unwrap();
-    assert_eq!(display.discovery_group, Some(group));
-    assert_eq!(display.machine_reference, prepared.reference);
-  }
-  #[test]
-  fn inspecting_unconfigured_host_does_not_create_keys_or_pairing_state() {
-    let directory = tempfile::tempdir().unwrap();
-    assert!(saved_status(directory.path()).unwrap().machine_reference.is_none());
-    assert!(pairing(directory.path()).is_err());
+    assert!(saved_status(directory.path()).unwrap().machine_address.is_none());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-  }
-  #[tokio::test]
-  async fn unified_host_inspects_legacy_ownership_and_blocks_writes_until_migration() {
-    let home = tempfile::tempdir().unwrap();
-    let paths = tokn_session_storage::SessionPaths::from_home(home.path());
-    let legacy = paths.legacy_hub_dir();
-    setup(&legacy);
-    let key = legacy.join("host-enrollment.key");
-    let lease = HostLease::acquire(&key).unwrap();
-    let local = LocalHost::unified(paths.clone());
-    assert!(matches!(local.status().await.unwrap().phase, HostPhase::External));
-    assert_eq!(local.storage_path(false).await.unwrap(), legacy);
-    assert!(local.storage_path(true).await.unwrap_err().contains("migrate-storage"));
-    assert!(!paths.hub_dir().exists());
-    drop(lease);
-    tokn_session_hub::storage::migrate_legacy_storage(&paths, true).unwrap();
-    assert_eq!(local.storage_path(false).await.unwrap(), paths.hub_dir());
-    assert_eq!(local.storage_path(true).await.unwrap(), paths.hub_dir());
   }
 
   #[tokio::test]
@@ -1314,9 +921,9 @@ mod tests {
     let unclaimed = detected_status(directory.path().to_owned()).await.unwrap();
     assert!(matches!(unclaimed.phase, HostPhase::Stopped));
     assert!(unclaimed.machine_address.is_none());
-    save_account_assignment(directory.path(), &profile);
+    save_enrollment(directory.path(), &profile);
     let claimed = detected_status(directory.path().to_owned()).await.unwrap();
-    assert_eq!(claimed.machine_address.as_deref(), Some("alice:workstation"));
+    assert_eq!(claimed.machine_address.as_deref(), Some("private:workstation"));
     assert!(matches!(claimed.phase, HostPhase::External));
     mode.store(0, Ordering::Release);
     assert!(matches!(
@@ -1357,12 +964,12 @@ mod tests {
       instance_id: "owned-instance".into(),
       started_at_ms: 42,
       configuration: Some(StartHostRequest {
+        enrollment_code: None,
         hub_url: "https://hub.example".into(),
         name: "Existing host".into(),
         allow_control: false,
         machine_name: None,
       }),
-      connection: Arc::new(Mutex::new((HostPhase::Online, None))),
     };
     assert!(
       restart_configuration(&host, "stale-instance")
@@ -1488,7 +1095,6 @@ mod tests {
       instance_id: "test".into(),
       started_at_ms: 0,
       configuration: None,
-      connection: Arc::new(Mutex::new((HostPhase::Online, None))),
     }
     .stop()
     .await;

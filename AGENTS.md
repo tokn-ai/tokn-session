@@ -20,7 +20,7 @@ and export. See [session engine](crates/session-engine/README.md).
 - The CLI binary is `tokn-session`.
 - Commands are top-level. Do not reintroduce a `sessions` namespace.
 - Historical sources today are `pi`, `codex`, `opencode`, `zcode`, `qoder`, `grok`, `workbuddy`, and `dsh`.
-- Current implemented commands are `list`, `show`, `resume`, `steer`, `edit`, `create`, `append`, `tools`, `runtime`, and `daemon`.
+- Current implemented commands are `list`, `show`, `resume`, `steer`, `edit`, `create`, `append`, `tools`, `runtime`, `daemon`, and `hub qr`.
 - `attach` is a future CLI command.
 - Provider-native events are normalized for display first; exact round-trip preservation is not a current goal.
 - Unknown events should stay visible enough to discover new provider shapes.
@@ -50,8 +50,8 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/{qoder,grok}-adapter`: managed ACP runtimes with provider-specific session and permission handling.
 - `crates/workbuddy`: read-only WorkBuddy SQLite catalog and JSONL session source.
 - `apps/pet/client`: private Rust SDK client for `apps/pet`, `apps/terminal-pet` and `apps/discord-pet`. The daemon owns session observation and explicit input.
-- `crates/hub`: account-owned machines, host-verified authenticator pairing, saved device trust, encrypted client/host tunnels, and optional passkey administration.
-- `crates/hub-client-core`: shared native/WASM pairing and Noise encryption without networking.
+- `crates/hub`: single-owner passkey administration, machine enrollment, device grants, and encrypted viewer tunnels.
+- `crates/hub-client-core`: shared native/WASM directory validation, framing, and Noise encryption without networking.
 - `crates/hub-transport`: bounded ordered record interface and native WebRTC carrier.
 - `crates/hub-remote`: native direct-to-Hub client, remembered identities, requests, and live events.
 - `crates/storage`: shared native paths, bounded private configuration files, and conservative offline bundle migration.

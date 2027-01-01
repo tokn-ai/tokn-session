@@ -2,7 +2,7 @@ import { useState } from "react";
 import { isHosting, useLocalHost } from "../lib/localHost";
 
 /** Service management is deliberately restricted to the floating dialog. */
-export function BackgroundHostingControls({ on_action }: { on_action: () => void }) {
+export function BackgroundHostingControls() {
   const host = useLocalHost()!;
   const [confirm_removal, setConfirmRemoval] = useState(false);
   const services = host.status?.background_services;
@@ -21,15 +21,15 @@ export function BackgroundHostingControls({ on_action }: { on_action: () => void
         </dd></div>;
       })}
     </dl>}
-    {(external || background) && <button type="button" disabled={host.busy || !host.status?.external_stop_supported} onClick={() => { on_action(); void host.stop_external(); }}>{host.busy ? "Updating background hosting…" : "Stop external hosting"}</button>}
+    {(external || background) && <button type="button" disabled={host.busy || !host.status?.external_stop_supported} onClick={() => { void host.stop_external(); }}>{host.busy ? "Updating background hosting…" : "Stop external hosting"}</button>}
     {host.status?.background_services && <button type="button" disabled={host.busy || hosting || !host.status.external_remove_supported} onClick={() => setConfirmRemoval(true)}>Remove background hosting</button>}
     {confirm_removal && <div>
-      <p>Remove both service registrations so background hosting will no longer start at login? Machine identity and paired devices will be kept.</p>
-      <button type="button" disabled={host.busy || hosting || !host.status?.external_remove_supported} onClick={() => { setConfirmRemoval(false); on_action(); void host.remove_external(); }}>Remove registrations</button>
+      <p>Remove both service registrations so background hosting will no longer start at login? Machine identity and Hub enrollment will be kept.</p>
+      <button type="button" disabled={host.busy || hosting || !host.status?.external_remove_supported} onClick={() => { setConfirmRemoval(false); void host.remove_external(); }}>Remove registrations</button>
       <button type="button" disabled={host.busy} onClick={() => setConfirmRemoval(false)}>Cancel removal</button>
     </div>}
     <p className="host-hint">{host.status?.external_stop_supported
-      ? "Stops the Hub connector, then the session API, for this login session. Remove background hosting also removes their login startup registrations. Saved identity and paired devices are preserved."
+      ? "Stopping hosting shuts down the Hub connector and session API until the next login. Removing background hosting also disables automatic startup. Both actions keep the machine identity and Hub enrollment."
       : external || background ? "These background services cannot be controlled safely by the app. Manage them outside the app before using app hosting."
       : "Background services are stopped. Remove their registrations to prevent startup at the next login."}</p>
   </section>;

@@ -7,28 +7,22 @@ mod pinned_relay;
 pub use exchange::Exchange;
 pub use pinned_relay::PinnedRelay;
 pub mod persistence;
+mod private;
+pub use tokn_hub_client_core::private::Access as PrivateAccess;
 mod session;
 pub mod store;
 mod stream;
 pub use store::{ClientStore, SavedHost};
 
-use exchange::{Socket, connect, receive, send};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
-pub use tokn_hub_client_core::address::ResolvedMachine;
-pub use tokn_hub_client_core::discovery::{DiscoveredMachine, DiscoveryGroup, DiscoveryResult};
 pub use tokn_hub_client_core::presence::{MachinePresence, PresenceResult};
-use tokn_hub_client_core::{
-  pairing::ClientPairing,
-  protocol,
-  secure::{HostAuthOperation, InnerMessage, NoiseIdentity, NoiseInitiator, SecureChannel},
-};
+use tokn_hub_client_core::{protocol, secure::NoiseIdentity};
 use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 /// Callback receives event name and an envelope scoped to one connection.
 pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -47,32 +41,7 @@ pub struct ConnectionInfo {
   pub endpoint: String,
   pub host_id: String,
   pub host_public_key: String,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub discovery_group: Option<DiscoveryGroup>,
   pub transport: TransportState,
-}
-
-#[derive(Serialize)]
-pub struct AuthOptions {
-  pub auth_id: String,
-  pub options: Value,
-}
-
-struct PendingAuth {
-  socket: Socket,
-  channel: SecureChannel,
-  store: ClientStore,
-  host: SavedHost,
-  register: bool,
-}
-
-struct Authentication {
-  pending: Mutex<Option<PendingAuth>>,
-  cancellation: CancellationToken,
-  // Cancellation and the atomic filesystem commit have one ordering. A cancel
-  // before this gate prevents saving; an already-started commit finishes first.
-  persistence: Mutex<()>,
-  expires: tokio::time::Instant,
 }
 
 struct Connection {
@@ -89,40 +58,23 @@ struct Connection {
 #[derive(Clone)]
 pub struct RemoteManager {
   state_dir: PathBuf,
-  require_existing: bool,
   connections: Arc<Mutex<HashMap<String, Arc<Connection>>>>,
-  authentications: Arc<Mutex<HashMap<String, Arc<Authentication>>>>,
 }
 
 impl RemoteManager {
   pub fn new(state_dir: PathBuf) -> Self {
     Self {
       state_dir,
-      require_existing: false,
       connections: Arc::new(Mutex::new(HashMap::new())),
-      authentications: Arc::new(Mutex::new(HashMap::new())),
-    }
-  }
-
-  /// Preserve an existing desktop bundle while its offline migration is pending.
-  pub fn existing(state_dir: PathBuf) -> Self {
-    Self {
-      require_existing: true,
-      ..Self::new(state_dir)
     }
   }
 
   async fn stored(&self, hub_url: &str) -> Result<(Url, ClientStore, Arc<NoiseIdentity>), String> {
     let hub = canonical_hub(hub_url)?;
     let state_dir = self.state_dir.clone();
-    let require_existing = self.require_existing;
     let hub_copy = hub.clone();
     let (store, identity) = tokio::task::spawn_blocking(move || {
-      let store = if require_existing {
-        ClientStore::load_existing(&state_dir, &hub_copy)?
-      } else {
-        ClientStore::load_or_create(&state_dir, &hub_copy)?
-      };
+      let store = ClientStore::load_or_create(&state_dir, &hub_copy)?;
       // The store initializes fresh bundles under its ownership lock. Loading
       // afterward must never regenerate an identity that disappeared meanwhile.
       let identity = Arc::new(NoiseIdentity::load(&store.identity_file())?);
@@ -147,141 +99,9 @@ impl RemoteManager {
     .map_err(|error| error.to_string())?
   }
 
-  pub async fn resolve(&self, hub_url: &str, machine_address: &str) -> Result<ResolvedMachine, String> {
-    directory::resolve(hub_url, machine_address).await
-  }
-
   /// Advisory routing availability; this neither opens a host nor changes trust.
   pub async fn presence(&self, hub_url: &str, host_ids: &[String]) -> Result<PresenceResult, String> {
     directory::presence(hub_url, host_ids).await
-  }
-
-  /// A group becomes discoverable locally only after an authenticated pairing
-  /// supplies its reference. Directory entries never become saved host pins.
-  pub async fn discover(&self, hub_url: &str, group: &DiscoveryGroup) -> Result<DiscoveryResult, String> {
-    group.validate()?;
-    let (_, store, _) = self.stored(hub_url).await?;
-    if !store
-      .hosts()?
-      .iter()
-      .any(|host| host.discovery_group.as_ref() == Some(group))
-    {
-      return Err("Pair a machine in this discovery group first".into());
-    }
-    let result = directory::discover(hub_url, group).await?;
-    if result.retired {
-      let group = group.clone();
-      tokio::task::spawn_blocking(move || store.retire_discovery_group(&group))
-        .await
-        .map_err(|error| error.to_string())??;
-    }
-    Ok(result)
-  }
-
-  pub async fn remember_metadata(
-    &self,
-    hub_url: &str,
-    host_id: &str,
-    machine_address: &str,
-    name: &str,
-  ) -> Result<SavedHost, String> {
-    validate_host(host_id)?;
-    tokn_hub_client_core::address::parse_machine_address(machine_address)?;
-    tokn_hub_client_core::address::validate_machine_name(name)?;
-    let (hub, store, identity) = self.stored(hub_url).await?;
-    let host = store
-      .hosts()?
-      .into_iter()
-      .find(|host| host.host_id == host_id)
-      .ok_or("Pair this machine before remembering its address")?;
-    let resolved = self.resolve(hub_url, machine_address).await?;
-    if resolved.host_id != host_id {
-      return Err(
-        "Machine address does not resolve to the remembered UUID; its original identity was preserved".into(),
-      );
-    }
-    let renamed = host
-      .machine_address
-      .as_deref()
-      .is_some_and(|address| address != machine_address);
-    if renamed {
-      discovery_group(&hub, &identity, &host).await?;
-    }
-    let host_id = host_id.to_owned();
-    let machine_address = resolved.machine_address;
-    let name = resolved.name;
-    tokio::task::spawn_blocking(move || {
-      if renamed {
-        store.remember_authenticated_metadata(&host_id, &host.host_public_key, &machine_address, &name)
-      } else {
-        store.remember_metadata(&host_id, &machine_address, &name)
-      }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-  }
-
-  pub async fn pair(
-    &self,
-    hub_url: &str,
-    host_id: &str,
-    code: String,
-    expected_host_public_key: Option<&str>,
-  ) -> Result<SavedHost, String> {
-    self
-      .pair_with_address(hub_url, host_id, code, expected_host_public_key, None)
-      .await
-  }
-
-  pub async fn pair_with_address(
-    &self,
-    hub_url: &str,
-    host_id: &str,
-    code: String,
-    expected_host_public_key: Option<&str>,
-    machine_address: Option<&str>,
-  ) -> Result<SavedHost, String> {
-    let code = Zeroizing::new(code);
-    let (hub, store, identity) = self.stored(hub_url).await?;
-    validate_host(host_id)?;
-    if store.hosts()?.iter().any(|host| host.host_id == host_id) {
-      return Err("This machine is already paired; open it from remembered machines".into());
-    }
-    if let Some(address) = machine_address {
-      if self.resolve(hub_url, address).await?.host_id != host_id {
-        return Err("Machine address does not resolve to the requested UUID; resolve its address again".into());
-      }
-    }
-    let mut socket = connect(&secure_endpoint(&hub, host_id)?).await?;
-    let (pairing, first) = ClientPairing::start(host_id, &identity, &code, unix_time()?)?;
-    send(&mut socket, first).await?;
-    let (pairing, confirmation) = pairing.confirm(&receive(&mut socket).await?)?;
-    send(&mut socket, confirmation).await?;
-    let verified = pairing.finish(&receive(&mut socket).await?)?;
-    if expected_host_public_key.is_some_and(|key| key != verified.host_public_key) {
-      return Err("Authenticated machine key does not match the supplied reference".into());
-    }
-    let metadata = if let Some(address) = machine_address {
-      let resolved = self.resolve(hub_url, address).await?;
-      if resolved.host_id != verified.host_id {
-        return Err("Machine address changed UUID during pairing; its original saved identity was preserved".into());
-      }
-      Some(resolved)
-    } else {
-      None
-    };
-    let host = SavedHost {
-      host_id: verified.host_id,
-      host_public_key: verified.host_public_key,
-      machine_address: metadata.as_ref().map(|metadata| metadata.machine_address.clone()),
-      name: metadata.map(|metadata| metadata.name),
-      discovery_group: verified.discovery_group,
-    };
-    let saved = host.clone();
-    tokio::task::spawn_blocking(move || store.save_host(saved))
-      .await
-      .map_err(|error| error.to_string())??;
-    Ok(host)
   }
 
   pub async fn open(
@@ -291,25 +111,28 @@ impl RemoteManager {
     host_public_key: Option<&str>,
     sink: EventSink,
   ) -> Result<ConnectionInfo, String> {
-    let (hub, store, identity) = self.stored(hub_url).await?;
     validate_host(host_id)?;
-    let host = store
-      .hosts()?
+    // A retained pin detects key substitution. Only the current roster entitles
+    // this device to open the machine, even if the pin is still on disk.
+    let access = self.private_access(hub_url, None, None, false).await?;
+    let host = access
+      .roster
       .into_iter()
-      .find(|host| host.host_id == host_id)
-      .ok_or("Pair this machine before opening it")?;
+      .flat_map(|roster| roster.machines)
+      .find(|machine| machine.host_id == host_id)
+      .ok_or("This machine is not available to this device")?;
+    let (hub, store, identity) = self.stored(hub_url).await?;
     if host_public_key.is_some_and(|key| key != host.host_public_key) {
       return Err("Machine key does not match its remembered identity".into());
     }
-    let mut info = ConnectionInfo {
+    let info = ConnectionInfo {
       connection_id: Uuid::new_v4().to_string(),
       endpoint: format!("{}/machines/{}", hub.origin().ascii_serialization(), host_id),
       host_id: host.host_id.clone(),
       host_public_key: host.host_public_key.clone(),
-      discovery_group: host.discovery_group.clone(),
       transport: TransportState::default(),
     };
-    let mut connection = Connection {
+    let connection = Connection {
       endpoint: secure_endpoint(&hub, host_id)?,
       info: info.clone(),
       identity,
@@ -323,17 +146,6 @@ impl RemoteManager {
     if health.get("version").and_then(Value::as_u64) != Some(protocol::VIEWER_API_VERSION) {
       return Err("Machine uses an unsupported viewer API version. Update the machine's viewer.".into());
     }
-    if let Ok(group) = connection.discovery().await {
-      let host_id = host.host_id;
-      let host_public_key = host.host_public_key;
-      let store_copy = store.clone();
-      info.discovery_group =
-        tokio::task::spawn_blocking(move || store_copy.remember_discovery_group(&host_id, &host_public_key, group))
-          .await
-          .map_err(|error| error.to_string())??
-          .discovery_group;
-    }
-    connection.info = info.clone();
     let connection = Arc::new(connection);
     store.select_host(host_id)?;
     let mut connections = self.connections.lock().await;
@@ -409,193 +221,6 @@ impl RemoteManager {
       connection.direct.close().await;
       connection.runtime_changed();
     }
-    let authentications: Vec<_> = self
-      .authentications
-      .lock()
-      .await
-      .drain()
-      .map(|(_, auth)| auth)
-      .collect();
-    for authentication in authentications {
-      let _commit = authentication.persistence.lock().await;
-      authentication.cancellation.cancel();
-    }
-  }
-
-  pub async fn forget(&self, hub_url: &str, host_id: &str) -> Result<(), String> {
-    let (hub, store, _) = self.stored(hub_url).await?;
-    let prefix = format!("{}/machines/", hub.origin().ascii_serialization());
-    let ids: Vec<_> = self
-      .connections
-      .lock()
-      .await
-      .values()
-      .filter(|connection| connection.info.host_id == host_id && connection.info.endpoint.starts_with(&prefix))
-      .map(|connection| connection.info.connection_id.clone())
-      .collect();
-    for id in ids {
-      self.close(&id).await;
-    }
-    let host_id = host_id.to_owned();
-    tokio::task::spawn_blocking(move || store.forget_host(&host_id))
-      .await
-      .map_err(|error| error.to_string())?
-  }
-
-  pub async fn auth_start(
-    &self,
-    hub_url: &str,
-    host_id: &str,
-    host_public_key: &str,
-    register: bool,
-  ) -> Result<AuthOptions, String> {
-    let (hub, store, identity) = self.stored(hub_url).await?;
-    validate_host(host_id)?;
-    tokn_hub_client_core::secure::decode_public_key(host_public_key)?;
-    let saved_host = store.hosts()?.into_iter().find(|host| host.host_id == host_id);
-    if let Some(saved) = &saved_host {
-      if saved.host_public_key != host_public_key {
-        return Err("Machine key does not match its remembered identity".into());
-      }
-    } else if register {
-      return Err("Pair this machine before enrolling a passkey".into());
-    }
-    let mut socket = connect(&secure_endpoint(&hub, host_id)?).await?;
-    let mut initiator = NoiseInitiator::new(&identity, host_public_key)?;
-    send(&mut socket, initiator.start()?).await?;
-    let mut channel = initiator.finish(&receive(&mut socket).await?)?;
-    send(
-      &mut socket,
-      channel.encrypt(&InnerMessage::AuthRequest {
-        operation: if register {
-          HostAuthOperation::RegisterStart
-        } else {
-          HostAuthOperation::LoginStart
-        },
-        payload: json!({}),
-      })?,
-    )
-    .await?;
-    let response = channel.decrypt(&receive(&mut socket).await?)?;
-    let options = match response {
-      InnerMessage::AuthResponse { payload } => {
-        payload.get("options").cloned().ok_or("Host omitted passkey options")?
-      }
-      InnerMessage::Error { message } => return Err(message),
-      _ => return Err("Expected encrypted passkey options".into()),
-    };
-    let auth_id = Uuid::new_v4().to_string();
-    let mut pending = self.authentications.lock().await;
-    pending.retain(|_, auth| {
-      if auth.expires > tokio::time::Instant::now() {
-        return true;
-      }
-      auth.cancellation.cancel();
-      false
-    });
-    if pending.len() >= 4 {
-      return Err("Too many pending passkey ceremonies".into());
-    }
-    pending.insert(
-      auth_id.clone(),
-      Arc::new(Authentication {
-        pending: Mutex::new(Some(PendingAuth {
-          socket,
-          channel,
-          store,
-          host: saved_host.unwrap_or_else(|| SavedHost {
-            host_id: host_id.into(),
-            host_public_key: host_public_key.into(),
-            machine_address: None,
-            name: None,
-            discovery_group: None,
-          }),
-          register,
-        })),
-        cancellation: CancellationToken::new(),
-        persistence: Mutex::new(()),
-        expires: tokio::time::Instant::now() + Duration::from_secs(120),
-      }),
-    );
-    Ok(AuthOptions { auth_id, options })
-  }
-
-  pub async fn auth_finish(&self, auth_id: &str, credential: Value) -> Result<SavedHost, String> {
-    let authentication = self
-      .authentications
-      .lock()
-      .await
-      .get(auth_id)
-      .cloned()
-      .ok_or("Passkey ceremony is missing or already used")?;
-    let pending = authentication
-      .pending
-      .lock()
-      .await
-      .take()
-      .ok_or("Passkey ceremony is missing or already used")?;
-    let result = authentication.finish(pending, credential).await;
-    self.authentications.lock().await.remove(auth_id);
-    result
-  }
-
-  pub async fn auth_cancel(&self, auth_id: &str) {
-    let authentication = self.authentications.lock().await.remove(auth_id);
-    if let Some(authentication) = authentication {
-      let _commit = authentication.persistence.lock().await;
-      authentication.cancellation.cancel();
-    }
-  }
-}
-
-async fn discovery_group(
-  hub: &Url,
-  identity: &NoiseIdentity,
-  host: &SavedHost,
-) -> Result<Option<DiscoveryGroup>, String> {
-  tokio::time::timeout(Duration::from_secs(5), async {
-    let transport = exchange::relay_transport(&secure_endpoint(hub, &host.host_id)?).await?;
-    let session =
-      session::Session::authenticate(transport, identity, &host.host_public_key, CancellationToken::new()).await?;
-    session.discovery().await
-  })
-  .await
-  .map_err(|_| "Machine discovery metadata timed out".to_owned())?
-}
-
-impl Authentication {
-  async fn finish(&self, mut pending: PendingAuth, credential: Value) -> Result<SavedHost, String> {
-    if self.expires <= tokio::time::Instant::now() {
-      return Err("Passkey ceremony expired".into());
-    }
-    tokio::select! {
-      biased;
-      _ = self.cancellation.cancelled() => return Err("Passkey ceremony cancelled".into()),
-      result = tokio::time::timeout_at(self.expires, async {
-        send(&mut pending.socket, pending.channel.encrypt(&InnerMessage::AuthRequest {
-          operation: if pending.register { HostAuthOperation::RegisterFinish } else { HostAuthOperation::LoginFinish },
-          payload: json!({"credential":credential}),
-        })?).await?;
-        match pending.channel.decrypt(&receive(&mut pending.socket).await?)? {
-          InnerMessage::AuthResponse {payload} if payload.get("authorized") == Some(&Value::Bool(true)) => Ok(()),
-          InnerMessage::Error {message} => Err(message),
-          _ => Err("Host did not authorize this device".into()),
-        }
-      }) => result.map_err(|_| "Passkey ceremony expired")??,
-    }
-    let _commit = self.persistence.lock().await;
-    if self.cancellation.is_cancelled() {
-      return Err("Passkey ceremony cancelled".into());
-    }
-    if self.expires <= tokio::time::Instant::now() {
-      return Err("Passkey ceremony expired".into());
-    }
-    let host = pending.host.clone();
-    // Authentication remembers a pin; only opening a machine changes selection.
-    tokio::task::spawn_blocking(move || pending.store.save_host(pending.host))
-      .await
-      .map_err(|error| error.to_string())??;
-    Ok(host)
   }
 }
 
@@ -614,15 +239,6 @@ impl Connection {
   async fn exchange(&self, method: &str, path: &str, body: &[u8]) -> Result<Exchange, String> {
     let session = self.direct.session(self).await?;
     Exchange::open(&session, method, path, body).await
-  }
-
-  async fn discovery(&self) -> Result<Option<DiscoveryGroup>, String> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-      let session = self.direct.session(self).await?;
-      session.discovery().await
-    })
-    .await
-    .map_err(|_| "Machine discovery metadata timed out")?
   }
 
   fn state(&self, state: &str) {
@@ -686,7 +302,6 @@ mod inventory_tests {
         endpoint: "https://hub.example/machines/example".into(),
         host_id: "example".into(),
         host_public_key: identity.public_key(),
-        discovery_group: None,
         transport: TransportState::default(),
       },
       endpoint: Url::parse("wss://hub.example/hub/v1/secure/example").unwrap(),
@@ -764,11 +379,4 @@ fn validate_host(value: &str) -> Result<(), String> {
     return Err("Enter a canonical machine UUID".into());
   }
   Ok(())
-}
-
-fn unix_time() -> Result<u64, String> {
-  std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|time| time.as_secs())
-    .map_err(|_| "System clock is invalid".into())
 }

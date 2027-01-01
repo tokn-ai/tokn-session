@@ -69,10 +69,6 @@ impl SessionPaths {
   pub fn desktop_client_dir(&self) -> PathBuf {
     self.hub_dir().join("desktop-client")
   }
-
-  pub fn legacy_hub_dir(&self) -> PathBuf {
-    self.home.join(".tokn/hub")
-  }
 }
 
 #[cfg(test)]

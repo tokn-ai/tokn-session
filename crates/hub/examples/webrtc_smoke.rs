@@ -1,6 +1,8 @@
 //! Isolated loopback fixture for real browser/native WebRTC verification.
-//! Contains synthetic data only. /smoke/authorize grants an ephemeral test key;
-//! this deliberately bypasses pairing in this fixture, never in the product.
+//! Contains synthetic data only. The fixture owner grants a temporary viewer
+//! access through the same one-use invitations as a real installation.
+#[path = "../tests/support/mod.rs"]
+mod support;
 use axum::{
   Json, Router,
   extract::State,
@@ -9,59 +11,40 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::{
-  convert::Infallible,
-  path::{Path, PathBuf},
-  time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{convert::Infallible, time::Duration};
 use tokio_util::sync::CancellationToken;
-use tokn_hub_client_core::{pairing::TotpSecret, secure::NoiseIdentity};
+use tokn_hub_client_core::secure::NoiseIdentity;
 use tokn_session_hub::{
-  connector::{self, ConnectorConfig, PairedHostConfig},
-  onboarding, protocol,
+  connector,
+  host_setup::{HostOptions, prepare_host},
+  private_host, protocol,
   server::{self, HubState},
   store::Store,
 };
 use tower_http::cors::CorsLayer;
 use url::Url;
+use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
 
 #[derive(Clone)]
 struct Smoke {
-  host_state: PathBuf,
+  owner: String,
   config: Value,
   hub: HubState,
 }
 
 const HOST_NAME: &str = "WebRTC smoke fixture";
 
-fn seed_machine(database: &Path, key_file: &Path, host_id: &str) -> Result<(), Box<dyn std::error::Error>> {
-  let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-  let public_key = protocol::encode(key.verifying_key().as_bytes());
-  onboarding::save_configuration(
-    key_file,
-    &json!({"version": protocol::VERSION, "secret_key": protocol::encode(&key.to_bytes())}),
-  )?;
-  let mut connection = rusqlite::Connection::open(database)?;
-  let transaction = connection.transaction()?;
-  let user_id = uuid::Uuid::new_v4().to_string();
-  transaction.execute(
-    "INSERT INTO hub_accounts (user_id, username, email) VALUES (?1, 'fixture', 'fixture@example.invalid')",
-    [&user_id],
-  )?;
-  transaction.execute(
-    "INSERT INTO hosts (host_id, name, public_key, access) VALUES (?1, ?2, ?3, 'view')",
-    (host_id, HOST_NAME, &public_key),
-  )?;
-  transaction.execute(
-    "INSERT INTO encrypted_hosts (host_id, public_key) VALUES (?1, ?2)",
-    (host_id, &public_key),
-  )?;
-  transaction.execute(
-    "INSERT INTO account_machines (host_id, user_id, machine_name) VALUES (?1, ?2, 'webrtc')",
-    (host_id, &user_id),
-  )?;
-  transaction.commit()?;
-  Ok(())
+async fn invite(hub: &HubState, owner: &str, purpose: &str) -> String {
+  let (status, response) = support::post_json(
+    server::router(hub.clone()),
+    "/hub/v1/private/invitations",
+    None,
+    Some(owner),
+    json!({"purpose":purpose}),
+  )
+  .await;
+  assert!(status.is_success());
+  response["code"].as_str().unwrap().to_owned()
 }
 
 #[tokio::main]
@@ -84,16 +67,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let hub_url = "http://localhost:15579";
   // Vite is only a local source-code server for the synthetic smoke page.
   let database = directory.path().join("hub.sqlite");
-  let hub = HubState::new(Store::open(&database)?, "http://localhost:1447")?;
-  let host_id = uuid::Uuid::new_v4().to_string();
-  let key_file = directory.path().join("host-enrollment.key");
-  seed_machine(&database, &key_file, &host_id)?;
-  let noise_key = directory.path().join("host-noise.key");
-  let host_key = NoiseIdentity::load_or_create(&noise_key)?.public_key();
-  let host_state = directory.path().join("host-access.json");
-  onboarding::initialize_host_access(&host_state, &TotpSecret::generate())?;
+  let mut hub = HubState::new(Store::open(&database)?, hub_url)?;
+  let ui_origin = "http://localhost:1447";
+  // The synthetic browser runs on Vite, while connector enrollment is signed
+  // for the fixture's own HTTP endpoint on 15579.
+  hub.auth = tokn_session_hub::auth::AuthState::new(hub.store.clone(), ui_origin)?;
+  let owner = support::register_owner(
+    server::router(hub.clone()),
+    ui_origin,
+    hub.auth.bootstrap_token()?.unwrap(),
+    &mut WebauthnAuthenticator::new(SoftPasskey::new(true)),
+  )
+  .await;
+  let code = invite(&hub, &owner, "host").await;
+  let config = prepare_host(HostOptions {
+    hub: Some(Url::parse(hub_url)?),
+    name: Some(HOST_NAME.into()),
+    viewer_url: Some(Url::parse("http://127.0.0.1:15578")?),
+    state_dir: directory.path().to_owned(),
+    viewer_token: None,
+    allow_control: Some(false),
+    insecure_loopback: true,
+    ice_servers: None,
+  })?
+  .config;
+  let host_id = config.host.host_id.clone();
+  let host_key = NoiseIdentity::load(&config.host.noise_key_file)?.public_key();
   let smoke = Smoke {
-    host_state: host_state.clone(),
+    owner,
     config: json!({"hub_url":hub_url,"host_id":host_id,"host_public_key":host_key}),
     hub: hub.clone(),
   };
@@ -105,12 +106,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .route(
       "/smoke/authorize",
       post(|State(smoke): State<Smoke>, Json(payload): Json<Value>| async move {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let key = payload["device_public_key"].as_str().unwrap_or_default();
-        match onboarding::authorize_device(&smoke.host_state, key, now / 30, now) {
-          Ok(()) => Json(json!({"ok":true})),
-          Err(error) => Json(json!({"error":error})),
-        }
+        let code = invite(&smoke.hub, &smoke.owner, "viewer").await;
+        let (status, _) = support::post_json(
+          server::router(smoke.hub.clone()),
+          "/hub/v1/private/native",
+          None,
+          None,
+          json!({"code":code,"public_key":payload["device_public_key"],"name":"Test browser"}),
+        )
+        .await;
+        (status, Json(json!({"ok":status.is_success()})))
       }),
     )
     .route(
@@ -132,22 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(hub_listener, router).await.unwrap();
   });
   let shutdown = CancellationToken::new();
-  let config = ConnectorConfig {
-    hub_url: Url::parse(hub_url)?,
-    local_url: Url::parse("http://127.0.0.1:15578")?,
-    key_file,
-    name: HOST_NAME.into(),
-    local_token: None,
-    viewer_dispatch: None,
-    allow_control: false,
-    insecure_loopback: true,
-    ice_servers: Vec::new(),
-    paired: PairedHostConfig {
-      host_id: host_id.clone(),
-      noise_key_file: noise_key,
-      state_file: host_state,
-    },
-  };
+  private_host::enroll(&config, "webrtc", &code).await?;
   let stop = shutdown.clone();
   tokio::spawn(async move {
     connector::run(config, stop).await.unwrap();

@@ -1,4 +1,4 @@
-//! Account-owned host connections and bounded encrypted tunnel multiplexing.
+//! Enrolled host connections and bounded encrypted tunnel multiplexing.
 use crate::{
   protocol::{self, Frame},
   store::{HostRecord, Store},
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use tokn_hub_client_core::{discovery::DiscoveryGroup, presence::MachinePresence};
+use tokn_hub_client_core::presence::MachinePresence;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -41,6 +41,7 @@ struct Connection {
   // retain host capacity after its connector disconnects.
   capacity: Weak<OwnedSemaphorePermit>,
   outgoing: mpsc::Sender<Frame>,
+  trust: tokio::sync::watch::Sender<Option<Arc<Frame>>>,
   secure_channels: Mutex<HashMap<u64, mpsc::Sender<Bytes>>>,
   response_bytes: Arc<Semaphore>,
   next_id: std::sync::atomic::AtomicU64,
@@ -91,6 +92,29 @@ impl HubTunnels {
       response_bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
       shutdown: CancellationToken::new(),
     }
+  }
+
+  // Take the directory snapshot and publish it under the connection lock.
+  // A concurrent reconnect or older update cannot overwrite a revocation.
+  pub(crate) fn sync_private(&self) {
+    let inner = self.inner.lock().unwrap();
+    for (id, connection) in &inner.online {
+      if self.publish_trust(id, connection).is_err() {
+        connection.shutdown.cancel();
+      }
+    }
+  }
+
+  fn publish_trust(&self, id: &str, connection: &Connection) -> Result<(), String> {
+    let (host_public_key, devices) = self.store.private_keys(id, crate::private::now()?)?;
+    connection
+      .trust
+      .send(Some(Arc::new(Frame::PrivateTrust {
+        host_id: id.to_owned(),
+        host_public_key,
+        devices,
+      })))
+      .map_err(|_| "Host disconnected".to_string())
   }
 
   pub fn revoke(&self, host_id: &str) -> Result<(), String> {
@@ -169,8 +193,7 @@ impl HubTunnels {
       return;
     };
     drop(handshake_permit);
-    let (record, group) = authenticated;
-    let registered = self.store.register_tunnel_host(record, group.as_ref());
+    let registered = self.store.register_tunnel_host(authenticated);
     let record = match registered {
       Ok(record) => record,
       Err(error) => {
@@ -185,6 +208,7 @@ impl HubTunnels {
       }
     };
     let (outgoing, mut outgoing_rx) = mpsc::channel(64);
+    let (trust, mut trust_rx) = tokio::sync::watch::channel(None);
     let (connection, _approved_permit) = {
       // Recheck under the same lock as revoke so an identity revoked during
       // the handshake cannot install a connection.
@@ -206,6 +230,7 @@ impl HubTunnels {
       let connection = Arc::new(Connection {
         capacity: Arc::downgrade(&permit),
         outgoing,
+        trust,
         secure_channels: Mutex::new(HashMap::new()),
         response_bytes: self.response_bytes.clone(),
         next_id: std::sync::atomic::AtomicU64::new(1),
@@ -213,6 +238,9 @@ impl HubTunnels {
         connector_version,
         shutdown: self.shutdown.child_token(),
       });
+      if self.publish_trust(&record.host_id, &connection).is_err() {
+        return;
+      }
       if let Some(previous) = inner.online.insert(record.host_id.clone(), connection.clone()) {
         previous.shutdown.cancel();
       }
@@ -233,6 +261,12 @@ impl HubTunnels {
         tokio::select! {
           biased;
           _ = connection.shutdown.cancelled() => break,
+          // Prioritize the latest complete snapshot over ordinary traffic.
+          changed = trust_rx.changed() => {
+            if changed.is_err(){break;}
+            let Some(frame)=trust_rx.borrow_and_update().clone() else {break;};
+            send(&mut socket,&frame).await?;
+          }
           incoming = socket.recv() => {
             let Some(Ok(incoming)) = incoming else { break };
             last_received = Instant::now();
@@ -271,7 +305,7 @@ impl HubTunnels {
     }
   }
 
-  async fn authenticate(&self, socket: &mut WebSocket) -> Result<(HostRecord, Option<DiscoveryGroup>), String> {
+  async fn authenticate(&self, socket: &mut WebSocket) -> Result<HostRecord, String> {
     let mut random = [0u8; 32];
     OsRng.fill_bytes(&mut random);
     let nonce = protocol::encode(&random);
@@ -296,7 +330,6 @@ impl HubTunnels {
       name,
       allow_control,
       signature,
-      discovery_group,
     } = serde_json::from_str(&text).map_err(|_| "Invalid host registration")?
     else {
       return Err("Expected encrypted host registration".into());
@@ -308,22 +341,12 @@ impl HubTunnels {
     {
       return Err("Invalid host version or name".into());
     }
-    if let Some(group) = &discovery_group {
-      group.validate()?;
-    }
     let key_bytes: [u8; 32] = protocol::decode(&public_key, 32)?
       .try_into()
       .map_err(|_| "Invalid host key")?;
     let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| "Invalid host key")?;
     let signature = Signature::from_slice(&protocol::decode(&signature, 64)?).map_err(|_| "Invalid host proof")?;
-    let proof = protocol::discovery_registration_proof(
-      &nonce,
-      &host_id,
-      &public_key,
-      &name,
-      allow_control,
-      discovery_group.as_ref(),
-    );
+    let proof = protocol::registration_proof(&nonce, &host_id, &public_key, &name, allow_control);
     key
       .verify_strict(&proof, &signature)
       .map_err(|_| "Invalid host proof")?;
@@ -333,7 +356,7 @@ impl HubTunnels {
       name,
       access: if allow_control { "control" } else { "view" }.into(),
     };
-    Ok((record, discovery_group))
+    Ok(record)
   }
 
   /// The Hub relays opaque records for an authenticated machine connection.
@@ -431,7 +454,7 @@ impl Connection {
 /// errors can contain local details and never become remote diagnostics.
 fn registration_diagnostic(error: &str) -> &'static str {
   match error {
-    crate::store::ACCOUNT_REQUIRED => crate::store::ACCOUNT_REQUIRED,
+    crate::store::ENROLL_REQUIRED => crate::store::ENROLL_REQUIRED,
     "Host UUID registration is revoked or belongs to a different identity" => {
       "Host UUID registration is revoked or belongs to a different identity"
     }

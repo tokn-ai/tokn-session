@@ -37,7 +37,6 @@ async fn registration_socket(
     public_key,
     name: "Workstation".into(),
     allow_control: false,
-    discovery_group: None,
     signature: protocol::encode(&key.sign(&proof).to_bytes()),
   };
   socket
@@ -79,7 +78,7 @@ async fn presence_tracks_connect_disconnect_and_revocation_without_exposing_iden
   let (hub_url, task) = listen(app.clone()).await;
   let (_, rejected) = registration_socket(&hub_url, Some("0.2.0-rc.1")).await;
   assert!(
-    matches!(rejected, protocol::Frame::RegistrationRejected { message } if message == crate::store::ACCOUNT_REQUIRED)
+    matches!(rejected, protocol::Frame::RegistrationRejected { message } if message == crate::store::ENROLL_REQUIRED)
   );
   assert!(state.store.host(FIRST).unwrap().is_none());
   let existing = crate::store::HostRecord {
@@ -91,13 +90,13 @@ async fn presence_tracks_connect_disconnect_and_revocation_without_exposing_iden
   state.store.register_encrypted_host(existing.clone()).unwrap();
   let (_, rejected) = registration_socket(&hub_url, Some("0.2.0-rc.1")).await;
   assert!(
-    matches!(rejected, protocol::Frame::RegistrationRejected { message } if message == crate::store::ACCOUNT_REQUIRED)
+    matches!(rejected, protocol::Frame::RegistrationRejected { message } if message == crate::store::ENROLL_REQUIRED)
   );
   assert_eq!(
     versioned_presence(app.clone(), &payload).await["machines"][0],
     json!({"host_id":FIRST,"online":false})
   );
-  state.store.claim_fixture_host(existing);
+  state.store.enroll_fixture_host(existing).unwrap();
   let (mut socket, ready) = registration_socket(&hub_url, Some("0.2.0-rc.1")).await;
   assert!(matches!(ready, protocol::Frame::Ready { .. }));
   assert!(state.tunnels.online(FIRST));

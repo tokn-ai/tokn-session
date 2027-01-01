@@ -3538,9 +3538,8 @@ button:disabled {
 .hub-presence::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); margin-right: 5px; vertical-align: 1px; }
 .hub-presence.is-online::before { background: var(--codex); }
 .hub-secondary, .hub-muted { color: var(--text-muted); }
-.hub-pairing { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--border); }
-.hub-pairing > h2, .hub-empty h2 { font-size: 18px; margin-top: 0; }
-.hub-pairing > p, .hub-empty p { font-size: 14px; line-height: 1.6; color: var(--text-soft); }
+.hub-empty h2 { font-size: 18px; margin-top: 0; }
+.hub-empty p { font-size: 14px; line-height: 1.6; color: var(--text-soft); }
 .hub-error, .hub-login [role="alert"] { color: var(--danger); }
 .hub-empty { padding: 28px 0; }
 @media (max-width: 640px) {

@@ -46,10 +46,17 @@ function Smoke() {
       if (large.received_bytes !== 900_000) throw new Error("Large direct request did not arrive intact");
       add("900,000-byte encrypted request arrived intact over direct data channels");
       await api("/smoke/stop-hub", {});
-      const after = await client.invoke<{ received_bytes: number }>("list_sessions", { large: "x".repeat(70_000) });
-      if (after.received_bytes !== 70_000) throw new Error("Direct request failed after Hub tunnels stopped");
-      add("70,000-byte encrypted request succeeded after Hub tunnels stopped");
-      setStatus("Passed: browser ↔ Rust host stays direct with the Hub relay offline");
+      const until = performance.now() + 5000;
+      while (performance.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        try { await client.invoke("list_sessions", {}); }
+        catch {
+          add("Direct access ended when the connector lost its Hub grants");
+          setStatus("Passed. The direct channel requires live Hub authorization.");
+          return;
+        }
+      }
+      throw new Error("Direct access remained available after Hub grants expired");
     })().catch((failure) => { setError(String(failure)); setStatus("Local transport check failed"); });
     return () => { signal.abort(); client?.close(); identity?.free(); };
   }, []);

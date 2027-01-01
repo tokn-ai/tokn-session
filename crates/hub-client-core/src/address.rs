@@ -1,19 +1,14 @@
-//! Canonical human-readable routing addresses. Resolving an address never
-//! authenticates a Noise key or authorizes access to host content.
-use serde::{Deserialize, Serialize};
+//! Canonical addresses in a single Hub's machine directory.
 
-/// Parse an exact `username:machine_name` address. UI callers may trim input
-/// before calling; persisted addresses and protocol values are canonical.
-pub fn parse_machine_address(value: &str) -> Result<(String, String), String> {
-  let (username, machine_name) = value
-    .split_once(':')
-    .ok_or("Enter a machine address as username:host")?;
-  if !valid_slug(username) || !valid_slug(machine_name) {
-    return Err(
-      "Machine addresses require lowercase letters, digits, and internal hyphens, with 1–63 characters per name".into(),
-    );
+/// Only the Hub's local namespace is accepted. Account addresses are retired.
+pub fn parse_machine_address(value: &str) -> Result<&str, String> {
+  let name = value
+    .strip_prefix("private:")
+    .ok_or("Expected an enrolled machine address")?;
+  if !valid_slug(name) {
+    return Err("Machine names require 1–63 lowercase letters, digits or internal hyphens".into());
   }
-  Ok((username.into(), machine_name.into()))
+  Ok(name)
 }
 
 fn valid_slug(value: &str) -> bool {
@@ -31,103 +26,36 @@ pub fn validate_machine_name(value: &str) -> Result<(), String> {
   Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResolvedMachine {
-  pub host_id: String,
-  pub machine_address: String,
-  pub name: String,
-  pub online: bool,
-}
-
-impl ResolvedMachine {
-  /// Check the directory response against the exact address requested. It
-  /// supplies a routing UUID and display metadata, never a host encryption pin.
-  pub fn validate_for(&self, machine_address: &str) -> Result<(), String> {
-    parse_machine_address(machine_address)?;
-    parse_machine_address(&self.machine_address)?;
-    if self.machine_address != machine_address {
-      return Err("Hub resolved a different machine address".into());
-    }
-    if !crate::protocol::valid_host_uuid(&self.host_id) {
-      return Err("Hub returned an invalid machine UUID".into());
-    }
-    validate_machine_name(&self.name)
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
 
   #[test]
-  fn addresses_accept_only_canonical_bounded_slugs() {
-    for address in ["a:b", "alice:workstation", "user-1:host-2"] {
-      let (username, machine_name) = parse_machine_address(address).unwrap();
-      assert_eq!(format!("{username}:{machine_name}"), address);
+  fn addresses_only_accept_canonical_machine_slugs() {
+    for name in ["a", "workstation", "host-2", &"a".repeat(63)] {
+      assert_eq!(parse_machine_address(&format!("private:{name}")).unwrap(), name);
     }
-    assert!(parse_machine_address(&format!("{}:{}", "a".repeat(63), "b".repeat(63))).is_ok());
-    for invalid in [
+    for value in [
+      "a:b",
+      "alice:host",
       "",
-      "alice",
-      ":host",
-      "alice:",
-      "alice:host:extra",
-      "Alice:host",
-      "alice:Host",
-      " alice:host",
-      "alice:host ",
-      "alice:host\n",
-      "alice:-host",
-      "alice:host-",
-      "-alice:host",
-      "alice-:host",
-      "alice:host_name",
-      "alice:host.example",
-      "alice:host/path",
-      "alice:host%20",
-      "alice:host@key",
-      "álîce:host",
+      "private:",
+      "private:hello:host",
+      "Private:host",
+      "private:Host",
+      "private:host ",
+      "private:host\n",
+      "private:-host",
+      "private:host-",
+      "private:host_name",
+      "private:host.example",
+      "private:host/path",
+      "private:host%20",
+      "private:host@key",
+      "private:équipe",
+      &format!("private:{}", "b".repeat(64)),
     ] {
-      assert!(parse_machine_address(invalid).is_err(), "{invalid:?}");
-    }
-    assert!(parse_machine_address(&format!("{}:host", "a".repeat(64))).is_err());
-    assert!(parse_machine_address(&format!("alice:{}", "b".repeat(64))).is_err());
-  }
-
-  #[test]
-  fn resolution_requires_matching_address_canonical_uuid_and_bounded_name() {
-    let resolved = ResolvedMachine {
-      host_id: "11111111-1111-4111-8111-111111111111".into(),
-      machine_address: "alice:workstation".into(),
-      name: "Workstation".into(),
-      online: false,
-    };
-    resolved.validate_for("alice:workstation").unwrap();
-    assert!(resolved.validate_for("bob:workstation").is_err());
-    for host_id in [
-      "not-a-uuid",
-      "11111111-1111-1111-8111-111111111111",
-      "11111111-1111-4111-8111-11111111111A",
-    ] {
-      assert!(
-        ResolvedMachine {
-          host_id: host_id.into(),
-          ..resolved.clone()
-        }
-        .validate_for("alice:workstation")
-        .is_err()
-      );
-    }
-    for name in ["".into(), " ".into(), "name\n".into(), "x".repeat(129)] {
-      assert!(
-        ResolvedMachine {
-          name,
-          ..resolved.clone()
-        }
-        .validate_for("alice:workstation")
-        .is_err()
-      );
+      assert!(parse_machine_address(value).is_err(), "{value:?}");
     }
   }
 }

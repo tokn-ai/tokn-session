@@ -38,13 +38,6 @@ pub(crate) async fn send(socket: &mut Socket, record: Vec<u8>) -> Result<(), Str
     .map_err(|_| "Encrypted connection closed; delivery may be uncertain".into())
 }
 
-pub(crate) async fn receive(socket: &mut Socket) -> Result<Vec<u8>, String> {
-  // Relay pings never extend the authenticated-data timeout.
-  tokio::time::timeout(Duration::from_secs(90), receive_from_relay(socket))
-    .await
-    .map_err(|_| "Encrypted response timed out; requests are not retried")?
-}
-
 async fn receive_from_relay(socket: &mut Socket) -> Result<Vec<u8>, String> {
   loop {
     match socket.next().await {
