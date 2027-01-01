@@ -1,5 +1,6 @@
 use super::*;
 use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokn_interaction_core::runtime::WriterConflict;
 
 #[path = "tests_dynamic_tools.rs"]
 mod dynamic_tool_tests;
@@ -986,17 +987,94 @@ fn classifies_only_known_resume_rejections_for_the_requested_id() {
 const QUEUE_REQUEST_ID: &str = "01a0c923-943a-7820-b93f-15e26e7e7cd4";
 
 #[tokio::test]
+async fn a_held_host_lease_only_permits_queueing_on_a_verified_resident_cli_thread() {
+  let directory = tempfile::tempdir().unwrap();
+  let selected = directory.path().join("selected.jsonl");
+  let other = directory.path().join("other.jsonl");
+  std::fs::write(&selected, "fixture").unwrap();
+  std::fs::write(&other, "fixture").unwrap();
+  let input = MessageInput {
+    text: "for the current writer".into(),
+    ..Default::default()
+  };
+  for connection in [Connection::External, Connection::Private] {
+    let (adapter, mut peer) = peer_with_connection(connection, NAMED_MCP_USER_AGENT, None).await;
+    let result = tokio::select! {
+      result = adapter.queue_after_writer_conflict(
+        WriterConflict::SessionLease, "thread-one", &selected, QUEUE_REQUEST_ID, &input,
+      ) => result,
+      _ = peer.next() => panic!("contacted a server that cannot prove a shared writer"),
+    };
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
+  }
+
+  let (adapter, mut peer) = peer_with_connection(Connection::CliDaemon, NAMED_MCP_USER_AGENT, None).await;
+  for (id, path, status, ephemeral, expected) in [
+    ("thread-one", &selected, "notLoaded", false, ErrorKind::Conflict),
+    ("thread-one", &selected, "systemError", false, ErrorKind::Conflict),
+    ("thread-one", &selected, "unknown", false, ErrorKind::Conflict),
+    ("thread-one", &selected, "idle", true, ErrorKind::Conflict),
+    ("thread-other", &selected, "idle", false, ErrorKind::StaleTarget),
+    ("thread-one", &other, "idle", false, ErrorKind::StaleTarget),
+  ] {
+    let task = {
+      let adapter = adapter.clone();
+      let selected = selected.clone();
+      let input = input.clone();
+      tokio::spawn(async move {
+        adapter
+          .queue_after_writer_conflict(
+            WriterConflict::SessionLease,
+            "thread-one",
+            &selected,
+            QUEUE_REQUEST_ID,
+            &input,
+          )
+          .await
+      })
+    };
+    let read = peer.next().await;
+    assert_eq!(read["method"], "thread/read");
+    assert_eq!(read["params"], json!({"threadId":"thread-one","includeTurns":false}));
+    peer
+      .answer(
+        &read,
+        json!({"thread":{"id":id,"path":path,"status":{"type":status},"ephemeral":ephemeral}}),
+      )
+      .await;
+    let result = tokio::select! {
+      result = task => result.unwrap(),
+      _ = peer.next() => panic!("unverified thread received a second request"),
+    };
+    assert_eq!(result.unwrap_err().kind, expected);
+  }
+  assert!(adapter.inner.snapshot.lock().unwrap().bound.is_empty());
+}
+
+#[tokio::test]
 async fn external_writer_queue_checks_rollout_and_sends_only_native_queue_add() {
+  check_writer_queue(WriterConflict::Native, Connection::Private, json!({"type":"notLoaded"})).await;
+}
+
+#[tokio::test]
+async fn a_held_host_lease_can_queue_to_an_idle_or_active_shared_cli_thread() {
+  for status in [json!({"type":"idle"}), json!({"type":"active", "activeFlags":[]})] {
+    check_writer_queue(WriterConflict::SessionLease, Connection::CliDaemon, status).await;
+  }
+}
+
+async fn check_writer_queue(conflict: WriterConflict, connection: Connection, status: Value) {
   let directory = tempfile::tempdir().unwrap();
   let plain = directory.path().join("rollout-with-continuation-id.jsonl");
   let compressed = plain.with_extension("jsonl.zst");
   std::fs::write(&compressed, "fixture").unwrap();
-  let (adapter, mut peer) = attach().await;
+  let (adapter, mut peer) = peer_with_connection(connection, NAMED_MCP_USER_AGENT, None).await;
   let task = {
     let adapter = adapter.clone();
     tokio::spawn(async move {
       adapter
-        .queue_external_writer(
+        .queue_after_writer_conflict(
+          conflict,
           "thread-one",
           &compressed,
           QUEUE_REQUEST_ID,
@@ -1014,7 +1092,7 @@ async fn external_writer_queue_checks_rollout_and_sends_only_native_queue_add() 
   peer
     .answer(
       &read,
-      json!({"thread":{"id":"thread-one", "path":plain, "status":{"type":"notLoaded"}}}),
+      json!({"thread":{"id":"thread-one", "path":plain, "status":status, "ephemeral":false}}),
     )
     .await;
   let queue = peer.next().await;

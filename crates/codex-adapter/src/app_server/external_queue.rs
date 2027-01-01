@@ -1,4 +1,5 @@
 use super::*;
+use tokn_interaction_core::runtime::WriterConflict;
 
 const QUEUE_ADMISSION_UNCONFIRMED: &str =
   "Codex did not confirm whether it queued this message. Check the Codex queue or conversation before retrying.";
@@ -14,7 +15,29 @@ impl CodexAdapter {
     request_id: &str,
     input: &MessageInput,
   ) -> Result<(), InteractionError> {
+    self
+      .queue_after_writer_conflict(WriterConflict::Native, session_id, expected_rollout, request_id, input)
+      .await
+  }
+
+  /// A busy Tokn lease only proves another host reserved this ID. In that
+  /// case only the shared CLI daemon can confirm a resident writer. Never
+  /// resume the thread or claim the other host's lease to queue a message.
+  pub async fn queue_after_writer_conflict(
+    &self,
+    conflict: WriterConflict,
+    session_id: &str,
+    expected_rollout: &Path,
+    request_id: &str,
+    input: &MessageInput,
+  ) -> Result<(), InteractionError> {
     self.inner.ensure_open()?;
+    if conflict == WriterConflict::SessionLease && self.inner.connection != Connection::CliDaemon {
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "This native session already has an owner. Queuing for that owner requires the shared Codex CLI daemon.",
+      ));
+    }
     if !mapping::valid_id(session_id) || uuid::Uuid::parse_str(request_id).is_err() {
       return Err(InteractionError::invalid("Invalid Codex thread or queue request ID"));
     }
@@ -42,6 +65,20 @@ impl CodexAdapter {
       .ok()
       .and_then(|value| serde_json::from_value::<wire::ThreadReadResponse>(value).ok())
       .ok_or_else(|| InteractionError::unavailable("Could not verify the thread in this Codex runtime"))?;
+    if conflict == WriterConflict::SessionLease {
+      let status = serde_json::from_value::<wire::ThreadRosterStatus>(metadata.thread.status);
+      if metadata.thread.extra.get("ephemeral").and_then(Value::as_bool) != Some(false)
+        || !matches!(
+          status,
+          Ok(wire::ThreadRosterStatus::Idle | wire::ThreadRosterStatus::Active { .. })
+        )
+      {
+        return Err(InteractionError::new(
+          ErrorKind::Conflict,
+          "This native session already has an owner. The shared Codex daemon could not confirm a live writer.",
+        ));
+      }
+    }
     let native_path = metadata.thread.path.filter(|_| metadata.thread.id == session_id);
     let expected = expected_rollout.to_path_buf();
     let rollout_matches = tokio::task::spawn_blocking(move || {

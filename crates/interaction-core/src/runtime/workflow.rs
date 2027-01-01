@@ -259,15 +259,24 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(owner) = state.binding_owners.get(&owner_key) {
-        if owner.runtime_id != runtime_id
-          || !state.runtimes.get(&runtime_id).is_some_and(|runtime| {
-            runtime.info.instance_id == owner.instance_id
-              && runtime.info.profile_revision == revision
-              && runtime.info.provider == provider
-              && runtime.info.status == "connected"
-          })
-        {
+        let Some(runtime) = state.runtimes.get(&runtime_id).filter(|runtime| {
+          owner.runtime_id == runtime_id
+            && runtime.info.instance_id == owner.instance_id
+            && runtime.info.profile_revision == revision
+            && runtime.info.provider == provider
+        }) else {
           return Err("This session already has another runtime owner; close its instance before reconnecting".into());
+        };
+        // start_inner serializes retirement and fresh attachment. For an
+        // unrecoverable instance, report its actual state to the caller.
+        if runtime.info.status != "connected" && !runtime.retiring_disconnected_client {
+          return Err(
+            runtime
+              .info
+              .last_error
+              .clone()
+              .unwrap_or_else(|| "This session's runtime is closing; refresh before reconnecting".into()),
+          );
         }
       }
     }

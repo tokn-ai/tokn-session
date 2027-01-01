@@ -101,8 +101,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     tokio::spawn(async move {
       let _active = ActiveAction {
         inner: manager.0.clone(),
-        id: String::new(),
-        complete: true,
+        pending_receipt: None,
       };
       manager.create_native_inner(provider, selection, request).await
     })

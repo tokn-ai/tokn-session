@@ -465,11 +465,17 @@ Pinning its native key opens a bounded live window on the same stream.
 revision checks and gap recovery. The observer reports stale state once per
 disconnect and opens a fresh view of the pinned session on a verified
 replacement daemon. Observation never starts a daemon or restores a runtime.
-If locally managed Codex refuses to resume the exact thread because an
-existing writer owns it, plain-text Send can enqueue through the selected
-server's verified native history. The writer sharing the Codex queue
-consumes the message using its live thread settings. The daemon records queue
-admission and keeps uncertain replies fenced against replay.
+If Tokn loses its control connection to the shared Codex CLI daemon, the
+coordinator detaches that exact client and releases its leases after
+confirmed cleanup. A fresh Send or Attach can reconnect. Passive reads
+and receipt lookups leave control disconnected. No prompt is replayed.
+Plain-text Send can use the native Codex queue after an exact writer
+rejection, even if an earlier inconclusive activation retained the
+session lease for recovery. If another Tokn process holds the lease, Send skips
+resume and can queue only when the shared CLI daemon confirms the same
+saved thread and rollout are loaded. The writer retains control and uses
+its own settings. Tokn records queue admission and prevents replay of
+uncertain requests.
 When OpenCode refuses initial tool denials or ZCode cannot verify its initial
 session configuration before native creation, the daemon releases the lease
 acquired by that attempt. Earlier owners and requests with an uncertain
