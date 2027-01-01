@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
-pub const VIEWER_API_VERSION: u64 = 7;
+pub const VIEWER_API_VERSION: u64 = 10;
 pub const MAX_BODY: usize = 1024 * 1024;
 pub const CHUNK_SIZE: usize = 32 * 1024;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -30,8 +30,6 @@ pub enum Frame {
     public_key: String,
     name: String,
     allow_control: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    discovery_group: Option<crate::discovery::DiscoveryGroup>,
     signature: String,
   },
   /// Advisory registration failure. Never changes endpoint-owned trust.
@@ -41,6 +39,13 @@ pub enum Frame {
   Ready {
     host_id: String,
     allow_control: bool,
+  },
+  /// Only accepted by a connector explicitly enrolled in a private Hub.
+  /// The authenticated connector socket carries full replacements, never deltas.
+  PrivateTrust {
+    host_id: String,
+    host_public_key: String,
+    devices: Vec<crate::private::DeviceGrant>,
   },
   /// Opaque, end-to-end authenticated channels. The Hub never parses records.
   SecureOpen {
@@ -82,29 +87,6 @@ pub fn registration_proof(nonce: &str, host_id: &str, public_key: &str, name: &s
   .expect("string tuple")
 }
 
-pub fn discovery_registration_proof(
-  nonce: &str,
-  host_id: &str,
-  public_key: &str,
-  name: &str,
-  allow_control: bool,
-  discovery_group: Option<&crate::discovery::DiscoveryGroup>,
-) -> Vec<u8> {
-  match discovery_group {
-    None => registration_proof(nonce, host_id, public_key, name, allow_control),
-    Some(group) => serde_json::to_vec(&(
-      "tokn-hub-discovery-host-v1",
-      nonce,
-      host_id,
-      public_key,
-      name,
-      allow_control,
-      group,
-    ))
-    .expect("validated discovery registration tuple"),
-  }
-}
-
 pub fn valid_host_uuid(host_id: &str) -> bool {
   uuid::Uuid::parse_str(host_id).is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.to_string() == host_id)
 }
@@ -122,7 +104,6 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
       | "/api/v1/lookup_session_input_receipt"
       | "/api/v1/submit_session_question_answers"
       | "/api/v1/respond_session_interaction"
-      | "/api/v1/set_session_control"
       | "/api/v1/cancel_session_turn"
       | "/api/v1/upload_image_chunk"
       | "/api/v1/release_image_upload",
@@ -148,7 +129,7 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
       | "/api/v1/acknowledge_session_attention"
       | "/api/v1/get_session_index_progress"
       | "/api/v1/retry_session_index"
-      | "/api/v1/get_relay_status"
+      | "/api/v1/get_reader_status"
       | "/api/v1/get_machine_settings"
       | "/api/v1/get_session_input_status"
       | "/api/v1/get_session_question_status"
@@ -162,7 +143,7 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
 }
 
 /// Runtime configuration/lifecycle is a separate host administration capability.
-/// Keep it out of `allowed_route`: paired devices must never inherit process
+/// Keep it out of `allowed_route`: trusted devices must never inherit process
 /// administration from their agent-input permission.
 pub fn runtime_management_route(method: &str, path: &str) -> bool {
   method == "POST"
@@ -197,7 +178,7 @@ pub fn read_only_model_response(path: &str, reason: &str) -> Option<serde_json::
   })
 }
 
-/// A viewing client cannot discover the selected live route or runtime IDs.
+/// A viewing client cannot discover the live activity or runtime IDs.
 pub fn read_only_session_control_response(path: &str, body: &[u8], reason: &str) -> Option<serde_json::Value> {
   if !matches!(
     path,
@@ -213,8 +194,8 @@ pub fn read_only_session_control_response(path: &str, body: &[u8], reason: &str)
     }));
   }
   Some(serde_json::json!({
-    "session_key":session_key,"provider":"codex","transport":"rpc",
-    "available":false,"can_select":false,"can_cancel":false,"message":reason,
+    "session_key":session_key,"provider":"codex","read_only":true,"connected":false,
+    "available":false,"message":reason,
     "runtime_id":null,"instance_id":null
   }))
 }
@@ -241,7 +222,7 @@ mod tests {
   }
 
   #[test]
-  fn session_control_uses_agent_permission_and_viewing_never_discloses_the_live_route() {
+  fn session_control_uses_agent_permission_and_viewing_never_discloses_live_activity() {
     let path = "/api/v1/get_session_control";
     assert!(allowed_route("POST", path, false));
     assert!(!runtime_management_route("POST", path));
@@ -249,8 +230,12 @@ mod tests {
       read_only_session_control_response(path, br#"{"request":{"session_key":"one"}}"#, "Viewing only").unwrap();
     assert_eq!(response["session_key"], "one");
     assert_eq!(response["available"], false);
-    assert_eq!(response["can_select"], false);
-    assert_eq!(response["can_cancel"], false);
+    assert_eq!(response["read_only"], true);
+    assert_eq!(response["connected"], false);
+    assert!(response.get("transport").is_none());
+    assert!(response.get("can_select").is_none());
+    assert!(!allowed_route("POST", "/api/v1/set_session_control", true));
+    assert!(response.get("cancel_target").is_none());
     assert!(response["runtime_id"].is_null());
     assert!(response["instance_id"].is_null());
     let interactions = "/api/v1/list_session_interactions";
@@ -260,7 +245,6 @@ mod tests {
       Some(serde_json::json!({"session_key":"one", "runtime_id":null, "instance_id":null, "interactions":[]}))
     );
     for path in [
-      "/api/v1/set_session_control",
       "/api/v1/cancel_session_turn",
       "/api/v1/respond_session_interaction",
       "/api/v1/prepare_session_input_receipt",
@@ -276,7 +260,7 @@ mod tests {
   }
 
   #[test]
-  fn runtime_routes_require_an_independent_paired_host_permission() {
+  fn runtime_routes_require_an_independent_host_permission() {
     for command in [
       "get_rpc_runtime_profiles",
       "validate_rpc_runtime_profile",

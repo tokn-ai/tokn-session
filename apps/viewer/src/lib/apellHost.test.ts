@@ -25,7 +25,7 @@ function fixture() {
 
 it("advertises app trust without desktop capabilities and never routes local calls to the guest", async () => {
   const { send } = fixture();
-  expect(viewerCapabilities()).toMatchObject({ native_hub: true, device_preferences: true, local_machine: false, passkeys: false, hosting: false });
+  expect(viewerCapabilities()).toMatchObject({ native_hub: true, device_preferences: true, local_machine: false, hosting: false });
   await expect(invoke("list_sessions")).rejects.toThrow("Connect to a machine first");
   await expect(captureTransport().invoke("list_sessions")).rejects.toThrow("Connect to a machine first");
   expect(send).not.toHaveBeenCalled();

@@ -3,6 +3,8 @@ use crate::Provider;
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::PathBuf, sync::Arc};
 
+pub(crate) const SESSION_OWNED: &str = "This native session already has an owner";
+
 #[derive(Clone, Debug)]
 pub struct SessionOwnership {
   scope: Arc<Scope>,
@@ -60,6 +62,14 @@ impl SessionOwnership {
   /// Blocking filesystem admission. Call from a blocking task before any native
   /// resume or mutation, then retain the lease until cleanup is confirmed.
   pub fn acquire(&self, provider: Provider, native_id: &str) -> Result<SessionLease, String> {
+    self
+      .try_acquire(provider, native_id)?
+      .ok_or_else(|| SESSION_OWNED.into())
+  }
+
+  /// Only an actual lock conflict indicates another host. An inaccessible
+  /// or invalid lease must never be interpreted as evidence of a writer.
+  pub(crate) fn try_acquire(&self, provider: Provider, native_id: &str) -> Result<Option<SessionLease>, String> {
     if native_id.is_empty()
       || native_id.len() > 1024
       || native_id.trim() != native_id
@@ -69,14 +79,14 @@ impl SessionOwnership {
     }
     let identity = serde_json::to_vec(&(provider, native_id)).map_err(|_| "Invalid session ownership identity")?;
     let key = format!("{:x}", Sha256::digest(identity));
-    let file = tokn_session_storage::acquire_private_lock(&self.scope.directory.join(format!("{key}.lease")))
-      .map_err(|error| format!("This native session already has an owner, or ownership cannot be verified: {error}"))?;
-    Ok(SessionLease {
+    let file = tokn_session_storage::try_acquire_private_lock(&self.scope.directory.join(format!("{key}.lease")))
+      .map_err(|error| format!("Could not verify native session ownership: {error}"))?;
+    Ok(file.map(|file| SessionLease {
       _inner: Arc::new(Lease {
         file,
         _scope: self.scope.clone(),
       }),
-    })
+    }))
   }
 }
 
@@ -93,11 +103,22 @@ mod tests {
     assert!(!path.exists(), "Constructing ownership must remain read-only");
     let lease = first.acquire(Provider::Pi, "native-session").unwrap();
     let clone = lease.clone();
+    assert!(second.try_acquire(Provider::Pi, "native-session").unwrap().is_none());
     assert!(second.acquire(Provider::Pi, "native-session").is_err());
     drop(lease);
     assert!(second.acquire(Provider::Pi, "native-session").is_err());
     drop(clone);
     assert!(second.acquire(Provider::Pi, "native-session").is_ok());
+  }
+
+  #[test]
+  fn invalid_storage_is_not_a_competing_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("not-a-directory");
+    std::fs::write(&path, "invalid").unwrap();
+    let ownership = SessionOwnership::new(Some(path)).unwrap();
+    let error = ownership.try_acquire(Provider::Codex, "thread-id").unwrap_err();
+    assert!(error.contains("Could not verify native session ownership"), "{error}");
   }
 
   #[test]

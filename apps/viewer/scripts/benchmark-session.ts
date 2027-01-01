@@ -45,7 +45,7 @@ function reader(size: number) {
         base_source_revision: `g:${previous}`, invalidated_keys: [latest.item_id],
       },
       state: {
-        source_revision: `g:${revision}`, total_events: size, history_status: "complete",
+        source_revision: `g:${revision}`, total_events: size, history_source: "storage", history_status: "complete",
         previous_cursor: null, next_cursor: null, outstanding_questions: [],
       },
     };

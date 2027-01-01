@@ -6,10 +6,10 @@ use std::{net::SocketAddr, path::PathBuf};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokn_session_storage::SessionPaths;
-use tokn_viewer_api::{ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
+use tokn_viewer_api::{PrivateViewerHost, ViewerAccess, ViewerApi};
 use tokn_viewer_core::{
   ViewerService,
-  relay::RelaySettings,
+  reader::ReaderSettings,
   runtime::{ViewerRuntime, session_index_path},
 };
 
@@ -152,10 +152,7 @@ fn start_supervisor(path: PathBuf, native: bool) -> Result<(ViewerService, Viewe
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
   }
   let service = ViewerService::native(path)?;
-  service.relay.configure(RelaySettings {
-    include_native: native,
-    ..Default::default()
-  })?;
+  service.reader.configure(ReaderSettings { include_native: native })?;
   let runtime = ViewerRuntime::start(service.clone());
   Ok((service, runtime))
 }
@@ -197,7 +194,7 @@ async fn serve(
   let (public_result, private_result) = tokio::join!(public, private_serve);
   signals.abort();
   service.shutdown_managed_sessions().await;
-  service.relay.shutdown().await;
+  service.reader.shutdown().await;
   drop(runtime);
   public_result.and(private_result)
 }

@@ -2,9 +2,10 @@ mod codex;
 mod zcode;
 
 use tokn_interaction_core::admission::MAX_INPUT_LENGTH;
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 use tokn_session_core::{AgentEvent, SessionRef};
 use tokn_session_engine::SessionState;
+use tokn_session_service::interaction::{BoundAction, BoundInputRequest};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,9 +68,9 @@ impl ControlKind {
     }
   }
 
-  pub(crate) fn prepare(self, session: &SessionState) -> Result<(ControlTarget, String), String> {
+  pub(crate) fn prepare(self, session: &SessionState) -> Result<(BoundAction, String), String> {
     match self {
-      Self::Steer => Ok((ControlTarget::ActiveTurn, String::new())),
+      Self::Steer => Ok((BoundAction::Steer, String::new())),
       Self::Edit => {
         let turn = session
           .events
@@ -84,29 +85,23 @@ impl ControlKind {
           .clone()
           .filter(|id| !id.trim().is_empty())
           .ok_or("The last user message has no native ID for editing")?;
-        Ok((ControlTarget::LastMessage(expected_message_id), message.text.clone()))
+        Ok((BoundAction::Edit { expected_message_id }, message.text.clone()))
       }
     }
   }
-}
-
-#[derive(Clone)]
-pub(crate) enum ControlTarget {
-  ActiveTurn,
-  LastMessage(String),
 }
 
 pub(crate) fn submit(
   source: Source,
   session: &SessionRef,
   options: &ControlOptions,
-  target: ControlTarget,
+  target: BoundAction,
   text: String,
 ) -> Result<String, String> {
   validate_text(&text)?;
   let kind = match &target {
-    ControlTarget::ActiveTurn => ControlKind::Steer,
-    ControlTarget::LastMessage(_) => ControlKind::Edit,
+    BoundAction::Steer => ControlKind::Steer,
+    BoundAction::Edit { .. } => ControlKind::Edit,
   };
   kind.ensure_supported(source)?;
   let runtime = tokio::runtime::Builder::new_current_thread()
@@ -118,37 +113,33 @@ pub(crate) fn submit(
     // An explicit native route always wins. Otherwise an existing daemon can
     // deliver to its exact binding without launching or resuming anything.
     let endpoint = if source == Source::Codex { options.codex_endpoint() } else { None };
-    if endpoint.is_none() && options.executor.is_none()
+    let (target, text) = if endpoint.is_none() && options.executor.is_none()
       && let Some(client) = tokn_session_daemon::discover().await?
     {
-      let action = match &target {
-        ControlTarget::ActiveTurn => serde_json::json!({"type":"steer"}),
-        ControlTarget::LastMessage(id) => serde_json::json!({"type":"edit", "expected_message_id":id}),
+      let request = BoundInputRequest {
+        provider: source,
+        session_id: session.id.clone(),
+        source_path: std::path::absolute(&session.path).map_err(|error| error.to_string())?,
+        request_id: request_id.to_string(),
+        text,
+        action: target,
       };
-      let path = std::path::absolute(&session.path).map_err(|error| error.to_string())?;
       let result: Option<String> = client
-        .call(
-          "submit_bound_input",
-          serde_json::json!({"request": {
-            "provider": source.as_str(),
-            "session_id": session.id,
-            "source_path": path,
-            "request_id": request_id.to_string(),
-            "text": text,
-            "action": action,
-          }}),
-        )
+        .call("submit_bound_input", serde_json::json!({ "request": request }))
         .await?;
       if let Some(receipt) = result {
         return Ok(receipt);
       }
-    }
+      (request.action, request.text)
+    } else {
+      (target, text)
+    };
     match target {
-      ControlTarget::ActiveTurn => {
+      BoundAction::Steer => {
         let endpoint = endpoint.ok_or("This Codex session has no daemon binding. Set --endpoint or TOKN_SESSION_CODEX_ENDPOINT for a running App Server.")?;
         codex::steer(session, request_id, &endpoint, text).await
       }
-      ControlTarget::LastMessage(expected_message_id) => {
+      BoundAction::Edit { expected_message_id } => {
         zcode::edit(
           session,
           request_id,
@@ -196,7 +187,7 @@ mod tests {
     };
     let (target, text) = ControlKind::Edit.prepare(&state(events.clone())).unwrap();
     assert_eq!(text, "Last\nask");
-    assert!(matches!(target, ControlTarget::LastMessage(id) if id == "latest"));
+    assert!(matches!(target, BoundAction::Edit { expected_message_id: id } if id == "latest"));
 
     events.push(serde_json::from_value(message(None, "user", "Missing ID", true)).unwrap());
     assert!(ControlKind::Edit.prepare(&state(events)).is_err());

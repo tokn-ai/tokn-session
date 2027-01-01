@@ -50,7 +50,7 @@ function baseline(request: OpenSessionRequest, running: boolean, revision: numbe
   return { ...request, generation: "delivery", revision: String(revision), base_revision: null, base_state_hash: null, state_hash: String(revision).padStart(64, "0"), snapshot: true,
     items: [{ item_id: "reply", kind: "assistant_message", level: "final", summary }], groups: [],
     removed_items: [], item_order: ["reply"], semantic_order: ["reply"], event_order: [], state: { total_events: 1, previous_cursor: null, next_cursor: null,
-      history_status: "complete", is_running: running, source_revision: `source:${revision}` } };
+      history_source: "storage", history_status: "complete", is_running: running, source_revision: `source:${revision}` } };
 }
 
 function host(initial: boolean, session_keys = ["live", "other"]) {
@@ -340,8 +340,8 @@ it("recovers a background reset without disturbing the selected conversation", a
   await waitFor(() => expect([...backend.subscriptions.values()].some((request) => request.session_key === "live")).toBe(false));
   const selected_events = result.current.events;
   backend.change(false);
-  expect(handlers.has("relay-changed")).toBe(true);
-  act(() => handlers.get("relay-changed")?.({ payload: { session_key: "live", reset: true } }));
+  expect(handlers.has("history-changed")).toBe(true);
+  act(() => handlers.get("history-changed")?.({ payload: { session_key: "live", reset: true } }));
   expect(nativeInvoke.mock.calls.filter(([command, payload]) => command === "open_session"
     && (payload?.request as OpenSessionRequest).session_key === "live")).toHaveLength(1);
   await waitFor(() => expect(result.current.sessions.find((session) => session.session_key === "live")?.is_running).toBe(false));

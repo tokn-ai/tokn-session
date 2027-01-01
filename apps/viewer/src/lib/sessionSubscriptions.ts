@@ -2,7 +2,7 @@ import { changedResources, projectSession, type SessionItems, type SessionReplic
 import { SessionResources } from "./sessionResources";
 import { createUuid } from "./id";
 import { recentGroups } from "./workGroupReads";
-import type { SessionView, TimelineItem, SessionUpdate, OpenSessionRequest, SessionUpdateScope, ConversationUpdateLevel, ReleaseSessionRequest, SessionModelState } from "./types";
+import type { SessionView, TimelineItem, SessionUpdate, OpenSessionRequest, SessionUpdateScope, ConversationUpdateLevel, MessageDeliveryMode, ReleaseSessionRequest, SessionModelState } from "./types";
 
 interface LiveLease {
   expires_at: number;
@@ -79,7 +79,7 @@ export class SessionSubscriptions {
   subscriptionIds() { return [...this.subscriptions.values()]; }
   private replicas = new Map<string, SessionReplica>();
   private subscriptions = new Map<string, string>();
-  constructor(private readonly prefix = createUuid()) {}
+  constructor(private readonly prefix = createUuid(), private delivery: MessageDeliveryMode = "streaming") {}
   private access = new Map<string, number>();
   private clock = 0;
   private selected: string | null = null;
@@ -95,6 +95,24 @@ export class SessionSubscriptions {
   private acceptedItems = new Map<string, SessionItems>();
   private key(session_key: string, level: ConversationUpdateLevel) { return JSON.stringify([session_key, level]); }
 
+  /** Keep reading positions but retire every projection that may contain a draft. */
+  setMessageDelivery(mode: MessageDeliveryMode): ReleaseSessionRequest[] | null {
+    if (mode === this.delivery) return null;
+    const releases = this.requests().map(({ session_key, subscription_id }) => ({ session_key, subscription_id }));
+    this.delivery = mode;
+    this.subscriptions.clear();
+    this.liveLeases.clear();
+    this.replicas.clear();
+    this.pending.clear();
+    this.running.clear();
+    this.acceptedItems.clear();
+    this.tailPreviews.clear();
+    for (const key of this.access.keys()) this.resources.remove(key);
+    this.runningRevision += 1;
+    this.previewRevision += 1;
+    return releases;
+  }
+
   request(session_key: string, level: ConversationUpdateLevel = "all"): OpenSessionRequest {
     const key = this.key(session_key, level);
     if (!this.access.has(session_key)) this.access.set(session_key, ++this.clock);
@@ -104,7 +122,9 @@ export class SessionSubscriptions {
       this.subscriptions.set(key, subscription_id);
       this.runningRevision += 1;
     }
-    const scope = this.scopes.get(session_key) ?? { history: "recent_turns" as const, group_keys: [] };
+    const scope: SessionUpdateScope = { history: "recent_turns", group_keys: [], ...this.scopes.get(session_key) };
+    if (this.delivery === "completed") scope.message_delivery = this.delivery;
+    else delete scope.message_delivery;
     const replica = this.replicas.get(key);
     return { session_key, level, subscription_id, scope,
       ...(replica ? { resume: { subscription_id: replica.subscription_id, generation: replica.generation, revision: replica.revision, state_hash: replica.state_hash } } : {}),
@@ -154,7 +174,7 @@ export class SessionSubscriptions {
 
   /** A neighbouring window has its own host interest. Its pushes can never
    * change the reading line until we explicitly adopt the whole replica. */
-  createWindow() { return new SessionSubscriptions(this.prefix); }
+  createWindow() { return new SessionSubscriptions(this.prefix, this.delivery); }
 
   canKeepWindow(session_key: string, level: ConversationUpdateLevel, limit: number) {
     const key = this.key(session_key, level);
@@ -167,7 +187,7 @@ export class SessionSubscriptions {
     const key = this.key(session_key, level);
     const current = this.replicas.get(key);
     const next = other.replicas.get(key);
-    if (!current || !next || this.subscriptions.get(key) !== current.subscription_id
+    if (other.delivery !== this.delivery || !current || !next || this.subscriptions.get(key) !== current.subscription_id
       || other.subscriptions.get(key) !== next.subscription_id
       || !this.hasLiveLease(current) || !other.hasLiveLease(next)
       || this.sourceGeneration(session_key) !== other.sourceGeneration(session_key)
@@ -517,6 +537,7 @@ export class SessionSubscriptions {
   apply(update: SessionUpdate, leaseAcknowledged = false): SessionReplica | null {
     const key = this.key(update.session_key, update.level);
     if (!this.accepts(update) || this.isRetiredSource(update) || this.isOlderSource(update)) return null;
+    if ((update.state.scope?.message_delivery ?? "streaming") !== this.delivery) return null;
     const current_source = this.sourceGeneration(update.session_key);
     const next_source = sourceGenerationFrom(update.state.source_revision);
     if (!leaseAcknowledged && current_source !== undefined

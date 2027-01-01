@@ -1,5 +1,6 @@
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
+pub use tokn_session_service::delivery::MessageDeliveryMode;
 pub use tokn_session_service::model::{Provider as ViewerProvider, *};
 pub use tokn_session_source::identity::{SessionLocator, decode_session_key, encode_session_key};
 
@@ -182,29 +183,7 @@ pub struct SessionViewRequest {
   pub candidate_session_keys: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SessionInputStatusRequest {
-  pub session_key: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SessionInputStatus {
-  pub available: bool,
-  pub message: String,
-  pub max_length: usize,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub delivery_modes: Option<Vec<tokn_interaction_core::DeliveryMode>>,
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-  pub per_input_tool_visibility: bool,
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-  pub resume_required: bool,
-  pub images_available: bool,
-  pub images_stageable: bool,
-  pub max_images: usize,
-  pub max_image_bytes: usize,
-  pub max_total_image_bytes: usize,
-  pub image_mime_types: Vec<String>,
-}
+pub(crate) use tokn_session_service::interaction::{SessionInputStatus, SessionInputStatusRequest};
 
 pub use tokn_interaction_core::admission::{
   InputDeliveryStatus, SubmitSessionInputRequest, SubmitSessionInputResponse,
@@ -217,6 +196,7 @@ pub(crate) struct TimelineWindow {
   pub next_cursor: Option<String>,
   pub previous_cursor: Option<String>,
   pub total_events: usize,
+  pub history_source: HistorySource,
   pub history_status: HistoryStatus,
   /// Current follow failure, if the window is showing a last-good snapshot.
   pub follow_error: Option<String>,
@@ -389,38 +369,4 @@ mod tests {
     assert_eq!(decode_trajectory_key(&key).unwrap(), 42);
     assert!(decode_event_key(&key).is_err());
   }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionQuestionStatusRequest {
-  pub session_key: String,
-  pub question_request_id: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SessionQuestionStatus {
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub secret_question_ids: Vec<String>,
-  pub available: bool,
-  pub message: String,
-  pub question_ids: Vec<String>,
-  pub max_length: usize,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionQuestionAnswer {
-  pub question_id: String,
-  pub option_index: Option<usize>,
-  pub text: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubmitSessionQuestionAnswersRequest {
-  pub session_key: String,
-  pub question_request_id: String,
-  pub request_id: String,
-  pub answers: Vec<SessionQuestionAnswer>,
 }

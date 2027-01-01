@@ -926,7 +926,7 @@ impl InteractionAdapter for ZCodeAdapter {
         &request.command,
         Command::Message { .. }
           | Command::EditLastMessage { .. }
-          | Command::CancelTurn
+          | Command::CancelTurn { .. }
           | Command::Respond { .. }
           | Command::ListSubagents
           | Command::CancelSubagent { .. }
@@ -941,7 +941,7 @@ impl InteractionAdapter for ZCodeAdapter {
       // through either the form write or Stop's acknowledgement and retirement.
       let orders_form_control = matches!(
         &request.command,
-        Command::CancelTurn
+        Command::CancelTurn { .. }
           | Command::Respond {
             response: InteractionResponse::McpForm { .. },
             ..
@@ -1000,7 +1000,10 @@ impl InteractionAdapter for ZCodeAdapter {
             )
             .await
         }
-        Command::CancelTurn => self.inner.stop_turn(id, &request.request_id).await,
+        Command::CancelTurn { execution_id: Some(_) } => Err(InteractionError::unsupported(
+          "This runtime does not support execution-specific cancellation",
+        )),
+        Command::CancelTurn { execution_id: None } => self.inner.stop_turn(id, &request.request_id).await,
         Command::PendingInteractions => self.inner.pending_interactions(id).await,
         Command::Respond {
           interaction_id,

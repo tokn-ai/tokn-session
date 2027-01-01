@@ -314,7 +314,7 @@ async fn scenario(
   .await?;
   model.wait_for_requests(7).await?;
   assert!(matches!(
-    execute(adapter, Some(&session), Command::CancelTurn).await?,
+    execute(adapter, Some(&session), Command::CancelTurn { execution_id: None }).await?,
     Reply::Acknowledged
   ));
   event_matching(&mut events, |event| {

@@ -60,32 +60,27 @@ async fn send(
   request: SubmitSessionInputRequest,
 ) -> crate::model::SubmitSessionInputResponse {
   let target = target(directory);
-  let identity = InputTarget {
-    provider: target.input.provider,
-    session_id: target.input.session_id.clone(),
-    session_file: target.input.session_file.clone(),
-  };
+  let identity = target.input.identity();
   let supervisor = supervisor.clone();
   let delivery = request.clone();
   broker
     .submit_custom(&identity, request, async move {
-      supervisor
-        .submit(target, delivery, Vec::new(), SessionTransport::Rpc)
-        .await
+      supervisor.submit(target, delivery, Vec::new()).await
     })
     .await
 }
 
 #[tokio::test]
-async fn codex_default_rpc_inspection_does_not_connect_and_first_send_delivers_once() {
+async fn codex_inspection_is_passive_and_first_send_delivers_once() {
   let peer = CodexPeer::start(false).await;
   let directory = tempfile::tempdir().unwrap();
+  // A saved choice from a previous installation cannot redirect this thread.
+  let preference = directory.path().join("session-controls.json");
+  let identity = target(directory.path()).input.identity();
+  let saved = serde_json::json!({"version": 1, "sessions": {(identity): "desktop"}}).to_string();
+  std::fs::write(&preference, &saved).unwrap();
   let supervisor = SessionSupervisor::new(Some(directory.path().to_path_buf()), InteractionService::default()).unwrap();
   configure(&supervisor, peer.endpoint.clone());
-  assert_eq!(
-    supervisor.transport(&target(directory.path())).await.unwrap(),
-    SessionTransport::Rpc
-  );
   assert!(supervisor.input_status(&target(directory.path())).await.is_ok());
   assert!(peer.methods().is_empty(), "inspection activated a native runtime");
   let broker = input::InputBroker::default();
@@ -100,6 +95,7 @@ async fn codex_default_rpc_inspection_does_not_connect_and_first_send_delivers_o
     send(&broker, &supervisor, directory.path(), request).await.status,
     InputDeliveryStatus::Accepted
   );
+  assert_eq!(std::fs::read_to_string(preference).unwrap(), saved);
   let methods = peer.methods();
   assert_eq!(
     methods
@@ -112,11 +108,6 @@ async fn codex_default_rpc_inspection_does_not_connect_and_first_send_delivers_o
     methods.iter().filter(|method| method.as_str() == "turn/start").count(),
     1
   );
-  assert_eq!(
-    supervisor.transport(&target(directory.path())).await.unwrap(),
-    SessionTransport::Rpc
-  );
-  assert!(supervisor.coordinator.route_owner_count() == 0);
   supervisor.shutdown().await;
 }
 
@@ -202,10 +193,7 @@ async fn explicit_delivery_rejects_other_providers_before_activation() {
       target.input.provider = provider;
       let mut request = request();
       request.delivery = Some(delivery);
-      let error = supervisor
-        .submit(target, request, Vec::new(), SessionTransport::Rpc)
-        .await
-        .unwrap_err();
+      let error = supervisor.submit(target, request, Vec::new()).await.unwrap_err();
       assert!(error.message.contains("does not support the requested delivery mode"));
     }
   }
@@ -214,10 +202,7 @@ async fn explicit_delivery_rejects_other_providers_before_activation() {
     target.input.provider = ViewerProvider::ZCode;
     let mut request = request();
     request.delivery = Some(delivery);
-    let error = supervisor
-      .submit(target, request, Vec::new(), SessionTransport::Rpc)
-      .await
-      .unwrap_err();
+    let error = supervisor.submit(target, request, Vec::new()).await.unwrap_err();
     assert!(error.message.contains("does not support the requested delivery mode"));
   }
 }
@@ -282,7 +267,7 @@ fn model_selection_fences_runtime_revision_and_catalog_identity() {
 }
 
 #[tokio::test]
-async fn lost_rpc_acknowledgement_stays_unknown_without_replay_or_desktop_fallback() {
+async fn lost_acknowledgement_stays_unknown_without_replay() {
   let peer = CodexPeer::start(false).await;
   peer.drop_prompt_acknowledgements();
   let directory = tempfile::tempdir().unwrap();
@@ -300,7 +285,7 @@ async fn lost_rpc_acknowledgement_stays_unknown_without_replay_or_desktop_fallba
     send(&broker, &supervisor, directory.path(), request).await.status,
     InputDeliveryStatus::Unknown
   );
-  assert!(broker.has_unresolved(&target(directory.path()).input));
+  assert!(broker.has_unresolved(&target(directory.path()).input.identity()));
   assert_eq!(
     peer
       .methods()
@@ -309,11 +294,6 @@ async fn lost_rpc_acknowledgement_stays_unknown_without_replay_or_desktop_fallba
       .count(),
     1
   );
-  assert_eq!(
-    supervisor.transport(&target(directory.path())).await.unwrap(),
-    SessionTransport::Rpc
-  );
-  assert!(supervisor.coordinator.route_owner_count() == 0);
   supervisor.shutdown().await;
 }
 
@@ -326,23 +306,23 @@ async fn control_receipt_cannot_alias_an_identical_message_request() {
     message.text = "session-control:cancel-turn".into();
     let first = if control_first {
       broker
-        .submit_control(&target, message.clone(), async { Ok(Admission::Accepted) })
+        .submit_control(&target.identity(), message.clone(), async { Ok(Admission::Accepted) })
         .await
     } else {
       broker
-        .submit_custom(&target, message.clone(), async { Ok(Admission::Accepted) })
+        .submit_custom(&target.identity(), message.clone(), async { Ok(Admission::Accepted) })
         .await
     };
     assert_eq!(first.status, InputDeliveryStatus::Accepted);
     let other = if control_first {
       broker
-        .submit_custom(&target, message, async {
+        .submit_custom(&target.identity(), message, async {
           panic!("a control receipt must not authorize a message")
         })
         .await
     } else {
       broker
-        .submit_control(&target, message, async {
+        .submit_control(&target.identity(), message, async {
           panic!("a message receipt must not authorize cancellation")
         })
         .await
@@ -360,11 +340,15 @@ async fn a_control_can_unblock_native_message_admission_without_waiting_for_its_
     let broker = broker.clone();
     tokio::spawn(async move {
       broker
-        .submit_custom(&target(std::path::Path::new("/tmp")).input, request(), async move {
-          started.send(()).unwrap();
-          wait_answered.await.unwrap();
-          Ok(Admission::Accepted)
-        })
+        .submit_custom(
+          &target(std::path::Path::new("/tmp")).input.identity(),
+          request(),
+          async move {
+            started.send(()).unwrap();
+            wait_answered.await.unwrap();
+            Ok(Admission::Accepted)
+          },
+        )
         .await
     })
   };
@@ -373,20 +357,24 @@ async fn a_control_can_unblock_native_message_admission_without_waiting_for_its_
   answer.text = "recorded-control-answer".into();
   let result = tokio::time::timeout(
     std::time::Duration::from_secs(1),
-    broker.submit_control(&target(std::path::Path::new("/tmp")).input, answer, async move {
-      answered.send(()).unwrap();
-      Ok(Admission::Accepted)
-    }),
+    broker.submit_control(
+      &target(std::path::Path::new("/tmp")).input.identity(),
+      answer,
+      async move {
+        answered.send(()).unwrap();
+        Ok(Admission::Accepted)
+      },
+    ),
   )
   .await
   .expect("answer waited behind the message it must unblock");
   assert_eq!(result.status, InputDeliveryStatus::Accepted);
   assert_eq!(worker.await.unwrap().status, InputDeliveryStatus::Accepted);
-  assert!(!broker.has_unresolved(&target(std::path::Path::new("/tmp")).input));
+  assert!(!broker.has_unresolved(&target(std::path::Path::new("/tmp")).input.identity()));
 }
 
 #[tokio::test]
-async fn pending_control_blocks_new_message_and_route_change_without_duplicate_control_delivery() {
+async fn pending_control_blocks_new_message_without_duplicate_control_delivery() {
   let broker = input::InputBroker::default();
   let (started, wait_started) = tokio::sync::oneshot::channel();
   let (complete, wait_complete) = tokio::sync::oneshot::channel();
@@ -397,20 +385,24 @@ async fn pending_control_blocks_new_message_and_route_change_without_duplicate_c
     let control = control.clone();
     tokio::spawn(async move {
       broker
-        .submit_control(&target(std::path::Path::new("/tmp")).input, control, async move {
-          started.send(()).unwrap();
-          wait_complete.await.unwrap();
-          Ok(Admission::Accepted)
-        })
+        .submit_control(
+          &target(std::path::Path::new("/tmp")).input.identity(),
+          control,
+          async move {
+            started.send(()).unwrap();
+            wait_complete.await.unwrap();
+            Ok(Admission::Accepted)
+          },
+        )
         .await
     })
   };
   wait_started.await.unwrap();
   let target = target(std::path::Path::new("/tmp")).input;
-  assert!(broker.has_unresolved(&target));
+  assert!(broker.has_unresolved(&target.identity()));
   assert_eq!(
     broker
-      .submit_custom(&target, request(), async {
+      .submit_custom(&target.identity(), request(), async {
         panic!("new message raced pending cancellation")
       })
       .await
@@ -419,12 +411,14 @@ async fn pending_control_blocks_new_message_and_route_change_without_duplicate_c
   );
   assert_eq!(
     broker
-      .submit_control(&target, control, async { panic!("duplicate control was delivered") })
+      .submit_control(&target.identity(), control, async {
+        panic!("duplicate control was delivered")
+      })
       .await
       .status,
     InputDeliveryStatus::Pending
   );
   complete.send(()).unwrap();
   assert_eq!(worker.await.unwrap().status, InputDeliveryStatus::Accepted);
-  assert!(!broker.has_unresolved(&target));
+  assert!(!broker.has_unresolved(&target.identity()));
 }

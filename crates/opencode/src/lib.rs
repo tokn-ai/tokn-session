@@ -8,6 +8,6 @@ mod session_source;
 
 pub use live::OpenCodeLiveNormalizer;
 pub use session_source::{
-  CompactRecord, CompactSessionRecords, OpenCodeBlob, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeScanReader,
+  CompactSessionRecords, OpenCodeBlob, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeScanReader,
   OpenCodeSessionSource, media_reference_hash,
 };

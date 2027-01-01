@@ -1,7 +1,7 @@
 //! Typed subscription contract shared by hosts and clients. Each cursor names one source window.
 pub use crate::publication::{
   DeferredMember, DisplayImage, DisplayRow, LinkRevision, Projection, ProjectionCursor, Projector, Semantic,
-  SessionDelivery, SessionScope, UpdateStore, WorkMember,
+  SessionScope, UpdateStore, WorkMember,
 };
 pub use crate::reading::ReadingWindow;
 use serde::{Deserialize, Serialize};
@@ -19,10 +19,27 @@ pub enum HistoryScope {
 
 pub const MAX_EXPANDED_GROUPS: usize = 128;
 
+/// When to show assistant text. Independent of which items a level selects.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryMode {
+  #[default]
+  Streaming,
+  Completed,
+}
+
+impl MessageDeliveryMode {
+  pub fn is_streaming(&self) -> bool {
+    *self == Self::Streaming
+  }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct UpdateScope {
   #[serde(default)]
   pub history: HistoryScope,
+  #[serde(default, skip_serializing_if = "MessageDeliveryMode::is_streaming")]
+  pub message_delivery: MessageDeliveryMode,
   /// Pin the initial turn so live appends extend, rather than slide, the view.
   #[serde(default)]
   pub turn_key: Option<String>,
@@ -168,23 +185,42 @@ pub struct SessionUpdate<Item = Arc<Value>, State = Value> {
 }
 
 impl OpenSessionRequest {
+  pub fn message_delivery(&self) -> MessageDeliveryMode {
+    self
+      .scope
+      .as_ref()
+      .map(|scope| scope.message_delivery)
+      .unwrap_or_default()
+  }
+
+  pub fn with_message_delivery(mut self, mode: MessageDeliveryMode) -> Self {
+    self.window_scope().message_delivery = mode;
+    self
+  }
+
+  pub(crate) fn window_scope(&mut self) -> &mut UpdateScope {
+    self.scope.get_or_insert_with(|| UpdateScope {
+      history: if self.history_cursor.is_some() {
+        HistoryScope::Retained
+      } else {
+        HistoryScope::RecentTurns
+      },
+      ..Default::default()
+    })
+  }
+
   /// A fresh live window, or a pinned read at an adjacent window cursor.
   pub fn window(subscription_id: String, session_key: String, level: UpdateLevel, cursor: Option<String>) -> Self {
-    Self {
+    let mut request = Self {
       subscription_id,
       session_key,
       level,
-      scope: Some(UpdateScope {
-        history: if cursor.is_some() {
-          HistoryScope::Retained
-        } else {
-          HistoryScope::RecentTurns
-        },
-        ..Default::default()
-      }),
+      scope: None,
       history_cursor: cursor,
       resume: None,
-    }
+    };
+    request.window_scope();
+    request
   }
 
   pub fn release(&self) -> SessionReleaseRequest {

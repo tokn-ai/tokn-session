@@ -1,227 +1,141 @@
 # Session Hub
 
-`tokn-session-hub` gives the browser and app one endpoint for multiple
-machines. Every connected machine has an address owned by a Hub account. Machines verify
-authenticator codes locally and browsers unlock sessions with a host-owned
-passkey. See [authenticator pairing](hub-pairing.md) for the encrypted workflow.
-The Hub administrator uses a separate passkey to manage host routes.
+A Hub has one owner. Enroll each host once and trust each viewing device
+once. Trusted devices can open **every current and future machine** on the
+Hub. Each host controls whether a viewer can send agent input or manage
+runtimes. Use separate Hubs for separate groups of trusted devices.
 
-The existing `tokn-session-relay` remains the local provider event feed.
-The Hub does not index histories or replicate sessions. Each host owns its
-catalog and validates session keys using the existing viewer API.
+Each host owns its session catalog, history reader and runtime controls.
+The Hub carries encrypted Viewer API requests and events between clients
+and the selected host, which validates session keys and permissions.
+[Local pets](../apps/pet/README.md) observe the daemon directly. The same
+host can serve local and remote clients concurrently.
 
-## Local setup
+## Open the Hub on a phone
 
-Build the viewer, then start a local development Hub:
+```sh
+tokn-session hub qr
+```
+
+Scan the terminal with your phone’s camera. Sign in with the owner passkey
+or choose **Use a viewer code**. The QR code contains only the public HTTPS
+URL. It grants no access. The phone must resolve the hostname and reach the
+Hub. Join its Wi-Fi for a LAN installation.
+
+If the link fails on Wi-Fi, check the hostname with the network's DNS
+resolver. Some routers filter public records that point to private addresses.
+Add a local DNS record for the same hostname and LAN address so the phone
+keeps the HTTPS origin used by the certificate and passkeys.
+
+The shortcut uses `tokn-session-hub` next to the CLI or on `PATH`.
+`tokn-session-hub qr` works on its own. Both read the public URL saved by
+`serve`, `connect`, `register` or `client` in `~/.tokn/sessions/hub/` without
+changing those files. Use `--hub https://hub.example.com:5559` when no
+address is saved or several addresses differ. Use `--state-dir` to inspect a
+different directory. The connector’s `--hub-ip` override stays on the host.
+
+## Set up the Hub
+
+Build the matching Viewer. The build uses the `wasm32-unknown-unknown` Rust
+target and the version of `wasm-bindgen-cli` pinned in `Cargo.lock`.
 
 ```sh
 pnpm --dir apps/viewer install --frozen-lockfile
 pnpm --dir apps/viewer build
-cargo run -p tokn-session-hub -- serve
+cargo run -p tokn-session-hub -- serve --public-url https://hub.example.com
 ```
 
-Open the setup link printed by the Hub. It contains a generated bootstrap
-credential in the URL fragment, which the browser removes before rendering.
-Create the owner's first passkey. Use `http://localhost:5559` for this setup;
-an IP address cannot serve as the WebAuthn relying-party domain.
-Subsequent owner logins use a passkey. An authenticated owner can add another
-passkey from the host screen and keep a second authenticator for recovery.
+The default database is `~/.tokn/sessions/hub/state.sqlite`. An installed
+binary can serve a built UI with `--web-root /path/to/dist`. For local
+development use the default `http://localhost:5559` and add
+`--insecure-loopback` to the connector and installed client.
 
-Configure [email delivery](#hub-accounts-and-cli-login) before creating an
-account. Start the connector on the session host.
+1. Configure [HTTPS forwarding](#remote-operation) for your chosen origin.
+   Open the private setup link from the Hub log. Create your first owner
+   passkey and add a second one for recovery. The setup link includes a
+   one-time secret. Share the home URL with viewers.
+2. In `/admin`, select **Create host code**. In Desktop, open **Machines →
+   This machine → Host this computer**. Enter the Hub URL and code, choose
+   permissions and start hosting. For CLI hosting, use the per-user daemon.
 
-```sh
-cargo run -p tokn-session-hub -- connect \
-  --hub http://localhost:5559 --insecure-loopback --machine workstation
-```
+   ```sh
+   tokn-session daemon start
+   tokn-session-hub connect --daemon --hub https://hub.example.com \
+     --machine workstation --allow-control
+   ```
 
-Keep `tokn-viewer-api --api-only` running in a separate terminal. Pair the machine
-from the gallery with its authenticator code. A connector defaults to viewing
-access. Start it with `--allow-control` to allow agent input for authorized
-devices.
+   Paste the host code at the prompt. Omit `--allow-control` for view-only
+   access on a new host. Reconnect with `tokn-session-hub connect --daemon`.
+   See [host enrollment](hub-enrollment.md) for unattended setup, permissions
+   and service lifecycle.
+3. Choose **Open** beside an online machine in administration, or **Sign in
+   with passkey** on Machines. Machines grants device access only. It opens
+   a single online machine directly when that is the only machine enrolled.
+   Otherwise choose from the list. Setup and administration sign-in trust
+   this browser by default. Clear that option on a shared computer.
+4. For another viewing device, select **Create viewer code** in administration.
+   Enter the device name and code in Desktop, Apell, the browser, or the local
+   UI printed by `tokn-session-hub client --hub https://hub.example.com`.
+   Host and viewer codes are separate, single-use and expire after five minutes.
 
-## Hub accounts and CLI login
+## Trust and revocation
 
-Set `TOKN_HUB_ACCOUNT_FROM` to enable account signup and login by email. The Hub
-delivers codes through a sendmail-compatible executable. It defaults to
-`/usr/sbin/sendmail`; set `TOKN_HUB_ACCOUNT_SENDMAIL` to an absolute executable
-path to use your configured mail relay. The service user needs permission to use
-the relay. With email enabled, anyone with a verified address can choose an
-available username and create an account on this Hub.
+The Hub authorizes devices and supplies the first encryption key for each
+machine. Trust the operator with that authority. Viewers retain machine keys
+and reject substitutions. The Hub also serves the browser code.
+[Encrypted access](hub-e2ee.md) describes the trust boundary and transports.
 
-### Sign in with Apell Account
+A native credential stays bound to its device key until revoked. Browsers
+receive an HttpOnly, SameSite=Strict cookie for 90 days, marked Secure on
+HTTPS. Each document authorizes a fresh key for up to eight hours and renews
+it while open. A browser can have eight such keys at once. The owner’s
+administration session is independent of this access.
 
-Register a separate confidential **Traditional Web** application with your
-[Apell Account (Logto) provider](https://docs.logto.io/quick-starts/traditional-web).
-Set its redirect URI to the Hub's exact HTTPS callback, for example
-`https://hub.example.com/hub/v1/account/browser/apell/callback`. In the Hub's
-private service configuration, set `TOKN_HUB_APELL_ISSUER` to the full issuer
-(for example `https://accounts.example.com/oidc`, including `/oidc`), plus
-`TOKN_HUB_APELL_CLIENT_ID` and `TOKN_HUB_APELL_CLIENT_SECRET` from that client.
-Use the Tokn client registration; the Store has its own client and callback.
-Deploy the Hub binary and web bundle together.
+Connectors accept device updates only for the saved Hub origin, host
+UUID and encryption key. They check the current list on requests and live
+streams. Losing the Hub connection clears the list, including for direct
+WebRTC peers. Reconnection obtains a fresh list. The Hub supports 64 active
+machines and 64 trusted devices.
 
-Choose **Continue with Apell Account** on the Hub sign-in page. The Apell sign-in
-page offers whichever options its operator enabled. If your verified Apell
-email matches an existing Hub account, confirm **Connect Apell Account** to
-sign in with the same Hub username and machines. You can also connect Apell
-from your signed-in profile. New Hub accounts need a verified Apell email and
-a Hub username. The Hub stores the verified issuer and subject for future
-sign-ins. Provider tokens are discarded.
+An administrator session lasts one hour and stays in memory. Reloading the
+page ends the local administration session. Restarting the Hub invalidates
+active administration sessions and pending passkey ceremonies. Host enrollment
+and trusted devices persist.
 
-Desktop, CLI, and Apell still ask you to approve the matching device code on
-the Hub page after browser sign-in. Direct GitHub sign-in and email codes remain
-available when configured. Hub sign-out ends your Hub session; it does not sign
-out of Apell Account in the browser.
-
-### Sign in with GitHub
-
-To enable GitHub sign-in, register a dedicated [GitHub OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app).
-Set its homepage to your Hub's public HTTPS address and its callback to
-`https://hub.example.com/hub/v1/account/browser/github/callback`, replacing the
-example origin with the Hub's configured `--public-url`. Provide
-`TOKN_HUB_GITHUB_CLIENT_ID` and `TOKN_HUB_GITHUB_CLIENT_SECRET` to the Hub service
-through private configuration. Apply this to the Hub binary and browser bundle
-together. Keep GitHub credentials out of release files and logs.
-
-If you already have a Hub account, sign in with an email code and choose
-**Connect GitHub** under **Your account**. This keeps your Hub username, machines,
-and saved access. A matching email address never connects accounts automatically.
-New users can choose **Continue with GitHub** and confirm a Hub username. GitHub
-must provide a verified primary email for signup. The Hub uses GitHub's stable
-account ID for future sign-in; it does not request repository access or save
-GitHub access tokens. Email codes still work when the Hub has mail configured.
-
-Web sign-in finishes in the browser. On the desktop **Machines** page or in
-Apell, start **Sign in** and open the approval address. On the CLI use
-`tokn-session-hub auth login`. In all three cases, choose GitHub on the Hub page
-and explicitly approve the matching device code. Sign-in shows account machines;
-each machine still verifies access to its sessions.
-
-Open **Hub account** in the browser, or start a CLI login:
-
-```sh
-tokn-session-hub auth login --hub https://hub.example.com
-tokn-session-hub auth status
-tokn-session-hub auth logout
-```
-
-The browser keeps your Hub account signed in for 90 days and renews that period
-when you return to the Hub, at most once per day. Sign out to end that account
-session early. Each machine still requires its own passkey unlock in every new
-or reloaded tab.
-
-The app and CLI open the Hub's account page for browser approval. Sign in if
-prompted, then approve the displayed code. Native clients share their Rust
-account client and revocable credentials under `~/.tokn/sessions/hub`. Credentials
-stay in private native storage. A valid saved login is reused; an expired login
-opens approval again. Account-service outages preserve the saved credential.
-For automation, choose **Create API key** on the account page. In the dialog,
-name the key and choose machine listing or registration scope, then copy the
-key shown once after creation. Supply it on stdin to
-`auth login --with-token --hub https://hub.example.com`.
-
-Start hosting from the desktop app, or use the CLI:
-
-```sh
-tokn-session-hub connect --hub https://hub.example.com --machine macbook
-```
-
-For account `alice` this reserves `alice:macbook` on that Hub. The first start
-signs in when needed, proves ownership of the machine's enrollment key, saves
-the assignment, and starts hosting. `--machine` chooses the initial name; omitting
-it suggests one from the display name. Use `--no-browser` to print an approval
-URL for another device on a headless host. Later starts reuse the saved
-assignment and host key.
-
-Scripts can use `register --hub https://hub.example.com --machine macbook` to
-save an assignment and exit before hosting starts. It also signs in when needed.
-Use `tokn-session-hub rename --machine studio` to change the address suffix
-while retaining the machine UUID, keys, and pairings. Rename requires the owning
-account and a signed proof from the machine. The old address stops resolving.
-The browser gallery combines the signed-in account's machines with
-saved pairings and discovered machines. Pairing also reveals the account's
-discovery group to a viewer who has no account session. Each machine verifies
-access to its own sessions. Browser access uses a machine passkey.
-
-Every host needs an account machine assignment before it can connect. An
-existing encrypted host automatically claims an address using its saved UUID
-and key on first start. Configure email delivery to create accounts and sign in
-by email.
-During rollout, stop any old unclaimed connectors to close their existing direct
-WebRTC connections. The updated Hub rejects their next registration.
+Use **Trusted devices** to revoke a viewer across all hosts, or **Forget this
+device** on Machines to remove your viewer. Revoking a machine closes its
+tunnel and retires its UUID. Re-enrollment requires a new host identity.
 
 ## Remote operation
 
-Give the Hub a stable HTTPS origin and terminate HTTPS/WebSocket connections
-with your own reverse proxy:
+The HTTP listener defaults to `127.0.0.1:5559`. Expose the stable HTTPS
+origin through a reverse proxy. Preserve WebSocket upgrades on
+`/hub/v1/tunnel` and `/hub/v1/secure/`, disable response buffering and rate
+limit unauthenticated requests. See the [Linux deployment examples](../deploy/hub/README.md).
+Choose your hostname before creating passkeys.
 
-```sh
-cargo run -p tokn-session-hub -- serve \
-  --public-url https://hub.example.com
-```
+## Upgrading
 
-The listener defaults to `127.0.0.1:5559`. Forward the public origin's paths to
-it, including WebSocket upgrades on `/hub/v1/tunnel`; allow streaming responses
-without proxy buffering. The Rust listener speaks HTTP. Keep that backend
-private, and expose the HTTPS terminator. Passkeys are tied to the configured
-domain: choose it before registering the owner.
-Apply request-rate limits at the public proxy to unauthenticated login and
-tunnel-handshake endpoints. Internal queue limits bound resource use; they do
-not provide protection against sustained denial-of-service traffic.
-
-On a remote host:
-
-```sh
-tokn-session-hub connect --hub https://hub.example.com --machine build-server --no-browser
-```
-
-Only the connector needs outbound connectivity. The local viewer API stays on
-loopback. Set `--viewer-url` for a different numeric loopback HTTP address. If
-the local API requires a token, supply `TOKN_VIEWER_TOKEN` to the connector as
-well as the API; this local token is never sent to the Hub or browser.
-Redirects and environment proxies are disabled for local forwarding.
-
-## Identity and lifecycle
-
-Each Hub has one administrator, who can revoke hosts and add administration
-passkeys. Account holders manage their own machine addresses and automation keys.
-
-The Hub account's username supplies the namespace for every machine address.
-Public lookup resolves an exact address to a machine UUID and presence.
-Addresses remain reserved to the original UUID after revocation. Clients
-verify Noise keys through machine pairing. See
-[readable machine addresses](hub-pairing.md#readable-machine-addresses).
-
-The Hub persists public passkey credentials and approved hosts in
-`~/.tokn/sessions/hub/state.sqlite` (`--state-path` overrides it). The connector generates
-and persists its Ed25519 private key in `~/.tokn/sessions/hub/host-enrollment.key`.
-Use a separate state directory for each Hub.
-On Unix, state/key files are restricted to their owner. Protect and back up
-these files using the host's normal account/storage controls.
-
-Each tunnel starts with a fresh Hub challenge. The connector signs the
-challenge and enrollment attributes; the Hub verifies possession of the
-approved key. A host name is a label, not an identity. Revocation closes the
-active tunnel and removes access through that registration.
-
-Administrator browser sessions last one hour and live in memory until reload.
-Restarting the Hub invalidates those sessions and outstanding authentication
-ceremonies. Claimed hosts reconnect using their saved keys.
+Deploy the server, Viewer and connectors together. The shared account Hub,
+per-machine authenticator codes and machine passkeys are retired.
+`serve` refuses to initialize over a shared database. Keep old state backed up
+separately, start with a fresh directory and enroll hosts and viewers again.
+There is no automatic migration. See [native storage](native-storage.md).
 
 ## Forwarding contract
 
 - `GET /hub/v1/auth/status` detects a Hub and reports owner setup state.
 - `/hub/v1/auth/register/{start,finish}` and `/login/{start,finish}` implement
   server-held, expiring WebAuthn ceremonies. Auth POSTs require the configured
-  browser `Origin`; `/hub/v1/auth/logout` revokes the bearer session.
+  browser `Origin`. `/hub/v1/auth/logout` revokes the bearer session.
 - `GET /hub/v1/hosts` returns claimed machines with their addresses,
   connectivity, and effective `view` or `control` access.
   `DELETE /hub/v1/hosts/<host_id>` revokes one.
-- Public `GET /hub/v1/resolve/alice/macbook` returns `host_id`, `machine_address`,
-  `name`, and `online`. No directory key establishes encryption trust.
-- A discovery request with `X-Tokn-Discovery-Addresses: 1` also receives
-  `machine_address` for entries owned by the account namespace.
+- The owner session controls `/hub/v1/private/invitations`,
+  `/hub/v1/private/devices` and `/hub/v1/private/owner-browser`. The Viewer
+  passkey flow under `/hub/v1/private/passkey/` issues only a browser device
+  cookie. The `enroll`, `browser` and `native` routes under
+  `/hub/v1/private/` handle host enrollment and viewing device access.
 - Public `POST /hub/v1/presence` accepts `{"host_ids":["UUID"]}` for up to 128
   unique canonical machine IDs and returns `host_id` and `online` for those IDs.
   A request with `X-Tokn-Presence-Versions: 1` also receives `connector_version`
@@ -238,6 +152,6 @@ in-flight requests and streaming queues. The connector independently checks
 paths and control permission. It never accepts an arbitrary destination URL
 from a client. Host disconnection fails outstanding requests, and reconnecting
 does not replay them. In particular, a lost response to agent input can mean
-delivery is uncertain; check the session rather than automatically resending.
+delivery is uncertain. Check the session before sending again.
 SSE reconnection retains the viewer's authoritative catalog/timeline refresh
-behavior. Host IDs namespace routing; session keys remain local to their owner.
+behavior. The Hub routes by host ID. Session keys remain local to each host.

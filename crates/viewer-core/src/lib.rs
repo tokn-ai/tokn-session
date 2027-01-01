@@ -1,12 +1,11 @@
 //! Projects committed session windows for the Viewer and manages local runtime controls.
 pub mod background;
+pub mod codex_history;
 pub mod codex_mcp;
 pub mod grok_project_override;
 pub mod images;
 mod indexer;
 mod input;
-pub mod interactions;
-pub mod live_output;
 pub(crate) mod managed_sessions;
 pub mod model;
 pub mod models;
@@ -14,8 +13,8 @@ pub mod opencode_extensions;
 pub mod projects;
 #[cfg(test)]
 mod questions;
-pub mod relay;
-pub mod relay_settings;
+pub mod reader;
+pub mod reader_settings;
 mod repository;
 pub mod rpc_profiles;
 pub mod rpc_runtime;

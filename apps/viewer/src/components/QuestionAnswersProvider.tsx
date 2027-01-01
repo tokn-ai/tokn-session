@@ -2,6 +2,7 @@ import { createContext, useCallback, useRef, useState, type ReactNode } from "re
 import { captureTransport, type CommandInvoker } from "../lib/transport";
 
 export interface QuestionDraft {
+  scope: string;
   option_index: number | null;
   text: string;
   write: boolean;

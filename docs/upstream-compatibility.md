@@ -70,8 +70,8 @@ steering, queueing, and cancellation; the earlier recording remains intact.
 Historical reads support physical log generations 0–4 and native Segment SQLite
 storage. Headers, inherited boundaries, compressed frame ranges, and predecessor
 cuts are validated without migrating or repairing provider files. SQLite source
-identity includes both its physical path and exact native session ID. Client,
-Viewer, and Relay track WAL changes; selecting one small trace does not require
+identity includes both its physical path and exact native session ID. The client and
+session reader track WAL changes. Selecting one small trace does not require
 buffering the entire database. Versioned JSONL discovery selects current native
 artifacts instead of exposing retired generations as separate conversations.
 
@@ -86,7 +86,7 @@ unobserved operations remain deny-only. Timed question expiry and uncertain user
 responses share one dispatch reservation, so no competing outcome is replayed.
 
 Affected crates: `dsh-protocol`, `dsh`, `dsh-adapter`, `client`,
-`relay`, `viewer-core`, and `interaction-tests`, plus the shared Viewer. SDK types
+`session-source`, `viewer-core`, and `interaction-tests`, plus the shared Viewer. SDK types
 are updated separately from the Gateway adapter. The legacy source preparation
 script and capture remain tied to their actual old revision; the current native
 smoke identifies its published package independently of inspected Git source.

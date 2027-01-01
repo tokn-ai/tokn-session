@@ -1,14 +1,11 @@
 //! Endpoint-owned identities and authenticated Noise records.
 //!
-//! Host-verified authenticator pairing establishes the default device trust.
-//! The Hub must never choose a trust anchor. An authenticated Noise peer is not
-//! yet authorized: hosts must check their paired-device registry before
-//! accessing the local viewer API.
+//! Hosts check the peer key against current device grants from their enrolled Hub.
 mod identity;
 mod noise;
 
-pub use identity::{NoiseIdentity, decode_public_key};
+pub use identity::{NoiseIdentity, decode_noise_public_key, decode_public_key};
 pub use noise::{
-  HostAuthOperation, InnerMessage, MAX_AUTH_PAYLOAD, MAX_CHUNK, MAX_DIRECT_SDP, MAX_ICE_SERVERS, MAX_PLAINTEXT,
-  MAX_RECORD, MAX_REQUEST_BODY, MAX_STREAMS, NoiseInitiator, NoiseResponder, SecureChannel, validate_ice_servers,
+  InnerMessage, MAX_CHUNK, MAX_DIRECT_SDP, MAX_ICE_SERVERS, MAX_PLAINTEXT, MAX_RECORD, MAX_REQUEST_BODY, MAX_STREAMS,
+  NoiseInitiator, NoiseResponder, SecureChannel, validate_ice_servers,
 };

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { RuleEngine } from "../src/rules";
-import { relayEvent } from "./fixtures";
+import { petEvent } from "./fixtures";
 
 describe("RuleEngine", () => {
   const engine = new RuleEngine([
@@ -30,7 +30,7 @@ describe("RuleEngine", () => {
   ]);
 
   test("forwards every event to terminal", () => {
-    expect(engine.targets(relayEvent({
+    expect(engine.targets(petEvent({
       event: {
         type: "tool_call",
         phase: "started"
@@ -39,11 +39,11 @@ describe("RuleEngine", () => {
   });
 
   test("matches volty repositories case-insensitively", () => {
-    expect(engine.targets(relayEvent())).toEqual([
+    expect(engine.targets(petEvent())).toEqual([
       "terminal",
       "discord_volty"
     ]);
-    expect(engine.targets(relayEvent({
+    expect(engine.targets(petEvent({
       session: {
         provider: "codex",
         session_id: "session",
@@ -59,7 +59,7 @@ describe("RuleEngine", () => {
   });
 
   test("keeps non-volty and child messages out of Discord", () => {
-    expect(engine.targets(relayEvent({
+    expect(engine.targets(petEvent({
       session: {
         provider: "codex",
         session_id: "session",
@@ -69,7 +69,7 @@ describe("RuleEngine", () => {
         }
       }
     }))).toEqual(["terminal"]);
-    expect(engine.targets(relayEvent({
+    expect(engine.targets(petEvent({
       session: {
         provider: "codex",
         session_id: "child",
@@ -82,7 +82,7 @@ describe("RuleEngine", () => {
   });
 
   test("forwards only final assistant messages to Discord", () => {
-    expect(engine.targets(relayEvent({
+    expect(engine.targets(petEvent({
       event: {
         type: "message",
         role: "assistant",
@@ -91,7 +91,7 @@ describe("RuleEngine", () => {
         text: "working"
       }
     }))).toEqual(["terminal"]);
-    expect(engine.targets(relayEvent({
+    expect(engine.targets(petEvent({
       event: {
         type: "message",
         role: "assistant",
@@ -111,6 +111,6 @@ describe("RuleEngine", () => {
       { forward_to: ["terminal"] }
     ]);
 
-    expect(duplicateEngine.targets(relayEvent())).toEqual(["terminal"]);
+    expect(duplicateEngine.targets(petEvent())).toEqual(["terminal"]);
   });
 });

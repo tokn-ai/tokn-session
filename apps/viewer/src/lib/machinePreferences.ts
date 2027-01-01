@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from "react";
-import { parseMachineTarget } from "./hubAddress";
+import { isHostId } from "./hubAddress";
 import { canonicalHubUrl } from "./hubDeviceStore";
 import { NativePreferenceStore } from "./nativePreferenceStore";
-import { validSshAlias } from "./sshNativeClient";
+import { validSshAlias, validWslDistribution } from "./machineViewer";
 import type { MachinePreferences, MachineSelection } from "./types";
 
 export const MACHINE_PREFERENCES_KEY = "tokn.machines.v1";
@@ -29,11 +29,13 @@ function parseSelection(value: unknown): MachineSelection | null {
   if (selection.kind === "ssh" && typeof selection.alias === "string" && validSshAlias(selection.alias)) {
     return { kind: "ssh", alias: selection.alias };
   }
+  if (selection.kind === "wsl" && typeof selection.distribution === "string" && validWslDistribution(selection.distribution)) {
+    return { kind: "wsl", distribution: selection.distribution };
+  }
   if (selection.kind !== "hub" || typeof selection.hub_url !== "string" || selection.hub_url.length > 4096 || typeof selection.host_id !== "string") {
     throw new Error("Invalid saved machine selection");
   }
-  const target = parseMachineTarget(selection.host_id);
-  if (target.host_id !== selection.host_id || target.host_public_key !== undefined) throw new Error("Invalid saved machine ID");
+  if (!isHostId(selection.host_id)) throw new Error("Invalid saved machine ID");
   return { kind: "hub", hub_url: canonicalHubUrl(selection.hub_url), host_id: selection.host_id };
 }
 

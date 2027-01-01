@@ -42,7 +42,7 @@ describe("renderer", () => {
 
     const titled = petFocus({
       project_label: undefined,
-      title: "Investigate Relay",
+      title: "Investigate the reader",
       agent: "Zeno"
     });
     const titledOutput = renderScreen(petSnapshot([titled]), art.running.ansi, {
@@ -55,7 +55,7 @@ describe("renderer", () => {
       name: "Hachiware",
       now_ms: 0
     }).lines.join("\n");
-    expect(titledOutput).toContain("Investigate Relay");
+    expect(titledOutput).toContain("Investigate the reader");
   });
 
   test("shows concurrent sessions and recently ready work", async () => {
@@ -76,7 +76,7 @@ describe("renderer", () => {
     const recent = petFocus({
       topic: "codex.recent",
       state: "idle",
-      label: "Updated Relay docs",
+      label: "Updated reader docs",
       session_id: "recent",
       agent: "docs",
       completed_at: 30_000,
@@ -102,7 +102,7 @@ describe("renderer", () => {
     expect(output).toContain("Running provider tests");
     expect(output).toContain("✓ codex");
     expect(output).not.toContain("✓ Ready");
-    expect(output).toContain("Updated Relay docs");
+    expect(output).toContain("Updated reader docs");
     expect(output).toContain("1 recent");
   });
 
@@ -648,7 +648,7 @@ describe("renderer", () => {
     }));
     const screen = renderScreen(petSnapshot(sessions, 6), art.running.ansi, {
       source_label: "test",
-      diagnostic: "Relay warning"
+      diagnostic: "Reader warning"
     }, {
       columns: 24,
       rows: 6,
@@ -817,7 +817,7 @@ describe("renderer", () => {
       petSnapshot([petFocus()]),
       art.running.ansi,
       {
-        source_label: "stdin",
+        source_label: "daemon",
         control_mode: "signal_only"
       },
       {
@@ -841,8 +841,8 @@ describe("renderer", () => {
       petSnapshot([petFocus({ provider: "pi" })]),
       art.running.ansi,
       {
-        source_label: "relay",
-        control_mode: "relay",
+        source_label: "live",
+        control_mode: "live",
         input_active: true,
         input_line: "continue the task"
       },

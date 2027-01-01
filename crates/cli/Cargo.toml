@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 tokn-session-service.workspace = true
+tokn-session-source.workspace = true
 tokn-session-tools.workspace = true
 tokio.workspace = true
 crossterm.workspace = true

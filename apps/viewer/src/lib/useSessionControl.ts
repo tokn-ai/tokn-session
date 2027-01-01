@@ -1,16 +1,15 @@
 import { useSubscriptionRead } from "./useSubscriptionRead";
 import { createContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createUuid } from "./id";
-import { getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
+import { getSessionControl, cancelSessionTurn } from "./tauri";
 import { captureTransport, viewerStorageScope } from "./transport";
 import { errorMessage } from "./state";
-import type { SessionControlStatus, SessionSummary, SessionTransport } from "./types";
+import type { SessionControlStatus, SessionSummary, TurnTarget } from "./types";
 
 interface ControlView {
   owner: string;
   status: SessionControlStatus | null;
   checking: boolean;
-  changing: boolean;
   stopping: boolean;
   error: string | null;
   notice: string | null;
@@ -26,18 +25,23 @@ interface ControlRead {
   done: Promise<void>;
 }
 const emptyView = (owner: string): ControlView => ({ owner, status: null, checking: true,
-  changing: false, stopping: false, error: null, notice: null, revision: 0, binding_key: null });
-const bindingKey = (status: SessionControlStatus) => JSON.stringify([status.transport, status.runtime_id, status.instance_id]);
+  stopping: false, error: null, notice: null, revision: 0, binding_key: null });
+const bindingKey = (status: SessionControlStatus) => JSON.stringify([status.read_only, status.connected, status.runtime_id, status.instance_id]);
+
+function sameTurn(a: TurnTarget, b: TurnTarget) {
+  if (a.type !== b.type || a.instance_id !== b.instance_id) return false;
+  return a.type === "managed" || (b.type === "bound" && a.runtime_id === b.runtime_id && a.execution_id === b.execution_id);
+}
 
 export const SessionControlContext = createContext<{ session_key: string | null; revision: string; blocked: boolean } | null>(null);
 
-/** Host-owned routing is explicit. A failed RPC never chooses Desktop locally. */
+/** Observe host capabilities. A status read never starts or attaches a runtime. */
 export function useSessionControl(session: SessionSummary | null, refresh_key = 0,
   on_completed?: (session_key: string) => void | Promise<void>) {
   const provider = session?.provider;
   const gated_input = provider === "codex" || provider === "dsh";
-  const live_activity = ["zcode", "qoder", "grok", "opencode", "dsh"].includes(provider ?? "");
-  const enabled = !!session && (gated_input || live_activity) && !session.is_subagent;
+  const enabled = !!session && !session.is_subagent
+    && (gated_input || ["zcode", "qoder", "grok", "opencode"].includes(provider ?? ""));
   const session_key = enabled ? session.session_key : null;
   const scope = viewerStorageScope();
   const transport = useMemo(captureTransport, [scope]);
@@ -51,9 +55,9 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
   const [view, setView] = useState(() => emptyView(owner));
   const latest_view = useRef(view);
   const { read_failed, stop_error, ...value } = view.owner === owner ? view : emptyView(owner);
-  // Keep watching the last confirmed RPC route through a temporary read error.
-  // Consumers must get fresh confirmation before they can act on it again.
-  const watch_codex_rpc = provider === "codex" && value.status?.can_select === true && value.status.transport === "rpc";
+  // Background activity does not interrupt a Codex draft. A failed read
+  // still clears the authority to act until a new snapshot arrives.
+  const quiet_updates = provider === "codex";
   const confirmed = read_failed ? null : value.status;
   const completed = useRef(on_completed);
   completed.current = on_completed;
@@ -102,7 +106,9 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
         const binding = bindingKey(status);
         update(owner, (old) => {
           const replaced = old.binding_key !== null && old.binding_key !== binding;
+          const same_target = old.status?.cancel_target && status.cancel_target && sameTurn(old.status.cancel_target, status.cancel_target);
           return { ...old, status, read_failed: false, checking: blocking, error: completion_error,
+            notice: !replaced && same_target && status.available && status.is_running !== false ? old.notice : null,
             stop_error: replaced ? null : old.stop_error, binding_key: binding, revision: old.revision + (replaced ? 1 : 0) };
         });
       } catch (error) {
@@ -124,16 +130,16 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     const stop = transport.on_close(() => {
       ++generation.current;
       busy.current = false;
-      update(owner, (old) => ({ ...old, status: null, checking: false, changing: false, stopping: false,
-        stop_error: null, notice: null, revision: old.revision + 1, error: "Machine disconnected. Reconnect to change session control." }));
+      update(owner, (old) => ({ ...old, status: null, checking: false, stopping: false,
+        stop_error: null, notice: null, revision: old.revision + 1, error: "Machine disconnected. Reconnect to control this session." }));
       active.current = false;
     });
     return () => { active.current = false; ++generation.current; stop(); };
   }, [owner, transport, update]);
-  const readConnected = useSubscriptionRead(readStatus, refresh_key, live_activity, session?.is_running);
+  const readConnected = useSubscriptionRead(readStatus, refresh_key, enabled, session?.is_running);
 
   useEffect(() => {
-    if (!session_key || (!live_activity && !watch_codex_rpc)) return;
+    if (!session_key) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     let stopOutput: (() => void) | undefined;
@@ -144,7 +150,7 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
         if (cancelled) stop();
         else {
           stopOutput = stop;
-          // The routing listener may have already refreshed while this
+          // The runtime listener may have already refreshed while this
           // listener was still connecting. Catch up on the missing interval.
           if (unlisten) void readStatus(true);
         }
@@ -153,15 +159,15 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
       });
     }
     void transport.listen("rpc-runtimes-changed", () => {
-      if (!cancelled) void readStatus(watch_codex_rpc);
+      if (!cancelled) void readStatus(quiet_updates);
     }).then((stop) => {
       if (cancelled) stop();
-      else { unlisten = stop; void (watch_codex_rpc ? readStatus(true) : readConnected()); }
+      else { unlisten = stop; void readConnected(); }
     }).catch(() => {
       if (!cancelled) update(owner, (old) => ({ ...old, error: "Live control updates are unavailable. Retry control to check this session." }));
     });
     return () => { cancelled = true; unlisten?.(); stopOutput?.(); };
-  }, [owner, provider, live_activity, watch_codex_rpc, readStatus, readConnected, session_key, transport, update]);
+  }, [owner, provider, quiet_updates, readStatus, readConnected, session_key, transport, update]);
 
   function actionStatus() {
     const current = latest_view.current;
@@ -169,35 +175,17 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
       || current.read_failed || current.checking || !confirmed || current.binding_key !== bindingKey(confirmed)) return null;
     return current.status;
   }
-  async function choose(next: SessionTransport) {
-    const status = actionStatus();
-    if (!session_key || !status?.can_select || next === status.transport) return;
-    busy.current = true;
-    const request = ++generation.current;
-    update(owner, (old) => ({ ...old, changing: true, error: null, stop_error: null, notice: null, revision: old.revision + 1 }));
-    try {
-      const status = await setSessionControl({ session_key, request_id: createUuid(), transport: next }, transport.invoke);
-      if (generation.current !== request) return;
-      if (status.session_key !== session_key) throw new Error("Control response identifies another session.");
-      update(owner, (old) => ({ ...old, status, changing: false, binding_key: bindingKey(status), revision: old.revision + 1 }));
-    } catch (error) {
-      if (generation.current === request) {
-        update(owner, (old) => ({ ...old, status: null, changing: false,
-          revision: old.revision + 1, error: `Could not confirm session control. ${errorMessage(error)}` }));
-      }
-    } finally {
-      if (generation.current === request) busy.current = false;
-    }
-  }
   async function cancel() {
+    const target = confirmed?.cancel_target;
     const status = actionStatus();
-    if (!session_key || !status?.can_cancel || status.transport !== "rpc" || !status.available) return;
+    if (!session_key || !target || !status?.cancel_target || status.read_only || !status.connected || status.is_running === false
+      || !status.available || !sameTurn(target, status.cancel_target)) return;
     busy.current = true;
     const request = ++generation.current;
     update(owner, (old) => ({ ...old, stopping: true, error: null, stop_error: null, notice: null }));
     try {
       const request_id = createUuid();
-      const result = await cancelSessionTurn({ session_key, request_id }, transport.invoke);
+      const result = await cancelSessionTurn({ session_key, request_id, target }, transport.invoke);
       if (generation.current !== request) return;
       if (result.request_id !== request_id || result.status !== "accepted") throw new Error(result.message || "Cancellation was not confirmed. Check the session before retrying.");
       update(owner, (old) => ({ ...old, stopping: false, notice: result.message || "Stop requested." }));
@@ -206,14 +194,14 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     } finally {
       if (generation.current === request) {
         busy.current = false;
-        if (live_activity || watch_codex_rpc) void readStatus(watch_codex_rpc);
+        void readStatus(quiet_updates);
       }
     }
   }
-  // Single-transport agents keep optional Stop inspection independent of input.
-  const blocked = gated_input && !!session_key && (value.checking || value.changing || !confirmed);
+  // Other providers can check message input independently of Stop.
+  const blocked = gated_input && !!session_key && (value.checking || !confirmed || (!confirmed.available && !confirmed.read_only));
   const revision = JSON.stringify([owner, value.revision]);
   return { ...value, status: confirmed, error: value.error ?? stop_error ?? null,
-    provider: session?.provider, enabled, blocked, revision, choose, cancel, refresh };
+    provider: session?.provider, enabled, blocked, revision, cancel, refresh };
 }
 export type SessionControlController = ReturnType<typeof useSessionControl>;

@@ -122,17 +122,15 @@ fn emit<T: serde::Serialize>(events: &broadcast::Sender<ViewerEvent>, event: &st
   Ok(())
 }
 
-pub(crate) async fn publish_relay_change(
+pub(crate) async fn publish_history_change(
   service: ViewerService,
   events: &broadcast::Sender<ViewerEvent>,
-  change: crate::relay::RelayChange,
+  change: crate::reader::HistoryChange,
 ) {
   let timeline_events = events.clone();
   let key = change.session_key.clone();
   let reset = change.reset;
-  // Relay publishes source switches, new external catalogs and status changes
-  // without a session key. A single reader's timeline change does not alter
-  // the external directory. Native metadata updates arrive on index commit.
+  // Per-session changes leave discovery to the index commit.
   if key.is_none() {
     service.session_lists.invalidate(None);
   }
@@ -148,7 +146,7 @@ pub(crate) async fn publish_relay_change(
     }
   })
   .await;
-  let _ = emit(events, "relay-changed", change);
+  let _ = emit(events, "history-changed", change);
 }
 
 /// Establish a silent compact baseline before the first index reconciliation.
@@ -356,7 +354,7 @@ impl ViewerRuntime {
     let interaction_events = events.clone();
     tasks.push(tokio::spawn(async move {
       use tokn_interaction_core::RuntimeEventKind;
-      let mut outputs = crate::live_output::PendingOutputs::default();
+      let mut outputs = tokn_session_service::live_output::PendingOutputs::default();
       let mut tick = tokio::time::interval(Duration::from_millis(100));
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
@@ -470,26 +468,27 @@ impl ViewerRuntime {
       }));
       tasks.push(tokio::spawn(reconcile_creation_history(creations)));
     }
-    let relay = service.relay.clone();
-    let mut changes = relay.changes.subscribe();
-    let relay_events = events.clone();
+    let reader = service.reader.clone();
+    let mut changes = reader.changes.subscribe();
+    let reader_events = events.clone();
     let update_service = service.clone();
     tasks.push(tokio::spawn(async move {
       let mut last_status = None;
       loop {
         let change = match changes.recv().await {
           Ok(change) => change,
-          Err(broadcast::error::RecvError::Lagged(_)) => crate::relay::RelayChange {
+          Err(broadcast::error::RecvError::Lagged(_)) => crate::reader::HistoryChange {
             session_key: None,
             reset: true,
           },
           Err(_) => return,
         };
-        publish_relay_change(update_service.clone(), &relay_events, change).await;
-        emit_changed_relay_status(&relay_events, &mut last_status, relay.status());
+        publish_history_change(update_service.clone(), &reader_events, change).await;
+        emit_changed_reader_status(&reader_events, &mut last_status, reader.status());
       }
     }));
     let (retry_sender, mut retry_receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks.push(tokio::spawn(service.clone().follow_codex_sources(retry_sender.clone())));
     service.set_session_index_retry_sender(retry_sender);
     // Filesystem registration can block (FSEventStreamStart on macOS).
     // Serve cached pages and the UI immediately, while still establishing
@@ -524,7 +523,7 @@ impl ViewerRuntime {
     )));
 
     tasks.push(tokio::spawn(async move {
-      let mut active = false;
+      seed_runtime_background(&refresh_service).await;
       let mut watcher_start = Some(watcher_start);
       let mut session_watcher = None;
       let mut next_full_catalog_refresh = Instant::now();
@@ -542,24 +541,6 @@ impl ViewerRuntime {
         Instant::now(),
       );
       loop {
-        // A partial external source still needs the index for other providers.
-        // Do not rescan progress every second while all reads are external.
-        if !refresh_service.relay.needs_local_index() {
-          lease = None;
-          refresh_service.pause_native_index();
-          active = false;
-          while !refresh_service.relay.needs_local_index() {
-            tokio::select! {
-              _ = refresh_service.relay.index_scope_changed.notified() => {},
-              Some(_) = retry_receiver.recv() => {},
-            }
-          }
-        }
-        if !active {
-          seed_runtime_background(&refresh_service).await;
-          next_full_catalog_refresh = Instant::now();
-          active = true;
-        }
         if lease.is_none() {
           let acquired = refresh_service.indexer_lock.as_ref().map_or_else(
             || Ok(Some(crate::indexer::IndexerLease::in_memory())),
@@ -587,8 +568,8 @@ impl ViewerRuntime {
                   );
                   let _ = emit(
                     &scheduler_events,
-                    "relay-changed",
-                    crate::relay::RelayChange {
+                    "history-changed",
+                    crate::reader::HistoryChange {
                       session_key: None,
                       reset: true,
                     },
@@ -744,7 +725,7 @@ impl ViewerRuntime {
           tokio::select! {
             result = &mut task => result,
             wake = next_index_wake(&mut retry_receiver, &mut session_watcher) => {
-              refresh_service.relay.wake_sources(&wake).await;
+              refresh_service.reader.wake_sources(&wake).await;
               merge_session_index_wake(&mut pending_wake, wake);
               refresh_service.index_priorities.set_headers_pending(true);
               task.await
@@ -878,7 +859,7 @@ impl ViewerRuntime {
             )
             .await
             {
-              refresh_service.relay.wake_sources(&wake).await;
+              refresh_service.reader.wake_sources(&wake).await;
               merge_session_index_wake(&mut pending_wake, wake);
             }
           }
@@ -925,7 +906,7 @@ impl ViewerRuntime {
             )
             .await
             {
-              refresh_service.relay.wake_sources(&wake).await;
+              refresh_service.reader.wake_sources(&wake).await;
               merge_session_index_wake(&mut pending_wake, wake);
             }
           }
@@ -970,7 +951,7 @@ impl ViewerRuntime {
             )
             .await
             {
-              refresh_service.relay.wake_sources(&wake).await;
+              refresh_service.reader.wake_sources(&wake).await;
               merge_session_index_wake(&mut pending_wake, wake);
             }
           }
@@ -1018,13 +999,13 @@ async fn forward_index_progress(
   }
 }
 
-fn emit_changed_relay_status(
+fn emit_changed_reader_status(
   events: &broadcast::Sender<ViewerEvent>,
-  previous: &mut Option<crate::relay::RelayStatus>,
-  status: crate::relay::RelayStatus,
+  previous: &mut Option<crate::reader::ReaderStatus>,
+  status: crate::reader::ReaderStatus,
 ) {
   if previous.as_ref() != Some(&status) {
-    let _ = emit(events, "relay-status", &status);
+    let _ = emit(events, "reader-status", &status);
     *previous = Some(status);
   }
 }
@@ -1335,7 +1316,7 @@ mod tests {
         assert!(event.for_local_subscriptions(Some("screen")).next().is_none());
       }
     }
-    let reset = super::ViewerEvent::new("relay-changed", serde_json::json!({"session_key":null,"reset":true}));
+    let reset = super::ViewerEvent::new("history-changed", serde_json::json!({"session_key":null,"reset":true}));
     assert!(reset.for_local_subscriptions(Some("screen")).next().is_some());
   }
 
@@ -1539,31 +1520,31 @@ mod tests {
   #[tokio::test]
   async fn session_updates_do_not_repeat_status_but_errors_and_recovery_do() {
     let (events, mut receiver) = tokio::sync::broadcast::channel(128);
-    let manager = crate::relay::ViewerRelay::new();
+    let manager = crate::reader::ViewerReader::new();
     let mut previous = None;
     let mut status = manager.status();
     for _ in 0..100 {
       super::emit(
         &events,
-        "relay-changed",
-        crate::relay::RelayChange {
+        "history-changed",
+        crate::reader::HistoryChange {
           session_key: Some("active".into()),
           reset: false,
         },
       )
       .unwrap();
-      super::emit_changed_relay_status(&events, &mut previous, status.clone());
+      super::emit_changed_reader_status(&events, &mut previous, status.clone());
     }
     status.error = Some("source unavailable".into());
-    super::emit_changed_relay_status(&events, &mut previous, status.clone());
+    super::emit_changed_reader_status(&events, &mut previous, status.clone());
     status.error = None;
-    super::emit_changed_relay_status(&events, &mut previous, status);
+    super::emit_changed_reader_status(&events, &mut previous, status);
     let mut changes = 0;
     let mut statuses = Vec::new();
     while let Ok(event) = receiver.try_recv() {
       match event.event.as_str() {
-        "relay-changed" => changes += 1,
-        "relay-status" => statuses.push(std::sync::Arc::unwrap_or_clone(event.payload)),
+        "history-changed" => changes += 1,
+        "reader-status" => statuses.push(std::sync::Arc::unwrap_or_clone(event.payload)),
         _ => panic!("unexpected event"),
       }
     }

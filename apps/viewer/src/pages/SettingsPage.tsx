@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { ActivityIcon, BellIcon, ChevronIcon, CloseIcon, PanelIcon, TechnicalIcon, ToolIcon } from "../components/Icons";
 import { providerLabel } from "../lib/state";
-import type { MachineSettingsSnapshot, RelaySettings, RelayStatus, ViewerPreferences } from "../lib/types";
+import type { MachineSettingsSnapshot, ReaderSettings, ReaderStatus, ViewerPreferences } from "../lib/types";
 import { ViewerServicesSettings } from "../components/ViewerServicesSettings";
 import { RpcRuntimeSettings } from "../components/RpcRuntimeSettings";
 import { ToolInventorySettings } from "../components/ToolInventorySettings";
@@ -21,15 +21,14 @@ export interface SettingsPageProps {
   settings_loading: boolean;
   settings_error: string | null;
   on_settings_retry: () => void;
-  on_reader_apply: (draft: RelaySettings) => Promise<void>;
+  on_reader_apply: (draft: ReaderSettings) => Promise<void>;
   hosting: ReactNode;
 }
 
 export type SettingsSection = "viewer" | "sources" | "hosting" | "tools" | "viewer_services" | "agent_runtimes";
 
-const READER_PHASES: Record<RelayStatus["phase"], string> = {
-  starting: "Starting", connecting: "Connecting", live: "Live",
-  reconnecting: "Reconnecting", retrying: "Retrying", failed: "Needs attention",
+const READER_PHASES: Record<ReaderStatus["phase"], string> = {
+  starting: "Starting", live: "Live", stopped: "Stopped", failed: "Needs attention",
 };
 
 function SelectField({ id, label, description, value, on_change, children }: {
@@ -77,21 +76,25 @@ function ViewerPreferencesSection({ preferences, on_change, on_reset }: {
       <SelectField id={`${id}-conversation`} label="Conversation delivery" description="The level used for open conversations. Expand groups to load details on demand." value={preferences.conversation_update_level} on_change={(conversation_update_level) => on_change({ conversation_update_level: conversation_update_level as ViewerPreferences["conversation_update_level"] })}>
         <option value="final">Final replies</option><option value="messages">Messages</option><option value="steps">Steps</option><option value="all">All events</option>
       </SelectField>
+      <div className="settings-page__row">
+        <div><label htmlFor={`${id}-stream`}>Stream assistant messages</label><p id={`${id}-stream-description`}>Show text as it arrives in open conversations. Turn this off to wait for each message to finish. Questions and activity stay live.</p></div>
+        <input aria-describedby={`${id}-stream-description`} id={`${id}-stream`} type="checkbox" checked={preferences.message_delivery !== "completed"} onChange={(event) => on_change({ message_delivery: event.currentTarget.checked ? "streaming" : "completed" })} />
+      </div>
     </div>
     <div className="settings-page__reset"><p>Preferences are saved on this device and apply immediately.</p><button type="button" onClick={on_reset}>Reset viewer preferences</button></div>
   </>;
 }
 
-function sameReaderSettings(left: RelaySettings, right: RelaySettings) {
-  return left.mode === right.mode && left.endpoint === right.endpoint && left.include_native === right.include_native;
+function sameReaderSettings(left: ReaderSettings, right: ReaderSettings) {
+  return left.include_native === right.include_native;
 }
 
-function ReaderSettings({ reader, on_apply }: {
+function ReaderPreferences({ reader, on_apply }: {
   reader: MachineSettingsSnapshot["reader"];
   on_apply: SettingsPageProps["on_reader_apply"];
 }) {
   const id = useId();
-  const [draft, setDraft] = useState<RelaySettings | null>(null);
+  const [draft, setDraft] = useState<ReaderSettings | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -101,16 +104,16 @@ function ReaderSettings({ reader, on_apply }: {
   useEffect(() => {
     if (draft && sameReaderSettings(draft, reader.status.settings)) setDraft(null);
   }, [draft, reader.status.settings]);
-  function change(partial: Partial<RelaySettings>) {
+  function change(partial: Partial<ReaderSettings>) {
     setDraft({ ...settings, ...partial });
     setSaved(false);
     setError(null);
   }
   async function apply() {
-    if (disabled || !dirty || (settings.mode === "external" && !settings.endpoint.trim())) return;
+    if (disabled || !dirty) return;
     setBusy(true); setError(null); setSaved(false);
     try {
-      await on_apply({ ...settings, endpoint: settings.endpoint.trim() });
+      await on_apply(settings);
       setDraft(null); setSaved(true);
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
@@ -120,22 +123,13 @@ function ReaderSettings({ reader, on_apply }: {
     <div className="settings-page__card-heading"><h3>Session reader</h3><span className="settings-page__status" data-phase={reader.status.phase}><span aria-hidden="true" />{READER_PHASES[reader.status.phase]}</span></div>
     {!reader.editable && <p className="settings-page__notice">{reader.edit_reason ?? "Reader settings are read-only on this machine."}</p>}
     <form onSubmit={(event) => { event.preventDefault(); void apply(); }}>
-      <div className="settings-page__row">
-        <div><label htmlFor={`${id}-mode`}>Reader mode</label><p id={`${id}-description`}>{settings.mode === "automatic" ? "Read saved sessions and receive live updates automatically." : "Connect to a separately managed Relay service on this machine."}</p></div>
-        <div className="settings-page__select"><select aria-describedby={`${id}-description`} id={`${id}-mode`} value={settings.mode} disabled={disabled} onChange={(event) => change({ mode: event.currentTarget.value as RelaySettings["mode"] })}>
-          <option value="automatic">Automatic (recommended)</option><option value="external">External Relay</option>
-        </select><ChevronIcon /></div>
-      </div>
-      {settings.mode === "external" && <div className="settings-page__row settings-page__row--stacked"><div><label htmlFor={`${id}-endpoint`}>Relay endpoint</label><p id={`${id}-endpoint-description`}>The address of the Relay snapshot service.</p></div>
-        <input aria-describedby={`${id}-endpoint-description`} id={`${id}-endpoint`} required spellCheck={false} type="text" value={settings.endpoint} disabled={disabled} onChange={(event) => change({ endpoint: event.currentTarget.value })} /></div>}
-      {settings.mode === "automatic" && <div className="settings-page__row"><div><label htmlFor={`${id}-native`}>Native inspection records</label><p id={`${id}-native-description`}>Keep provider-specific records available in the inspector.</p></div>
-        <input aria-describedby={`${id}-native-description`} id={`${id}-native`} type="checkbox" checked={settings.include_native} disabled={disabled} onChange={(event) => change({ include_native: event.currentTarget.checked })} /></div>}
-      {reader.status.settings.mode === "external" && reader.status.active_endpoint && <p className="settings-page__hint">Active endpoint: <code>{reader.status.active_endpoint}</code></p>}
+      <div className="settings-page__row"><div><label htmlFor={`${id}-native`}>Native inspection records</label><p id={`${id}-native-description`}>Keep provider-specific records available in the inspector.</p></div>
+        <input aria-describedby={`${id}-native-description`} id={`${id}-native`} type="checkbox" checked={settings.include_native} disabled={disabled} onChange={(event) => change({ include_native: event.currentTarget.checked })} /></div>
       {reader.status.error && <p className="settings-page__error" role="alert">{reader.status.error}</p>}
       {error && <p className="settings-page__error" role="alert">{error}</p>}
       {reader.editable && <div className="settings-page__actions"><span aria-live="polite">{busy ? "Applying reader settings…" : saved ? "Reader settings applied." : dirty ? "Unsaved changes" : ""}</span>
         {dirty && <button type="button" disabled={busy} onClick={() => { setDraft(null); setError(null); setSaved(false); }}>Discard changes</button>}
-        <button className="settings-page__primary" type="submit" disabled={busy || !dirty || (settings.mode === "external" && !settings.endpoint.trim())}>{busy ? "Applying…" : "Apply reader settings"}</button>
+        <button className="settings-page__primary" type="submit" disabled={busy || !dirty}>{busy ? "Applying…" : "Apply reader settings"}</button>
       </div>}
     </form>
   </div>;
@@ -145,7 +139,6 @@ function SourceLocations({ settings }: { settings: MachineSettingsSnapshot }) {
   return <div className="settings-page__card">
     <div className="settings-page__card-heading"><h3>Session sources</h3><span className="settings-page__scope">Detected locations</span></div>
     <p className="settings-page__hint">{settings.sources_edit_reason ?? "These locations are detected on the selected machine."}</p>
-    {settings.reader.status.settings.mode === "external" && <p className="settings-page__hint">The external Relay may use different source locations.</p>}
     <div className="settings-page__sources">
       {settings.sources.map((source) => <div className="settings-page__source" key={source.provider}>
         <strong><span aria-hidden="true" className="settings-page__provider" data-provider={source.provider} />{providerLabel(source.provider)}</strong>
@@ -192,7 +185,7 @@ export function SettingsPage({ on_close, initial_section = "viewer", machine_lab
           <div className="settings-page__section-heading"><span className="settings-page__scope">{machine_label}</span><h2 id={`${id}-sources-title`}>Sources & reader</h2><p>Session discovery and reading on the selected machine.</p></div>
           {settings_error && <div className="settings-page__empty"><p className="settings-page__error" role="alert">{settings_error}</p><button onClick={on_settings_retry} type="button">Retry machine settings</button></div>}
           {!settings ? !settings_error && <div className="settings-page__empty"><p role="status">{!machine_connected ? "Choose a machine to view its session sources and reader settings." : settings_loading ? "Loading machine settings…" : "Machine settings are unavailable."}</p>{machine_connected && !settings_loading && <button onClick={on_settings_retry} type="button">Retry machine settings</button>}</div>
-            : <><ReaderSettings key={machine_key} reader={settings.reader} on_apply={on_reader_apply} /><SourceLocations settings={settings} /></>}
+            : <><ReaderPreferences key={machine_key} reader={settings.reader} on_apply={on_reader_apply} /><SourceLocations settings={settings} /></>}
         </section>
         <section aria-labelledby={`${id}-hosting-title`} className="settings-page__section" hidden={section !== "hosting"} id={`${id}-hosting`}>
           <div className="settings-page__section-heading"><span className="settings-page__scope">{machine_label}</span><h2 id={`${id}-hosting-title`}>Hosting & access</h2><p>Availability and access for the selected machine.</p></div>

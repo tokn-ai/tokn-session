@@ -143,6 +143,7 @@ impl Inner {
     let interactions = {
       let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
       snapshot.dynamic_tools.disconnect();
+      snapshot.history = history::Streams::default();
       std::mem::take(&mut snapshot.interactions)
     };
     for (interaction_id, record) in interactions {
@@ -238,6 +239,17 @@ impl Inner {
           })
           .map(str::to_owned);
         dynamic_tools::redact_dynamic_items(&mut native);
+        if self.descriptor.capabilities.native_session_history
+          && let Some(id) = id.as_deref()
+          && let Some(frame) = history::Frame::capture(&method, &native)
+        {
+          self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history
+            .push(id, frame);
+        }
         self.publish(id, RuntimeEventKind::Native(native));
       }
       Incoming::Request {
@@ -402,6 +414,9 @@ impl Inner {
             "Codex returned an already controlled or unverified thread",
           ));
         }
+        if self.descriptor.capabilities.native_session_history {
+          snapshot.history.open(&id, method == "thread/start", &thread);
+        }
         if stage_thread_open {
           snapshot.staged_threads.insert(id);
         } else {
@@ -473,6 +488,7 @@ impl Inner {
         let roster_changed = if method != "turn/completed" {
           let changed = snapshot.dynamic_tools.retire_thread(id);
           snapshot.bound.remove(id);
+          snapshot.history.close(id);
           if snapshot.staged_threads.remove(id) {
             snapshot.unverified_policy_opens -= 1;
           }

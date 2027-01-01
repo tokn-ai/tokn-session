@@ -1,12 +1,12 @@
-//! Host-owned trust boundary for encrypted requests. The Hub is only a carrier.
+//! Host-enforced authorization for encrypted requests. Only explicit private
+//! enrollment delegates the trusted device list to the configured Hub.
 #[path = "connector_requests.rs"]
 mod requests;
 
-use super::{ConnectorConfig, PairedHostConfig};
+use super::{ConnectorConfig, HostIdentityConfig};
 use crate::{
-  host_passkeys::{CEREMONY_SECONDS, HostPasskeys},
   protocol::{self, Frame},
-  secure::{HostAuthOperation, InnerMessage, NoiseIdentity, NoiseResponder, SecureChannel},
+  secure::{InnerMessage, NoiseIdentity, NoiseResponder, SecureChannel},
 };
 
 use std::{
@@ -15,12 +15,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use tokn_hub_client_core::discovery::DiscoveryGroup;
 use tokn_hub_transport::{BoxTransport, WebRtcPeer};
-
-pub(super) fn discovery_group(config: &ConnectorConfig) -> Result<Option<DiscoveryGroup>, String> {
-  crate::account_host::membership_group(config)
-}
 
 #[derive(Clone)]
 enum RecordOutput {
@@ -222,51 +217,27 @@ impl NegotiatedPeer {
 
 pub(super) struct Host {
   identity: NoiseIdentity,
-  paired: PairedHostConfig,
-  passkeys: Option<HostPasskeys>,
+  host: HostIdentityConfig,
   requests: Arc<Semaphore>,
-  discovery_group: Option<DiscoveryGroup>,
+  grants: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl Host {
   pub(super) fn load(config: &ConnectorConfig) -> Result<Self, String> {
-    let paired = &config.paired;
-    crate::onboarding::read_totp_secret(&paired.state_file)?;
-    let profile = paired
-      .state_file
-      .parent()
-      .map(|directory| crate::onboarding::HostProfile::load(&directory.join("host.json")))
-      .transpose()?
-      .flatten();
-    if profile
-      .as_ref()
-      .is_some_and(|profile| profile.host_id != paired.host_id)
-    {
-      return Err("Saved passkey host configuration does not match this connector".into());
+    let host_config = &config.host;
+    let directory = host_config.state_file.parent().ok_or("Missing host directory")?;
+    let receipt = crate::private_host::read_assignment(directory, config.hub_url.as_str(), &host_config.host_id)?
+      .ok_or(crate::store::ENROLL_REQUIRED)?;
+    let identity = NoiseIdentity::load(&host_config.noise_key_file)?;
+    if identity.public_key() != receipt.host_public_key {
+      return Err("Host encryption identity does not match Hub enrollment".into());
     }
-    let origin = match profile.and_then(|profile| profile.passkey_origin) {
-      Some(origin) => Some(
-        crate::host_passkeys::validate_origin(&origin)?
-          .origin()
-          .ascii_serialization(),
-      ),
-      None => {
-        let origin = crate::onboarding::canonical_hub(&config.hub_url)?;
-        crate::host_passkeys::validate_origin(&origin)
-          .ok()
-          .map(|origin| origin.origin().ascii_serialization())
-      }
-    };
-    crate::onboarding::validate_host_passkey_origin(&paired.state_file, origin.as_deref())?;
-    let passkeys = origin
-      .map(|origin| HostPasskeys::new(paired.state_file.clone(), &paired.host_id, &config.name, &origin))
-      .transpose()?;
+    crate::onboarding::runtime_management_enabled(&host_config.state_file)?;
     Ok(Self {
-      identity: NoiseIdentity::load_or_create(&paired.noise_key_file)?,
-      paired: paired.clone(),
-      passkeys,
+      identity,
+      host: host_config.clone(),
       requests: Arc::new(Semaphore::new(protocol::MAX_REQUESTS)),
-      discovery_group: discovery_group(config)?,
+      grants: Default::default(),
     })
   }
 
@@ -274,15 +245,48 @@ impl Host {
     self.identity.public_key()
   }
 
+  pub(super) fn update_private(
+    &self,
+    host_id: &str,
+    pin: &str,
+    devices: Vec<tokn_hub_client_core::private::DeviceGrant>,
+  ) -> Result<(), String> {
+    if host_id != self.host.host_id
+      || pin != self.public_key()
+      || devices.len() > tokn_hub_client_core::private::MAX_GRANTS
+    {
+      return Err("Invalid private Hub trust assignment".into());
+    }
+    let mut next = std::collections::HashMap::new();
+    for grant in devices {
+      crate::secure::decode_noise_public_key(&grant.public_key)?;
+      if next.insert(grant.public_key, grant.expires_at).is_some() {
+        return Err("Duplicate private Hub device key".into());
+      }
+    }
+    *self.grants.lock().map_err(|_| "Device directory unavailable")? = next;
+    Ok(())
+  }
+
+  pub(super) fn clear_private(&self) {
+    if let Ok(mut devices) = self.grants.lock() {
+      devices.clear();
+    }
+  }
+
   fn verify(&self, host_id: &str, recipient: &str) -> Result<(), String> {
-    if self.paired.host_id != host_id {
-      return Err("Incorrect paired host target".into());
+    if self.host.host_id != host_id {
+      return Err("Incorrect host target".into());
     }
-    if crate::onboarding::is_authorized(&self.paired.state_file, recipient)? {
-      Ok(())
-    } else {
-      Err("Device is not paired with this host".into())
-    }
+    let now = now()?;
+    self
+      .grants
+      .lock()
+      .map_err(|_| "Device directory unavailable")?
+      .get(recipient)
+      .filter(|expires| **expires > now)
+      .map(|_| ())
+      .ok_or_else(|| "Device is not trusted by this Hub".into())
   }
 
   fn verify_runtime_management(
@@ -295,74 +299,14 @@ impl Host {
     if !protocol::runtime_management_route(method, path) {
       return Ok(());
     }
-    if !config.allow_control || !crate::onboarding::can_manage_runtimes(&self.paired.state_file, recipient)? {
+    self.verify(&self.host.host_id, recipient)?;
+    let allowed = crate::onboarding::runtime_management_enabled(&self.host.state_file)?;
+    if !config.allow_control || !allowed {
       return Err(
         "Remote runtime management is disabled on this host; enable it locally in Settings → Agent runtimes".into(),
       );
     }
     Ok(())
-  }
-
-  async fn pair(
-    &self,
-    host_id: &str,
-    first: &[u8],
-    incoming: &mut mpsc::Receiver<bytes::Bytes>,
-    outgoing: &RecordOutput,
-  ) -> Result<(), String> {
-    let config = &self.paired;
-    if config.host_id != host_id {
-      return Err("Incorrect pairing target".into());
-    }
-    let step = crate::pairing::peek_step(first)?;
-    let secret = crate::onboarding::read_totp_secret(&config.state_file)?;
-    crate::onboarding::begin_pairing(&config.state_file, now()?, step)?;
-    let (pending, reply) = crate::pairing::HostPairing::respond(&secret, host_id, &self.identity, first, now()?)?;
-    send_record(outgoing, reply).await?;
-    let (authenticated, ack) =
-      pending.finish_with_discovery(&receive(incoming).await?, now()?, self.discovery_group.clone())?;
-    // Persist consumption and authorization together before letting the client
-    // save its pin. Concurrent completions with the same TOTP step lose here.
-    crate::onboarding::authorize_pairing(
-      &config.state_file,
-      &authenticated.client_public_key,
-      authenticated.step,
-      now()?,
-      authenticated.client_kind,
-    )?;
-    send_record(outgoing, ack).await
-  }
-
-  async fn authenticate(
-    &self,
-    host_id: &str,
-    operation: HostAuthOperation,
-    payload: serde_json::Value,
-    channel: &mut SecureChannel,
-    incoming: &mut mpsc::Receiver<bytes::Bytes>,
-    outgoing: &RecordOutput,
-  ) -> Result<(), String> {
-    let config = &self.paired;
-    if config.host_id != host_id {
-      return Err("Incorrect passkey authentication target".into());
-    }
-    let passkeys = self
-      .passkeys
-      .as_ref()
-      .ok_or("Configure --passkey-origin with the Hub's stable browser origin to use host passkeys")?;
-    let peer = channel.remote_public_key().to_owned();
-    let binding = channel.channel_binding().to_owned();
-    let (pending, payload) = passkeys.start(operation, payload, &peer, &binding, now()?)?;
-    send_record(outgoing, channel.encrypt(&InnerMessage::AuthResponse { payload })?).await?;
-    let finish = tokio::time::timeout(Duration::from_secs(CEREMONY_SECONDS), incoming.recv())
-      .await
-      .map_err(|_| "Host passkey ceremony expired; start again")?
-      .ok_or("Host passkey channel closed")?;
-    let InnerMessage::AuthRequest { operation, payload } = channel.decrypt(&finish)? else {
-      return Err("Finish the host passkey ceremony on its original encrypted channel".into());
-    };
-    let payload = passkeys.finish(pending, operation, payload, &peer, &binding, now()?)?;
-    send_record(outgoing, channel.encrypt(&InnerMessage::AuthResponse { payload })?).await
   }
 }
 
@@ -414,49 +358,16 @@ async fn run_records(
   direct: Option<&Arc<DirectManager>>,
 ) -> Result<(), String> {
   let first = receive(&mut incoming).await?;
-  if crate::pairing::is_pairing_record(&first) {
-    if expected_device.is_some() {
-      return Err("Pair this device through the encrypted Hub channel first".into());
-    }
-    return host.pair(host_id, &first, &mut incoming, outgoing).await;
-  }
   let (reply, mut channel) = NoiseResponder::new(&host.identity)?.accept(&first)?;
   // A peer is created only for the device that authenticated its signaling.
   // A fresh Noise IK on each DataChannel still checks the host pin and key.
   if expected_device.is_some_and(|expected| expected != channel.remote_public_key()) {
     return Err("Direct channel identity differs from its authenticated signaling device".into());
   }
+  // Never complete the Noise handshake for a key outside the current roster.
+  host.verify(host_id, channel.remote_public_key())?;
   send_record(outgoing, reply).await?;
   let header = channel.decrypt(&receive(&mut incoming).await?)?;
-  if let InnerMessage::AuthRequest { operation, payload } = header {
-    if expected_device.is_some() {
-      return Err("Authenticate this device through the encrypted Hub channel first".into());
-    }
-    let result = host
-      .authenticate(host_id, operation, payload, &mut channel, &mut incoming, outgoing)
-      .await;
-    if let Err(message) = &result {
-      if let Ok(record) = channel.encrypt(&InnerMessage::Error {
-        message: message.clone(),
-      }) {
-        let _ = send_record(outgoing, record).await;
-      }
-    }
-    return result;
-  }
-  if let InnerMessage::DiscoveryRequest {} = header {
-    let result = host
-      .verify(host_id, channel.remote_public_key())
-      .and_then(|_| discovery_group(config));
-    let frame = match &result {
-      Ok(group) => InnerMessage::DiscoveryResponse { group: group.clone() },
-      Err(message) => InnerMessage::Error {
-        message: message.clone(),
-      },
-    };
-    outgoing.send(channel.encrypt(&frame)?).await?;
-    return result.map(|_| ());
-  }
   requests::serve(
     host,
     host_id,
@@ -556,11 +467,20 @@ mod tests {
     path::Path,
     sync::{Arc, Mutex},
   };
-  use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
-
-  fn paired_host(directory: &Path) -> ConnectorConfig {
+  fn enrolled_host(directory: &Path) -> ConnectorConfig {
     let state_file = directory.join("host-access.json");
-    crate::onboarding::initialize_host_access(&state_file, &crate::pairing::TotpSecret::generate()).unwrap();
+    crate::onboarding::initialize_host_access(&state_file).unwrap();
+    let key = NoiseIdentity::load_or_create(&directory.join("host-noise.key")).unwrap();
+    crate::onboarding::save_configuration(
+      &directory.join(crate::private_host::RECEIPT),
+      &crate::private_host::Membership {
+        hub_origin: "https://hub.example.com/".into(),
+        host_id: "11111111-1111-4111-8111-111111111111".into(),
+        host_public_key: key.public_key(),
+        machine_address: "private:workstation".into(),
+      },
+    )
+    .unwrap();
     ConnectorConfig {
       hub_url: "https://hub.example.com".parse().unwrap(),
       local_url: "http://127.0.0.1:5558".parse().unwrap(),
@@ -568,10 +488,11 @@ mod tests {
       name: "Workstation".into(),
       local_token: None,
       viewer_dispatch: None,
+      hub_ip: None,
       allow_control: false,
       insecure_loopback: false,
       ice_servers: Vec::new(),
-      paired: PairedHostConfig {
+      host: HostIdentityConfig {
         host_id: "11111111-1111-4111-8111-111111111111".into(),
         noise_key_file: directory.join("host-noise.key"),
         state_file,
@@ -579,7 +500,79 @@ mod tests {
     }
   }
 
-  struct TestInput(mpsc::Sender<bytes::Bytes>);
+  fn grant(host: &Host, device: &NoiseIdentity) {
+    host
+      .update_private(
+        &host.host.host_id,
+        &host.public_key(),
+        vec![tokn_hub_client_core::private::DeviceGrant {
+          public_key: device.public_key(),
+          expires_at: now().unwrap() + 600,
+        }],
+      )
+      .unwrap();
+  }
+
+  #[tokio::test]
+  async fn untrusted_or_expired_devices_never_complete_an_encrypted_handshake() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = enrolled_host(directory.path());
+    let host = Host::load(&config).unwrap();
+    let device = NoiseIdentity::generate().unwrap();
+    grant(&host, &device);
+    host.verify(&config.host.host_id, &device.public_key()).unwrap();
+    for expired in [true, false] {
+      if expired {
+        host
+          .update_private(
+            &config.host.host_id,
+            &host.public_key(),
+            vec![tokn_hub_client_core::private::DeviceGrant {
+              public_key: device.public_key(),
+              expires_at: now().unwrap(),
+            }],
+          )
+          .unwrap();
+      } else {
+        host.clear_private();
+      }
+      let mut opener = NoiseInitiator::new(&device, &host.public_key()).unwrap();
+      let (sender, received) = mpsc::channel(1);
+      sender.send(opener.start().unwrap().into()).await.unwrap();
+      let (outgoing, mut sent) = mpsc::channel(1);
+      let err = run_records(
+        &host,
+        &config.host.host_id,
+        &config,
+        &reqwest::Client::new(),
+        &RecordOutput::Direct(outgoing),
+        received,
+        None,
+        None,
+      )
+      .await
+      .unwrap_err();
+      assert!(err.contains("not trusted"));
+      assert!(sent.recv().await.is_none());
+    }
+  }
+
+  #[test]
+  fn enrollment_receipt_pins_machine_origin_and_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = enrolled_host(directory.path());
+    Host::load(&config).unwrap();
+    config.hub_url = "https://other.example.com".parse().unwrap();
+    assert!(Host::load(&config).is_err());
+    config.hub_url = "https://hub.example.com".parse().unwrap();
+    config.host.noise_key_file = directory.path().join("other.key");
+    NoiseIdentity::load_or_create(&config.host.noise_key_file).unwrap();
+    assert!(Host::load(&config).is_err());
+    std::fs::remove_file(directory.path().join(crate::private_host::RECEIPT)).unwrap();
+    assert!(Host::load(&config).is_err());
+  }
+
+  struct TestInput(mpsc::Sender<bytes::Bytes>, Arc<Host>);
   impl TestInput {
     async fn send(&self, record: Vec<u8>) -> Result<(), mpsc::error::SendError<bytes::Bytes>> {
       self.0.send(record.into()).await
@@ -609,9 +602,11 @@ mod tests {
     SecureChannel,
   ) {
     let host = Arc::new(Host::load(config).unwrap());
+    grant(&host, device);
+    let keep = host.clone();
     let mut initiator = NoiseInitiator::new(device, &host.public_key()).unwrap();
     let config = config.clone();
-    let host_id = config.paired.host_id.clone();
+    let host_id = config.host.host_id.clone();
     let (incoming, received) = mpsc::channel(16);
     let (outgoing, mut frames) = mpsc::channel(16);
     let task = tokio::spawn(async move {
@@ -634,7 +629,7 @@ mod tests {
     let channel = initiator
       .finish(&protocol::decode(&data, protocol::MAX_SECURE_RECORD).unwrap())
       .unwrap();
-    (task, TestInput(incoming), frames, channel)
+    (task, TestInput(incoming, keep), frames, channel)
   }
 
   async fn read_inner(frames: &mut mpsc::Receiver<Frame>, channel: &mut SecureChannel) -> InnerMessage {
@@ -675,7 +670,7 @@ mod tests {
   #[tokio::test]
   async fn managed_viewer_verification_failure_cannot_fall_back_to_plain_http() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = paired_host(directory.path());
+    let mut config = enrolled_host(directory.path());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.local_url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
     let (sent, mut received) = mpsc::channel(1);
@@ -730,9 +725,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn one_handshake_serves_discovery_commands_and_events_with_independent_credits() {
+  async fn one_handshake_serves_signaling_commands_and_events_with_independent_credits() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = paired_host(directory.path());
+    let mut config = enrolled_host(directory.path());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.local_url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
     let api = tokio::spawn(async move {
@@ -748,18 +743,17 @@ mod tests {
       axum::serve(listener, app).await.unwrap();
     });
     let device = NoiseIdentity::generate().unwrap();
-    let state = &config.paired.state_file;
-    let current = now().unwrap();
-    crate::onboarding::authorize_device(state, &device.public_key(), current / 30, current).unwrap();
     let (task, input, mut output, mut channel) = open_host(&config, &device).await;
     let start = |method: &str, command: &str| InnerMessage::DeviceRequest {
       method: method.into(),
       path: format!("/api/v1/{command}"),
     };
-    stream_send(&input, &mut channel, 1, InnerMessage::DiscoveryRequest {}).await;
+    stream_send(&input, &mut channel, 1, InnerMessage::DirectConfigRequest {}).await;
     assert_eq!(
       stream_frame(&mut output, &mut channel, 1).await,
-      InnerMessage::DiscoveryResponse { group: None }
+      InnerMessage::DirectConfig {
+        ice_servers: Vec::new()
+      }
     );
 
     stream_send(&input, &mut channel, 2, start("POST", "events")).await;
@@ -800,7 +794,7 @@ mod tests {
       stream_send(&input, &mut channel, id, InnerMessage::Window { credits: 1 }).await;
     }
     // Revocation must terminate even a completely silent, stalled subscription.
-    crate::onboarding::remove_device(state, &device.public_key()).unwrap();
+    input.1.clear_private();
     assert!(matches!(
       tokio::time::timeout(Duration::from_secs(4), read_inner(&mut output, &mut channel))
         .await
@@ -814,11 +808,8 @@ mod tests {
   #[tokio::test]
   async fn a_cancelled_stream_cannot_reuse_its_identity() {
     let directory = tempfile::tempdir().unwrap();
-    let config = paired_host(directory.path());
+    let config = enrolled_host(directory.path());
     let device = NoiseIdentity::generate().unwrap();
-    let current = now().unwrap();
-    crate::onboarding::authorize_device(&config.paired.state_file, &device.public_key(), current / 30, current)
-      .unwrap();
     let (task, input, mut output, mut channel) = open_host(&config, &device).await;
     let start = InnerMessage::DeviceRequest {
       method: "GET".into(),
@@ -826,10 +817,10 @@ mod tests {
     };
     stream_send(&input, &mut channel, 1, start.clone()).await;
     stream_send(&input, &mut channel, 1, InnerMessage::Cancel {}).await;
-    stream_send(&input, &mut channel, 2, InnerMessage::DiscoveryRequest {}).await;
+    stream_send(&input, &mut channel, 2, InnerMessage::DirectConfigRequest {}).await;
     assert!(matches!(
       stream_frame(&mut output, &mut channel, 2).await,
-      InnerMessage::DiscoveryResponse { .. }
+      InnerMessage::DirectConfig { .. }
     ));
     stream_send(&input, &mut channel, 1, start).await;
     assert!(matches!(
@@ -839,133 +830,10 @@ mod tests {
     assert!(task.await.unwrap().is_err());
   }
 
-  async fn authenticate_wire(
-    config: &ConnectorConfig,
-    device: &NoiseIdentity,
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
-    register: bool,
-  ) -> Value {
-    let (task, incoming, mut frames, mut channel) = open_host(config, device).await;
-    let (start, finish) = if register {
-      (HostAuthOperation::RegisterStart, HostAuthOperation::RegisterFinish)
-    } else {
-      (HostAuthOperation::LoginStart, HostAuthOperation::LoginFinish)
-    };
-    incoming
-      .send(
-        channel
-          .encrypt(&InnerMessage::AuthRequest {
-            operation: start,
-            payload: json!({}),
-          })
-          .unwrap(),
-      )
-      .await
-      .unwrap();
-    let InnerMessage::AuthResponse { payload } = read_inner(&mut frames, &mut channel).await else {
-      panic!("Expected host passkey challenge");
-    };
-    let origin = config.hub_url.clone();
-    let credential = if register {
-      serde_json::to_value(
-        authenticator
-          .do_registration(origin, serde_json::from_value(payload["options"].clone()).unwrap())
-          .unwrap(),
-      )
-      .unwrap()
-    } else {
-      serde_json::to_value(
-        authenticator
-          .do_authentication(origin, serde_json::from_value(payload["options"].clone()).unwrap())
-          .unwrap(),
-      )
-      .unwrap()
-    };
-    incoming
-      .send(
-        channel
-          .encrypt(&InnerMessage::AuthRequest {
-            operation: finish,
-            payload: json!({"credential": credential}),
-          })
-          .unwrap(),
-      )
-      .await
-      .unwrap();
-    let InnerMessage::AuthResponse { payload } = read_inner(&mut frames, &mut channel).await else {
-      panic!("Expected host passkey confirmation");
-    };
-    task.await.unwrap().unwrap();
-    payload
-  }
-
   #[tokio::test]
-  async fn discovery_metadata_requires_independent_device_authorization_and_account_membership() {
+  async fn interactions_require_current_host_control() {
     let directory = tempfile::tempdir().unwrap();
-    let config = paired_host(directory.path());
-    let profile_path = directory.path().join("host.json");
-    let profile = crate::onboarding::HostProfile {
-      version: 1,
-      host_id: config.paired.host_id.clone(),
-      hub_url: config.hub_url.to_string(),
-      name: config.name.clone(),
-      viewer_url: config.local_url.to_string(),
-      allow_control: false,
-      insecure_loopback: false,
-      passkey_origin: Some(config.hub_url.to_string()),
-      ice_servers: Vec::new(),
-    };
-    profile.save(&profile_path).unwrap();
-    let device = NoiseIdentity::generate().unwrap();
-    let request = |channel: &mut SecureChannel| channel.encrypt(&InnerMessage::DiscoveryRequest {}).unwrap();
-    let (task, incoming, mut frames, mut channel) = open_host(&config, &device).await;
-    incoming.send(request(&mut channel)).await.unwrap();
-    assert!(matches!(
-      read_inner(&mut frames, &mut channel).await,
-      InnerMessage::Error { .. }
-    ));
-    assert!(task.await.unwrap().is_err());
-    let current = now().unwrap();
-    let state_file = &config.paired.state_file;
-    crate::onboarding::authorize_device(state_file, &device.public_key(), current / 30, current).unwrap();
-    let account_group = DiscoveryGroup {
-      namespace: "alice".into(),
-      secret_digest: "A".repeat(43),
-    };
-    let membership_path = directory.path().join("host-account.json");
-    for group in [None, Some(account_group)] {
-      if let Some(group) = &group {
-        crate::onboarding::save_configuration(
-          &membership_path,
-          &json!({
-            "hub_origin": profile.hub_url,
-            "claim": { "host_id": profile.host_id, "machine_address": "alice:workstation", "group": group },
-          }),
-        )
-        .unwrap();
-      }
-      let (task, incoming, mut frames, mut channel) = open_host(&config, &device).await;
-      incoming.send(request(&mut channel)).await.unwrap();
-      assert_eq!(
-        read_inner(&mut frames, &mut channel).await,
-        InnerMessage::DiscoveryResponse { group }
-      );
-      task.await.unwrap().unwrap();
-    }
-    crate::onboarding::remove_device(state_file, &device.public_key()).unwrap();
-    let (task, incoming, mut frames, mut channel) = open_host(&config, &device).await;
-    incoming.send(request(&mut channel)).await.unwrap();
-    assert!(matches!(
-      read_inner(&mut frames, &mut channel).await,
-      InnerMessage::Error { .. }
-    ));
-    assert!(task.await.unwrap().is_err());
-  }
-
-  #[tokio::test]
-  async fn paired_interactions_require_device_authorization_and_current_host_control() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut config = paired_host(directory.path());
+    let mut config = enrolled_host(directory.path());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.local_url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
     let forwarded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
@@ -990,34 +858,8 @@ mod tests {
       axum::serve(listener, app).await.unwrap();
     });
     let device = NoiseIdentity::generate().unwrap();
-    for command in ["list_session_interactions", "respond_session_interaction"] {
-      let (task, incoming, mut frames, mut channel) = open_host(&config, &device).await;
-      incoming
-        .send(
-          channel
-            .encrypt(
-              &InnerMessage::DeviceRequest {
-                method: "POST".into(),
-                path: format!("/api/v1/{command}"),
-              }
-              .on_stream(1),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-      assert!(matches!(
-        read_inner(&mut frames, &mut channel).await,
-        InnerMessage::Error { .. }
-      ));
-      assert!(task.await.unwrap().is_err());
-      assert!(forwarded.lock().unwrap().is_empty());
-    }
-    let current = now().unwrap();
-    crate::onboarding::authorize_device(&config.paired.state_file, &device.public_key(), current / 30, current)
-      .unwrap();
     // Agent control does not require the independent runtime-admin permission.
-    assert!(!crate::onboarding::can_manage_runtimes(&config.paired.state_file, &device.public_key()).unwrap());
+    assert!(!crate::onboarding::runtime_management_enabled(&config.host.state_file).unwrap());
     for allow_control in [false, true] {
       config.allow_control = allow_control;
       for command in ["list_session_interactions", "respond_session_interaction"] {
@@ -1095,11 +937,9 @@ mod tests {
   #[tokio::test]
   async fn runtime_administration_requires_both_host_permissions_before_forwarding() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = paired_host(directory.path());
+    let mut config = enrolled_host(directory.path());
     let device = NoiseIdentity::generate().unwrap();
-    let state_file = config.paired.state_file.clone();
-    let current = now().unwrap();
-    crate::onboarding::authorize_device(&state_file, &device.public_key(), current / 30, current).unwrap();
+    let state_file = config.host.state_file.clone();
     for (control, management) in [(false, false), (true, false), (false, true)] {
       config.allow_control = control;
       crate::onboarding::set_runtime_management_enabled(&state_file, management).unwrap();
@@ -1177,6 +1017,7 @@ mod tests {
     task.await.unwrap().unwrap();
     api.abort();
     let host = Host::load(&config).unwrap();
+    grant(&host, &device);
     host
       .verify_runtime_management(&config, &device.public_key(), "POST", "/api/v1/start_rpc_runtime")
       .unwrap();
@@ -1189,72 +1030,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn passkey_commands_are_constrained_before_authorization_and_remember_verified_device_keys() {
-    let directory = tempfile::tempdir().unwrap();
-    let config = paired_host(directory.path());
-    let device = NoiseIdentity::generate().unwrap();
-    for header in [
-      InnerMessage::DeviceRequest {
-        method: "GET".into(),
-        path: "/api/v1/health".into(),
-      },
-      InnerMessage::DirectConfigRequest {},
-      InnerMessage::DiscoveryRequest {},
-      InnerMessage::DirectOffer { sdp: "v=0\r\n".into() },
-      InnerMessage::AuthRequest {
-        operation: HostAuthOperation::RegisterStart,
-        payload: json!({}),
-      },
-    ] {
-      let (task, incoming, mut frames, mut channel) = open_host(&config, &device).await;
-      incoming.send(channel.encrypt(&header).unwrap()).await.unwrap();
-      assert!(matches!(
-        read_inner(&mut frames, &mut channel).await,
-        InnerMessage::Error { .. }
-      ));
-      assert!(task.await.unwrap().is_err());
-    }
-    let state_file = &config.paired.state_file;
-    let paired = NoiseIdentity::generate().unwrap();
-    let now = now().unwrap();
-    crate::onboarding::authorize_device(state_file, &paired.public_key(), now / 30, now).unwrap();
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
-    assert_eq!(
-      authenticate_wire(&config, &paired, &mut authenticator, true).await["registered"],
-      true
-    );
-    assert!(!crate::onboarding::is_authorized(state_file, &device.public_key()).unwrap());
-    let accepted = authenticate_wire(&config, &device, &mut authenticator, false).await;
-    assert_eq!(accepted["device_public_key"], device.public_key());
-    let reopened = Host::load(&config).unwrap();
-    reopened.verify(&config.paired.host_id, &device.public_key()).unwrap();
-    // Saved explicit origins and a URL-derived origin must have the same
-    // canonical representation before checking the persisted credential RP.
-    let mut profile = crate::onboarding::HostProfile {
-      version: 1,
-      host_id: config.paired.host_id.clone(),
-      hub_url: config.hub_url.to_string(),
-      name: config.name.clone(),
-      viewer_url: config.local_url.to_string(),
-      allow_control: config.allow_control,
-      insecure_loopback: config.insecure_loopback,
-      passkey_origin: Some(config.hub_url.to_string()),
-      ice_servers: Vec::new(),
-    };
-    let profile_path = directory.path().join("host.json");
-    profile.save(&profile_path).unwrap();
-    assert!(Host::load(&config).is_ok());
-    profile.passkey_origin = Some("https://other.example.com".into());
-    profile.save(&profile_path).unwrap();
-    assert!(Host::load(&config).is_err());
-    crate::onboarding::remove_device(state_file, &device.public_key()).unwrap();
-    assert!(reopened.verify(&config.paired.host_id, &device.public_key()).is_err());
-  }
-
-  #[tokio::test]
   async fn direct_channel_cannot_substitute_a_different_noise_device() {
     let directory = tempfile::tempdir().unwrap();
-    let config = paired_host(directory.path());
+    let config = enrolled_host(directory.path());
     let host = Arc::new(Host::load(&config).unwrap());
     let expected = NoiseIdentity::generate().unwrap().public_key();
     let impostor = NoiseIdentity::generate().unwrap();
@@ -1265,7 +1043,7 @@ mod tests {
     let task = tokio::spawn(async move {
       run_records(
         &host,
-        &config.paired.host_id,
+        &config.host.host_id,
         &config,
         &reqwest::Client::new(),
         &output,
@@ -1316,14 +1094,12 @@ mod tests {
       axum::serve(listener, app).await.unwrap();
     });
     let directory = tempfile::tempdir().unwrap();
-    let mut config = paired_host(directory.path());
+    let mut config = enrolled_host(directory.path());
     config.local_url = local_url;
     let device = NoiseIdentity::generate().unwrap();
-    let state_file = config.paired.state_file.clone();
-    let current = now().unwrap();
-    crate::onboarding::authorize_device(&state_file, &device.public_key(), current / 30, current).unwrap();
     let host = Arc::new(Host::load(&config).unwrap());
-    let host_id = config.paired.host_id.clone();
+    grant(&host, &device);
+    let host_id = config.host.host_id.clone();
     let shutdown = CancellationToken::new();
     let manager = DirectManager::new(
       host.clone(),
@@ -1431,7 +1207,7 @@ mod tests {
       )
       .await
       .unwrap();
-    crate::onboarding::remove_device(&state_file, &device.public_key()).unwrap();
+    host.clear_private();
     let terminal = tokio::time::timeout(Duration::from_secs(5), transport.receive())
       .await
       .expect("Revocation must terminate an existing direct stream");
@@ -1442,37 +1218,5 @@ mod tests {
     shutdown.cancel();
     peer.close().await;
     api.abort();
-  }
-
-  #[test]
-  fn concurrent_pairings_with_one_code_authorize_only_one_device() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("access.json");
-    let secret = crate::pairing::TotpSecret::generate();
-    crate::onboarding::initialize_host_access(&path, &secret).unwrap();
-    let now = now().unwrap();
-    let step = now / 30;
-    let first = NoiseIdentity::generate().unwrap().public_key();
-    let second = NoiseIdentity::generate().unwrap().public_key();
-    crate::onboarding::begin_pairing(&path, now, step).unwrap();
-    crate::onboarding::begin_pairing(&path, now, step).unwrap();
-    let barrier = std::sync::Barrier::new(2);
-    let (first_result, second_result) = std::thread::scope(|scope| {
-      let a = scope.spawn(|| {
-        barrier.wait();
-        crate::onboarding::authorize_device(&path, &first, step, now)
-      });
-      let b = scope.spawn(|| {
-        barrier.wait();
-        crate::onboarding::authorize_device(&path, &second, step, now)
-      });
-      (a.join().unwrap(), b.join().unwrap())
-    });
-    assert_ne!(first_result.is_ok(), second_result.is_ok());
-    assert_ne!(
-      crate::onboarding::is_authorized(&path, &first).unwrap(),
-      crate::onboarding::is_authorized(&path, &second).unwrap()
-    );
-    assert!(crate::onboarding::begin_pairing(&path, now, step).is_err());
   }
 }

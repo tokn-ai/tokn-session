@@ -2,8 +2,8 @@
 
 The desktop viewer discovers or manually registers folders and creates Pi, Codex, OpenCode,
 ZCode, Qoder, Grok Build, and DSH sessions on the viewing computer’s local connection. The project registry
-and creation commands remain unavailable to browser, HTTP/Hub remote, session-share
-and External reader connections. ZCode and Qoder also support CLI `create` and `append`.
+and creation commands remain unavailable to browser, HTTP/Hub remote and session-share
+connections. ZCode and Qoder also support CLI `create` and `append`.
 
 ## Create a session
 
@@ -263,7 +263,7 @@ Managed ownership receipts default to
 live in `viewer/managed-sessions.json` under the index's parent directory.
 Per-request `managed-pi-<request-id>.lease` files live beside the receipts.
 Provider/native-ID leases in `viewer/session-leases` additionally coordinate
-owned Pi sessions with the shared RPC/Desktop session supervisor. A known
+owned Pi sessions with the shared session supervisor. A known
 identity is claimed before resume; a new identity is claimed before its first
 prompt. The last owner releases its lease after confirmed cleanup.
 Receipt writes are private, bounded, locked, and atomic. Receipts retain project

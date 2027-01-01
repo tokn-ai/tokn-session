@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import type { DiscordMessage } from "./discord";
-import { asObject, asString, type RelayEvent } from "./protocol";
+import { asObject, asString, type PetEvent } from "@tokn/pet-client/protocol";
 import { writeFileAtomically } from "./storage";
 
 const EMBED_DESCRIPTION_LIMIT = 3_900;
@@ -45,18 +45,18 @@ export class DiscordPet {
     return new DiscordPet(api, channelId, statePath, await loadState(statePath));
   }
 
-  async process(relay: RelayEvent): Promise<void> {
-    if (relay.session.parent_session_id) {
+  async process(activity: PetEvent): Promise<void> {
+    if (activity.session.parent_session_id) {
       return;
     }
-    const kind = publishedKind(relay);
-    const text = asString(relay.event.text)?.trim();
+    const kind = publishedKind(activity);
+    const text = asString(activity.event.text)?.trim();
     if (!kind || !text) {
       return;
     }
 
     const chunks = splitMessage(text);
-    let threadId = this.#threads[relay.topic];
+    let threadId = this.#threads[activity.session_key];
     let remaining = chunks;
     let hadExistingThread = true;
     if (!threadId) {
@@ -72,9 +72,9 @@ export class DiscordPet {
       threadId = await this.#api.createThread(
         this.#channelId,
         starterId,
-        threadName(relay)
+        threadName(activity)
       );
-      this.#threads[relay.topic] = threadId;
+      this.#threads[activity.session_key] = threadId;
       await saveState(this.#statePath, { threads: this.#threads });
       remaining = chunks.slice(1);
     }
@@ -111,19 +111,20 @@ export function splitMessage(
   return chunks;
 }
 
-function publishedKind(relay: RelayEvent): PublishedKind | undefined {
+function publishedKind(activity: PetEvent): PublishedKind | undefined {
   if (
-    relay.event.type !== "message"
-    || asString(relay.event.phase) !== "finished"
-    || asObject(relay.event.provenance)?.display === false
+    activity.event.type !== "message"
+    || activity.event.redacted === true
+    || asString(activity.event.phase) !== "finished"
+    || asObject(activity.event.provenance)?.display === false
   ) {
     return undefined;
   }
-  const role = asString(relay.event.role);
+  const role = asString(activity.event.role);
   if (role === "user") {
     return "user";
   }
-  return role === "assistant" && asString(relay.event.delivery) === "final"
+  return role === "assistant" && asString(activity.event.delivery) === "final"
     ? "final"
     : undefined;
 }
@@ -146,16 +147,16 @@ function discordMessage(
   };
 }
 
-function threadName(relay: RelayEvent): string {
-  const project = relay.session.project;
+function threadName(activity: PetEvent): string {
+  const project = activity.session.project;
   const label = project?.project_name
     ?? project?.folder_name
     ?? project?.repository_name
     ?? project?.name
-    ?? relay.session.title
+    ?? activity.session.title
     ?? "session";
-  const provider = relay.session.provider ?? "unknown";
-  const sessionId = relay.session.session_id.slice(0, 8);
+  const provider = activity.session.provider ?? "unknown";
+  const sessionId = activity.session.session_id.slice(0, 8);
   return truncateUtf16(
     `${singleLine(label)} · ${provider}/${sessionId}`,
     100

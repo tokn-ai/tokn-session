@@ -2,7 +2,7 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::{
-  Client, DaemonError, Error, Event, SessionView, UpdateLevel, Uuid,
+  Client, DaemonError, Error, Event, MessageDeliveryMode, SessionView, UpdateLevel, Uuid,
   feed::{SessionStream, SessionWindow},
 };
 
@@ -35,6 +35,7 @@ pub struct SessionObserver {
   request_id: Option<Uuid>,
   session_key: Option<String>,
   level: UpdateLevel,
+  message_delivery: MessageDeliveryMode,
   connection: Option<Connection>,
   retry_at: Option<Instant>,
   retry_delay: Duration,
@@ -63,11 +64,22 @@ impl SessionObserver {
       request_id,
       session_key,
       level,
+      message_delivery: MessageDeliveryMode::Streaming,
       connection: None,
       retry_at: None,
       retry_delay: INITIAL_RETRY,
       stale_reported: false,
     }
+  }
+
+  /// Configure assistant text delivery before observing. The setting persists
+  /// across daemon reconnections.
+  pub fn with_message_delivery(mut self, mode: MessageDeliveryMode) -> Self {
+    if self.message_delivery != mode {
+      self.connection = None;
+      self.message_delivery = mode;
+    }
+    self
   }
 
   pub fn session_key(&self) -> Option<&str> {
@@ -102,7 +114,12 @@ impl SessionObserver {
     loop {
       if let Some(connection) = &mut self.connection {
         match connection
-          .next(self.request_id, self.session_key.as_deref(), self.level)
+          .next(
+            self.request_id,
+            self.session_key.as_deref(),
+            self.level,
+            self.message_delivery,
+          )
           .await
         {
           Ok(Some(observation)) => return Ok(observation),
@@ -160,11 +177,12 @@ impl Connection {
     request_id: Option<Uuid>,
     session_key: Option<&str>,
     level: UpdateLevel,
+    message_delivery: MessageDeliveryMode,
   ) -> Result<Option<SessionObservation>, Error> {
     if let Some(key) = session_key
       && self.window.is_none()
     {
-      let window = self.stream.open_window(key.to_owned(), level).await?;
+      let window = self.stream.open_window(key.to_owned(), level, message_delivery).await?;
       let view = window.view.clone();
       self.window = Some(window);
       return Ok(Some(SessionObservation::Window(view)));
@@ -217,7 +235,7 @@ fn matches_session(request_id: Option<Uuid>, session_key: Option<&str>, event: &
     }
     Event::RuntimesChanged => session_key.is_some(),
     // Only the scoped window can accept and validate timeline updates.
-    Event::Ready | Event::SessionUpdated(_) | Event::HistoryReset { .. } => false,
+    Event::Ready | Event::SessionUpdated(_) | Event::HistoryChanged { .. } | Event::HistoryReset { .. } => false,
   }
 }
 

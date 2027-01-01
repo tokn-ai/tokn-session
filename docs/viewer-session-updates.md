@@ -2,9 +2,12 @@
 
 The [session engine](../crates/session-engine/README.md) owns normalized
 observations, logical items, user turns, tool correlation and activity.
-[Source readers](../crates/session-source/README.md) follow provider files
-and databases. The [session service](../crates/session-service/README.md)
-owns window selection, subscription leases, revision checks and delivery.
+[Source readers](../crates/session-source/README.md) follow provider files,
+databases and existing native streams. The
+[session service](../crates/session-service/README.md) manages journals,
+window selection, subscription leases, revision checks and delivery.
+The committed state identifies `history_source` as `storage` or `native`.
+Action permissions are evaluated separately.
 Viewer-core supplies the timeline projection, attention and resource links.
 React and the Rust SDK apply changes to a single replica per subscription.
 The terminal reader uses the same committed windows and cursor checks.
@@ -19,6 +22,17 @@ The terminal reader uses the same committed windows and cursor checks.
 Each level has its own revision. Each item's `level` gives its minimum
 delivery level. Both `detail` and `event` items require `all`. An inspector
 can request a detail separately without changing levels.
+
+The optional `scope.message_delivery` controls when assistant text appears.
+`streaming` is the default. `completed` withholds in-progress assistant text
+from the timeline, details and source observations in that subscription.
+Prompts, questions, errors and running state still arrive live. For example,
+`final` with `streaming` shows a final answer as it grows. `messages` with
+`completed` also shows intermediate messages once each one finishes.
+Viewer's **Settings → Live updates → Stream assistant messages** changes
+the open conversation preference for this device. Sidebar delivery is
+independent. Use a fresh subscription ID to change this option. Source history remains
+available to other subscribers and explicit inspection.
 
 ## Loading and live delivery
 
@@ -67,7 +81,7 @@ change. Gaps and unverified bases invalidate the session's affected cache in
 full. The same resource can be shared by multiple coverage levels.
 
 After a connection interruption it reopens its retained interest with its last
-accepted revision and hash. A reader reset sends one `relay-changed` invalidation to
+accepted revision and hash. A reader reset sends one `history-changed` invalidation to
 the owner and a targeted notice to affected shared viewers. A replacement
 discovered during normal publication also produces a small resync notice on
 SSE. Recovering a timeline reads history only for the open session. Operations
@@ -173,8 +187,7 @@ reconnects establish a fresh live interest without loading unopened history.
 The scope and level preferences persist locally. The live-updates popup
 controls the background subscription and the open conversation independently.
 Changing conversation levels sends a single open for the requested projection.
-The desktop External reader has no compact metadata feed and reports background
-updates unavailable. The embedded reader supports compact updates.
+The host's embedded reader supports compact background updates.
 
 ## Explicit resources and cache coverage
 
@@ -201,7 +214,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 7 uses the same open, release, resource and renewal
+Viewer protocol revision 10 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.

@@ -293,6 +293,11 @@ The Codex child approval case checks the request on the native child through
 the exact parent. Cancelling the approval interrupts only the child's turn,
 leaves the requested command unexecuted, and retains a response receipt.
 
+The Codex managed history case holds a response open and checks its live
+text in the SDK, the terminal follower and a CLI export. It keeps readers
+open while closing and replacing the runtime, then checks native paging
+and verifies each prompt appears once in the full export.
+
 The Codex restart receipt case subscribes before creation, pins the verified
 key, sends a real follow-up with an image and releases the upload. The SDK
 observer reports the outage once and follows the same bounded message window

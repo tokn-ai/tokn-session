@@ -307,6 +307,27 @@ impl InteractionService {
       .map(snapshot)
   }
 
+  /// A history poll only needs evidence for its one bound session. Avoid
+  /// cloning every sibling state and pending interaction on each text delta.
+  pub(crate) fn has_active_session(&self, target: &SessionTarget, provider: Provider) -> bool {
+    let runtimes = self.0.runtimes.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = runtimes.get(&target.runtime_id) else {
+      return false;
+    };
+    if target.session_id.is_none()
+      || entry.descriptor.instance_id != target.instance_id
+      || entry.descriptor.provider != provider
+      || entry.closing.load(Ordering::Acquire)
+    {
+      return false;
+    }
+    let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+    cache.connected
+      && !cache.recovery_required
+      && !cache.reattach_required
+      && cache.states.contains_key(&target.session_id)
+  }
+
   pub(crate) fn session_baseline(&self, target: &SessionTarget) -> Result<SessionBaseline, InteractionError> {
     self.with_session_cache(target, |cache| {
       Ok(SessionBaseline {
@@ -946,7 +967,7 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
       | Command::RespondChild { .. }
       | Command::ReplaceMcpServers { .. }
       | Command::CancelSubagent { .. }
-      | Command::CancelTurn,
+      | Command::CancelTurn { .. },
       Reply::Acknowledged,
     ) => true,
     _ => false,

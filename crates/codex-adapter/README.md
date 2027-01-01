@@ -6,8 +6,28 @@ install locations on macOS. Disable default features to use discovery alone.
 
 Rust adapter for Codex's public `app-server` RPC. It uses wire types from
 `tokn_codex_protocol::rpc` and the provider-independent
-`tokn-interaction-core` contract. The viewer also has a Codex Desktop IPC input
-path.
+`tokn-interaction-core` contract. The viewer uses this adapter for Codex input.
+
+On Unix, `CodexAdapter::connect_cli_daemon` runs the CLI's idempotent
+`codex app-server daemon start` and connects by WebSocket to the returned
+Unix socket. The CLI owns the daemon, its tools, plugins, subagent roles and
+policies. Closing the adapter detaches just this client. Pass the executable
+and working directory without extra launcher arguments or thread overrides.
+
+`managed_history` returns a read-only handle for a thread bound on the
+CLI daemon or a private child. Explicit external endpoints lack this
+capability. Each adapter retains up to 8,192 notifications or 16 MiB across
+its threads. The handle signals gaps and reads native turn pages without
+changing runtime control state. Closing the thread expires the handle.
+Server requests, approval callbacks and private launch settings are excluded.
+
+On Unix, `CliHistorySocket::discover` and `CliHistoryObserver::connect` open
+an existing shared daemon as a separate read-only client. Drive `next` to
+discover active threads and maintain their revision watches. Verify the
+returned path and native ID against local history before publishing a reader.
+The observer uses `thread/loaded/list`, metadata-only `thread/read` and
+`thread/turns/list`. It never launches Codex or calls `thread/resume`.
+Changes signal a fresh native page. Only joined clients receive token deltas.
 
 The default `app-server` feature enables live control. `CodexAdapter::spawn`
 owns an explicitly configured `codex app-server --listen
@@ -62,10 +82,12 @@ Supported commands:
   receive a method-not-supported RPC error.
 
 Hosts can use `queue_external_writer` after an exact native writer-conflict
-rejection. It verifies the current rollout over a metadata read and sends one
-text-only `thread/queue/add` on that connection. A matching receipt confirms
-queue admission. The host provides request deduplication and retains uncertain
-receipts for reconciliation.
+rejection. For a busy Tokn session lease, `queue_after_writer_conflict`
+requires the shared CLI daemon to confirm a loaded, persistent thread.
+Both paths verify the thread ID and rollout over a metadata read and send
+one text-only `thread/queue/add` on that connection. A matching receipt
+confirms queue admission. The host deduplicates requests and retains
+uncertain receipts for reconciliation.
 
 Hosts with a trusted human presentation channel can explicitly use
 `CodexAdapter::spawn_with_human_command_reviewer`. The callback receives exact native command, cwd,

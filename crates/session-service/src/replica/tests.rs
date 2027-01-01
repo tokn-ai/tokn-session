@@ -16,7 +16,7 @@ fn update(snapshot: bool) -> Value {
     "subscription_id":"test", "session_key":"session", "level":"all", "generation":"g1",
     "revision":"1", "state_hash":"a".repeat(64),"snapshot":snapshot,
     "items":[], "groups":[], "removed_items":[],
-    "state":{"current_model":SessionModelState::unknown(),"history_status":"complete","total_events":2,
+    "state":{"current_model":SessionModelState::unknown(),"history_source":"storage","history_status":"complete","total_events":2,
       "is_running":false,"outstanding_questions":[]}
   });
   if snapshot {
@@ -35,6 +35,22 @@ fn update(snapshot: bool) -> Value {
 
 fn project(previous: Option<&SessionView>, value: Value) -> Result<SessionView, InvalidRevision> {
   SessionView::project(previous, serde_json::from_value(value).unwrap())
+}
+
+#[test]
+fn completed_delivery_requires_confirmation_on_open_and_on_each_delta() {
+  let request = OpenSessionRequest::window("test".into(), "session".into(), UpdateLevel::All, None)
+    .with_message_delivery(MessageDeliveryMode::Completed);
+  let old_host = serde_json::from_value(update(true)).unwrap();
+  assert!(SessionView::for_request(None, &request, old_host).is_err());
+  let mut confirmed = update(true);
+  confirmed["state"]["scope"] = json!(request.scope);
+  let view = SessionView::for_request(None, &request, serde_json::from_value(confirmed).unwrap()).unwrap();
+  assert_eq!(view.state().message_delivery(), MessageDeliveryMode::Completed);
+  let mut delta = update(false);
+  assert!(project(Some(&view), delta.clone()).is_err());
+  delta["state"]["scope"] = json!(request.scope);
+  assert_eq!(project(Some(&view), delta).unwrap().cursor().revision, "2");
 }
 
 #[test]

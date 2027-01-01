@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import type { DiscordMessage } from "../src/discord";
 import { DiscordPet, splitMessage } from "../src/pet";
-import { relayEvent } from "./fixtures";
+import { petEvent } from "./fixtures";
 
 const fixtures: string[] = [];
 
@@ -17,6 +17,21 @@ afterEach(async () => {
 });
 
 describe("DiscordPet", () => {
+  test("keeps threads separate for matching native IDs in different sources across restart", async () => {
+    const fixture = await temporaryDirectory();
+    const api = new FakeDiscord();
+    const path = join(fixture, "state.json");
+    const pet = await DiscordPet.create(api, "channel", path);
+    const message = { role: "user", phase: "finished", text: "hello" };
+    await pet.process(petEvent(message, { session_key: "one" }));
+    await pet.process(petEvent(message, { session_key: "two" }));
+    const restarted = await DiscordPet.create(api, "channel", path);
+    await restarted.process(petEvent(message, { session_key: "two" }));
+    await restarted.process(petEvent(message, { session_key: "one" }));
+    expect(api.threads).toHaveLength(2);
+    expect(api.messages.map((m) => m.channel_id)).toEqual(["channel", "channel", "thread-1", "thread-0"]);
+  });
+
   test("does not publish metadata or extension messages, including hidden user-shaped messages", async () => {
     const fixture = await temporaryDirectory();
     const api = new FakeDiscord();
@@ -28,7 +43,7 @@ describe("DiscordPet", () => {
       { role: "user", text: "hidden extension", provenance: { display: false } },
       { role: "assistant", delivery: "final", text: "hidden final", provenance: { display: false } }
     ]) {
-      await pet.process(relayEvent({ phase: "finished", ...event }));
+      await pet.process(petEvent({ phase: "finished", ...event }));
     }
     expect(api.messages).toHaveLength(0);
     expect(api.threads).toHaveLength(0);
@@ -43,24 +58,24 @@ describe("DiscordPet", () => {
       join(fixture, "state.json")
     );
 
-    await pet.process(relayEvent({
+    await pet.process(petEvent({
       role: "user",
       phase: "finished",
       text: "hello @everyone"
     }));
-    await pet.process(relayEvent({
+    await pet.process(petEvent({
       role: "assistant",
       delivery: "commentary",
       phase: "finished",
       text: "working"
     }));
-    await pet.process(relayEvent({
+    await pet.process(petEvent({
       role: "assistant",
       delivery: "final",
       phase: "finished",
       text: "done"
     }));
-    await pet.process(relayEvent({
+    await pet.process(petEvent({
       role: "assistant",
       delivery: "final",
       phase: "finished",
@@ -91,7 +106,7 @@ describe("DiscordPet", () => {
     const path = join(fixture, "state.json");
     const firstApi = new FakeDiscord();
     const first = await DiscordPet.create(firstApi, "channel", path);
-    const user = relayEvent({
+    const user = petEvent({
       role: "user",
       phase: "finished",
       text: "first"
@@ -104,7 +119,7 @@ describe("DiscordPet", () => {
       "channel",
       path
     );
-    await second.process(relayEvent({
+    await second.process(petEvent({
       role: "assistant",
       delivery: "final",
       phase: "finished",
@@ -115,7 +130,7 @@ describe("DiscordPet", () => {
     expect(secondApi.messages[0]?.channel_id).toBe("thread-0");
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
       threads: {
-        "codex.session-12345678": "thread-0"
+        "verified-key": "thread-0"
       }
     });
   });

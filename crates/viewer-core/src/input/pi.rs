@@ -17,7 +17,7 @@ fn bridge_target(target: &InputTarget) -> Result<BridgeTarget, DeliveryError> {
   })
 }
 
-pub(super) async fn status(target: &InputTarget) -> Result<InputCapability, DeliveryError> {
+pub(crate) async fn status(target: &InputTarget) -> Result<InputCapability, DeliveryError> {
   let capability = bridge::status(&bridge_target(target)?).await?;
   Ok(InputCapability {
     message: capability.message,

@@ -15,26 +15,14 @@ describe("CLI", () => {
     });
   });
 
-  test("parses relay options", () => {
-    expect(parseArgs([
-      "--stdin",
-      "--relay-bin",
-      "/bin/relay",
-      "--codex-dir",
-      "/codex",
-      "--pi-dir",
-      "/pi"
-    ])).toMatchObject({
-      kind: "run",
-      stdin: true,
-      relay_bin: "/bin/relay",
-      codex_dir: "/codex",
-      pi_dir: "/pi"
+  test("parses daemon client options", () => {
+    expect(parseArgs(["--client-bin", "/bin/client", "--session-bin", "/bin/session"])).toMatchObject({
+      kind: "run", client_bin: "/bin/client", session_bin: "/bin/session"
     });
   });
 
   test("rejects run-only options for login", () => {
-    expect(() => parseArgs(["login", "--stdin"])).toThrow(
+    expect(() => parseArgs(["login", "--client-bin"])).toThrow(
       "unknown login option"
     );
   });

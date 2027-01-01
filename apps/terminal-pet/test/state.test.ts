@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { PetStore } from "../src/state";
-import { relayEvent } from "./fixtures";
+import { petEvent } from "./fixtures";
 
 const policy = {
   ready_debounce_ms: 10,
@@ -17,15 +17,15 @@ const policy = {
 describe("PetStore", () => {
   test("normalized blocking questions retain input attention while async questions do not imply completion", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({ type: "question_request", request_id: "call-1", is_blocking: false, phase: "finished" }), 0);
+    store.ingest(petEvent({ type: "question_request", request_id: "call-1", is_blocking: false, phase: "finished" }), 0);
     expect(store.snapshot(20).state).toBe("running");
-    store.ingest(relayEvent({ type: "question_request", request_id: "call-2", is_blocking: true, phase: "finished" }), 30);
+    store.ingest(petEvent({ type: "question_request", request_id: "call-2", is_blocking: true, phase: "finished" }), 30);
     expect(store.snapshot(40).state).toBe("needs_input");
-    store.ingest(relayEvent({ type: "tool_call", tool_call_id: "call-2", phase: "finished", output: { answers: {} } }), 50);
+    store.ingest(petEvent({ type: "tool_call", tool_call_id: "call-2", phase: "finished", output: { answers: {} } }), 50);
     expect(store.snapshot(60).state).toBe("running");
-    store.ingest(relayEvent({ type: "question_request", request_id: "call-3", is_blocking: null, phase: "finished" }), 70);
+    store.ingest(petEvent({ type: "question_request", request_id: "call-3", is_blocking: null, phase: "finished" }), 70);
     expect(store.snapshot(80).state).toBe("needs_input");
-    store.ingest(relayEvent({ type: "question_reply", request_id: "call-3", replies: [] }), 90);
+    store.ingest(petEvent({ type: "question_reply", request_id: "call-3", replies: [] }), 90);
     expect(store.snapshot(100).state).toBe("running");
   });
   test("passive records and hidden messages do not change activity or renew leases", () => {
@@ -40,14 +40,14 @@ describe("PetStore", () => {
       { type: "unknown", provider: "pi", native: { type: "custom_message", display: false, content: "hidden" } }
     ];
     for (const event of passive) {
-      store.ingest(relayEvent(event), 0);
+      store.ingest(petEvent(event), 0);
     }
     expect(store.snapshot(0).sessions).toHaveLength(0);
 
-    store.ingest(relayEvent({ type: "message", role: "user", phase: "finished", text: "real work" }), 0);
+    store.ingest(petEvent({ type: "message", role: "user", phase: "finished", text: "real work" }), 0);
     const before = store.snapshot(1);
     for (const event of passive) {
-      store.ingest(relayEvent(event), 50);
+      store.ingest(petEvent(event), 50);
     }
     expect(store.snapshot(50)).toEqual(before);
     expect(store.snapshot(101).state).toBe("idle");
@@ -56,14 +56,14 @@ describe("PetStore", () => {
   test("hidden ZCode errors do not create activity, expose messages, or renew leases", () => {
     for (const visibility of ["transcriptVisibility", "uiVisibility"]) {
       const store = new PetStore(policy);
-      const hidden = relayEvent({
+      const hidden = petEvent({
         type: "error", provider: "zcode", message: "Hidden provider request failure",
         native: { data: { semantics: { [visibility]: "hidden" } } }
       }, "zcode.hidden");
       store.ingest(hidden, 0);
       expect(store.snapshot(0).total_sessions).toBe(0);
 
-      store.ingest(relayEvent({
+      store.ingest(petEvent({
         type: "message", provider: "zcode", role: "user", phase: "finished", text: "real work"
       }, hidden.topic), 0);
       const before = store.snapshot(1);
@@ -80,7 +80,7 @@ describe("PetStore", () => {
       ["opencode", { transcriptVisibility: "hidden", uiVisibility: "hidden" }]
     ] as const) {
       const store = new PetStore(policy);
-      store.ingest(relayEvent({
+      store.ingest(petEvent({
         type: "error", provider, message: "Visible provider request failure", native: { data: { semantics } }
       }, `${provider}.visible`), 0);
       expect(store.snapshot(20).focus).toMatchObject({
@@ -91,7 +91,7 @@ describe("PetStore", () => {
 
   test("moves from user work to debounced ready and then idle", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "user",
       phase: "finished",
@@ -99,7 +99,7 @@ describe("PetStore", () => {
     }), 0);
     expect(store.snapshot(1).state).toBe("running");
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -114,7 +114,7 @@ describe("PetStore", () => {
       recently_completed: true
     });
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "user",
       phase: "finished",
@@ -129,7 +129,7 @@ describe("PetStore", () => {
 
   test("treats finished commentary as progress rather than completion", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       delivery: "commentary",
@@ -142,14 +142,14 @@ describe("PetStore", () => {
 
   test("does not report ready while a tool remains open", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "tool_call",
       tool_call_id: "call-1",
       tool_name: "exec_command",
       phase: "started",
       input: { cmd: "cargo test" }
     }), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -157,14 +157,14 @@ describe("PetStore", () => {
     }), 10);
     expect(store.snapshot(30).state).toBe("running");
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "tool_call",
       tool_call_id: "call-1",
       tool_name: "exec_command",
       phase: "finished",
       output: { exit_code: 0 }
     }), 40);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -175,7 +175,7 @@ describe("PetStore", () => {
 
   test("retains structured details for the focused activity", () => {
     const store = new PetStore(policy);
-    const tool = relayEvent({
+    const tool = petEvent({
       type: "tool_call",
       tool_call_id: "call-1",
       tool_name: "exec_command",
@@ -196,7 +196,7 @@ describe("PetStore", () => {
       }
     });
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "unknown",
       native_type: "event_msg.request_user_input",
       native: {
@@ -217,14 +217,14 @@ describe("PetStore", () => {
 
   test("does not let an older assistant finish override newer progress", () => {
     const store = new PetStore(policy);
-    const progress = relayEvent({
+    const progress = petEvent({
       type: "reasoning",
       phase: "delta",
       text: "newer work",
       occurred_at_ms: 100
     });
     store.ingest(progress, 100);
-    const staleFinish = relayEvent({
+    const staleFinish = petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -244,14 +244,14 @@ describe("PetStore", () => {
 
   test("turns a stable error into blocked but cancels it on progress", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "error",
       message: "stream failed"
     }), 0);
     expect(store.snapshot(19).state).toBe("idle");
     expect(store.snapshot(20).state).toBe("blocked");
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta",
       text: "recovering"
@@ -261,7 +261,7 @@ describe("PetStore", () => {
 
   test("treats Codex turn interruption as a recent outcome, not blocked", () => {
     const store = new PetStore(policy);
-    const rootInterrupted = relayEvent({
+    const rootInterrupted = petEvent({
       type: "error",
       provider: "codex",
       message: "interrupted"
@@ -269,7 +269,7 @@ describe("PetStore", () => {
     rootInterrupted.session.session_id = "root";
     store.ingest(rootInterrupted, 10);
 
-    const childInterrupted = relayEvent({
+    const childInterrupted = petEvent({
       type: "error",
       provider: "codex",
       message: "interrupted"
@@ -302,10 +302,10 @@ describe("PetStore", () => {
   test("normalized turn interruptions end pending work without an error event", () => {
     for (const outcome of ["interrupted", "cancelled"]) {
       const store = new PetStore(policy);
-      store.ingest(relayEvent({ type: "tool_call", tool_call_id: "active", phase: "started" }), 0);
-      store.ingest(relayEvent({ type: "question_request", request_id: "question", is_blocking: true }), 1);
+      store.ingest(petEvent({ type: "tool_call", tool_call_id: "active", phase: "started" }), 0);
+      store.ingest(petEvent({ type: "question_request", request_id: "question", is_blocking: true }), 1);
       expect(store.snapshot(2).state).toBe("needs_input");
-      store.ingest(relayEvent({
+      store.ingest(petEvent({
         type: "lifecycle", scope: "turn", turn_id: "turn-1", phase: "finished", outcome
       }), 10);
       expect(store.snapshot(40).focus).toMatchObject({
@@ -317,12 +317,12 @@ describe("PetStore", () => {
 
   test("warnings and retry diagnostics keep current work active", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({ type: "message", role: "user", text: "Continue", phase: "finished" }), 0);
+    store.ingest(petEvent({ type: "message", role: "user", text: "Continue", phase: "finished" }), 0);
     for (const native_type of ["event_msg.warning", "event_msg.guardian_warning", "event_msg.stream_error"]) {
-      store.ingest(relayEvent({ type: "metadata", native_type, kind: "diagnostic", summary: "Retrying" }), 10);
+      store.ingest(petEvent({ type: "metadata", native_type, kind: "diagnostic", summary: "Retrying" }), 10);
     }
     expect(store.snapshot(40).state).toBe("running");
-    store.ingest(relayEvent({ type: "error", message: "Retries exhausted" }), 50);
+    store.ingest(petEvent({ type: "error", message: "Retries exhausted" }), 50);
     expect(store.snapshot(71).state).toBe("blocked");
   });
 
@@ -339,9 +339,9 @@ describe("PetStore", () => {
     ];
     for (const cancellation of cancellations) {
       const store = new PetStore(policy);
-      store.ingest(relayEvent({ type: "tool_call", tool_call_id: "active", phase: "started" }), 0);
-      store.ingest(relayEvent({ type: "question_request", request_id: "question", is_blocking: true }), 1);
-      store.ingest(relayEvent({ type: "metadata", kind: "diagnostic", ...cancellation }), 10);
+      store.ingest(petEvent({ type: "tool_call", tool_call_id: "active", phase: "started" }), 0);
+      store.ingest(petEvent({ type: "question_request", request_id: "question", is_blocking: true }), 1);
+      store.ingest(petEvent({ type: "metadata", kind: "diagnostic", ...cancellation }), 10);
       expect(store.snapshot(40).focus).toMatchObject({
         state: "idle", outcome: "interrupted", completed_at: 10,
         label: cancellation.provider === "codex" ? "Interrupted" : "Cancelled"
@@ -351,7 +351,7 @@ describe("PetStore", () => {
 
   test("cancellation prose and tool diagnostics do not stop the response", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({ type: "message", role: "user", text: "Continue", phase: "finished" }), 0);
+    store.ingest(petEvent({ type: "message", role: "user", text: "Continue", phase: "finished" }), 0);
     for (const event of [
       { provider: "pi", native_type: "message", native: { type: "message", message: { role: "toolResult", stopReason: "aborted" } } },
       { provider: "pi", native_type: "message", native: { message: { role: "assistant", stopReason: "aborted" } } },
@@ -366,24 +366,24 @@ describe("PetStore", () => {
         provider: "codex", native_type: "event_msg.turn_aborted", native: { type: "turn_aborted", reason: "interrupted", [key]: id }
       }))),
       { provider: "codex", native_type: "error", native: { error: { name: "MessageAbortedError" } } }
-    ]) store.ingest(relayEvent({ type: "metadata", kind: "diagnostic", summary: "Response cancelled", ...event }), 10);
+    ]) store.ingest(petEvent({ type: "metadata", kind: "diagnostic", summary: "Response cancelled", ...event }), 10);
     expect(store.snapshot(40).state).toBe("running");
   });
 
   test("step completion and malformed cancellation do not finish the turn", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({ type: "message", role: "user", text: "Continue", phase: "finished" }), 0);
+    store.ingest(petEvent({ type: "message", role: "user", text: "Continue", phase: "finished" }), 0);
     for (const event of [
       { type: "lifecycle", scope: "step", turn_id: "turn", phase: "finished", outcome: "cancelled" },
       { type: "lifecycle", scope: "turn", turn_id: "", phase: "finished", outcome: "cancelled" },
       { type: "lifecycle", scope: "turn", turn_id: "turn", phase: "started", outcome: "cancelled" }
-    ]) store.ingest(relayEvent(event), 10);
+    ]) store.ingest(petEvent(event), 10);
     expect(store.snapshot(40).state).toBe("running");
   });
 
   test("prioritizes needs input and clears it when work resumes", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "unknown",
       native_type: "event_msg.request_user_input",
       native: {
@@ -392,7 +392,7 @@ describe("PetStore", () => {
     }), 0);
     expect(store.snapshot(1).state).toBe("needs_input");
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta",
       text: "background progress"
@@ -402,7 +402,7 @@ describe("PetStore", () => {
     store.acknowledge("codex.session-1");
     expect(store.snapshot(7).state).toBe("needs_input");
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -410,7 +410,7 @@ describe("PetStore", () => {
     }), 8);
     expect(store.snapshot(9).state).toBe("needs_input");
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "user",
       phase: "finished",
@@ -421,17 +421,17 @@ describe("PetStore", () => {
 
   test("uses official state priority across sessions", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "codex.running"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
       text: "ready"
     }, "codex.ready"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "unknown",
       native_type: "event_msg.exec_approval_request",
       native: {
@@ -484,11 +484,11 @@ describe("PetStore", () => {
 
   test("keeps inferred children inside the emitting root family", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "codex.root-a"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "codex.root-b"), 0);
@@ -510,11 +510,11 @@ describe("PetStore", () => {
 
   test("does not infer a child under a different provider root", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "pi.root-pi"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "codex.root-codex"), 0);
@@ -534,7 +534,7 @@ describe("PetStore", () => {
     });
   });
 
-  test("reconciles a provisional child with its own Relay session", () => {
+  test("reconciles a provisional child with its own daemon session", () => {
     const store = new PetStore(policy);
     store.ingest(agentActivity("root", {
       event_id: "spawn-1",
@@ -543,7 +543,7 @@ describe("PetStore", () => {
       target_agent_path: "/root/researcher",
       occurred_at_ms: 0
     }), 0);
-    const child = relayEvent({
+    const child = petEvent({
       type: "reasoning",
       phase: "delta",
       text: "checking"
@@ -621,7 +621,7 @@ describe("PetStore", () => {
 
   test("routes target-less activity only within the source family", () => {
     const store = new PetStore(policy);
-    const childA = relayEvent({
+    const childA = petEvent({
       type: "reasoning",
       phase: "delta",
       text: "family a"
@@ -629,7 +629,7 @@ describe("PetStore", () => {
     childA.session.parent_session_id = "root-a";
     childA.session.agent_path = "/root/researcher";
     store.ingest(childA, 0);
-    const childB = relayEvent({
+    const childB = petEvent({
       type: "reasoning",
       phase: "delta",
       text: "family b"
@@ -654,7 +654,7 @@ describe("PetStore", () => {
 
   test("routes target-less messages to their source only when the actor matches", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta",
       text: "root work",
@@ -678,7 +678,7 @@ describe("PetStore", () => {
 
   test("ignores copied target-less messages whose actor is not the source", () => {
     const store = new PetStore(policy);
-    const childProgress = relayEvent({
+    const childProgress = petEvent({
       type: "reasoning",
       phase: "delta",
       text: "child work",
@@ -770,7 +770,7 @@ describe("PetStore", () => {
       target_agent_path: "/root/researcher",
       occurred_at_ms: 0
     }), 0);
-    const childStart = relayEvent({
+    const childStart = petEvent({
       type: "agent_activity",
       provider: "codex",
       event_id: "spawn-grandchild",
@@ -782,7 +782,7 @@ describe("PetStore", () => {
     childStart.session.parent_session_id = "root";
     childStart.session.agent_path = "/root/researcher";
     store.ingest(childStart, 10);
-    const needsInput = relayEvent({
+    const needsInput = petEvent({
       type: "unknown",
       native_type: "event_msg.request_user_input",
       native: { id: "question-1" }
@@ -816,13 +816,13 @@ describe("PetStore", () => {
 
   test("orders an urgent nested branch before a running sibling", () => {
     const store = new PetStore(policy);
-    const urgentBranch = relayEvent({
+    const urgentBranch = petEvent({
       type: "session_started"
     }, "codex.urgent-branch");
     urgentBranch.session.parent_session_id = "root";
     urgentBranch.session.agent_path = "/root/urgent";
     store.ingest(urgentBranch, 0);
-    const urgentLeaf = relayEvent({
+    const urgentLeaf = petEvent({
       type: "unknown",
       native_type: "event_msg.request_user_input",
       native: { id: "question-1" }
@@ -830,7 +830,7 @@ describe("PetStore", () => {
     urgentLeaf.session.parent_session_id = "urgent-branch";
     urgentLeaf.session.agent_path = "/root/urgent/reviewer";
     store.ingest(urgentLeaf, 10);
-    const runningSibling = relayEvent({
+    const runningSibling = petEvent({
       type: "reasoning",
       phase: "delta",
       text: "working"
@@ -938,12 +938,12 @@ describe("PetStore", () => {
     ] as const;
 
     for (const item of cases) {
-      const relay = relayEvent({
+      const update = petEvent({
         type: "reasoning",
         phase: "delta"
       }, item.topic);
-      relay.session.project = item.project;
-      store.ingest(relay, 0);
+      update.session.project = item.project;
+      store.ingest(update, 0);
     }
 
     const names = new Map(
@@ -959,7 +959,7 @@ describe("PetStore", () => {
 
   test("keeps recoverable tool errors in running", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "tool_call",
       tool_call_id: "call-1",
       tool_name: "exec_command",
@@ -972,18 +972,18 @@ describe("PetStore", () => {
 
   test("lists active sessions before retained recent completions", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
       text: "done"
     }, "codex.completed"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta",
       text: "working"
     }, "codex.running"), 20);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "session_started"
     }, "codex.inactive"), 30);
 
@@ -1016,19 +1016,19 @@ describe("PetStore", () => {
 
   test("sorts active and recent sessions deterministically", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "codex.running-z"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "reasoning",
       phase: "delta"
     }, "codex.running-a"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "goal_updated",
       goal: { status: "blocked" }
     }, "codex.blocked"), 0);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "unknown",
       native_type: "event_msg.request_user_input",
       native: { id: "question-1" }
@@ -1041,13 +1041,13 @@ describe("PetStore", () => {
       "codex.running-z"
     ]);
 
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
       text: "older"
     }, "codex.completed-old"), 10);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -1062,7 +1062,7 @@ describe("PetStore", () => {
 
   test("acknowledging a completion removes it from the recent roster", () => {
     const store = new PetStore(policy);
-    store.ingest(relayEvent({
+    store.ingest(petEvent({
       type: "message",
       role: "assistant",
       phase: "finished",
@@ -1091,7 +1091,7 @@ function agentActivity(
     timestamp?: string;
   }
 ) {
-  return relayEvent({
+  return petEvent({
     type: "agent_activity",
     provider: "codex",
     ...event

@@ -1,0 +1,66 @@
+//! The supervisor registers one authenticated Viewer endpoint for SSH and WSL.
+use crate::{ViewerAccess, ViewerApi, serve_loopback};
+use std::net::Ipv4Addr;
+use tokio::net::TcpListener;
+use tokn_session_loopback::{random_secret, readiness_router};
+use tokn_session_storage::{
+  SessionPaths,
+  viewer_host::{BOOTSTRAP_VERSION, ViewerHostEndpoint, ViewerHostOwner},
+};
+
+/// Keeps exclusive ownership until dropped, including after serving ends.
+pub struct PrivateViewerHost {
+  owner: ViewerHostOwner,
+  listener: Option<TcpListener>,
+  endpoint: ViewerHostEndpoint,
+}
+
+impl PrivateViewerHost {
+  /// Bind a private IPv4 loopback API for the default per-user workspace.
+  /// Another compatible publisher may already hold the ownership lease.
+  pub async fn bind(paths: &SessionPaths) -> Result<Option<Self>, String> {
+    if !cfg!(unix) {
+      return Ok(None);
+    }
+    let Some(owner) = ViewerHostOwner::try_claim(paths)? else {
+      return Ok(None);
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+      .await
+      .map_err(|error| format!("Could not bind private viewer API ({error})"))?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    Ok(Some(Self {
+      owner,
+      listener: Some(listener),
+      endpoint: ViewerHostEndpoint {
+        version: BOOTSTRAP_VERSION,
+        port,
+        token: random_secret()?,
+        instance_id: uuid::Uuid::new_v4().to_string(),
+      },
+    }))
+  }
+
+  /// Serve the same supervisor used by the owner. The ready endpoint is
+  /// withdrawn as soon as serving ends; the lease remains until self drops.
+  pub async fn serve(&mut self, api: &ViewerApi) -> Result<(), String> {
+    let listener = self.listener.take().ok_or("Private viewer API is already serving")?;
+    let shutdown = api.shutdown.clone();
+    if shutdown.is_cancelled() {
+      return Ok(());
+    }
+    let router = api
+      .router(ViewerAccess::Hosted {
+        token: Some(self.endpoint.token.clone()),
+        origins: Vec::new(),
+        instance_id: Some(self.endpoint.instance_id.clone()),
+      })
+      .merge(readiness_router(self.endpoint.token.clone()));
+    self.owner.publish(&self.endpoint)?;
+    let result = serve_loopback(listener, router, shutdown)
+      .await
+      .map_err(|error| format!("Private viewer API stopped ({error})"));
+    self.owner.withdraw();
+    result
+  }
+}

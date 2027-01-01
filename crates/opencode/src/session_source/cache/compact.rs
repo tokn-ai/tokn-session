@@ -4,15 +4,12 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
-pub enum CompactRecord {
-  Reused(usize),
-  Changed(Arc<NormalizedRecord>),
-}
+use tokn_session_core::SnapshotRecord;
 
 pub struct CompactSessionRecords {
   pub reference: SessionRef,
   pub header: SessionHeader,
-  pub records: Vec<CompactRecord>,
+  pub records: Vec<SnapshotRecord>,
 }
 
 struct Checkpoint {
@@ -126,7 +123,7 @@ impl OpenCodeCompactCache {
           };
           preview = value.map(|value| (row.id.clone(), value));
         }
-        (CompactRecord::Reused(old.position), old.has_preview)
+        (SnapshotRecord::Reused(old.position), old.has_preview)
       } else {
         #[cfg(test)]
         {
@@ -161,7 +158,7 @@ impl OpenCodeCompactCache {
           preview = row_preview.map(|value| (row.id.clone(), value));
         }
         (
-          CompactRecord::Changed(Arc::new(NormalizedRecord {
+          SnapshotRecord::Changed(Arc::new(NormalizedRecord {
             record_id: row.id.clone(),
             events,
             native,

@@ -1,14 +1,11 @@
 //! Persisted native device identity, per-Hub host pins, and remembered selection.
-use crate::persistence::{
-  lock, nofollow, read_optional, read_required, reject_symlink, validate_private, write_atomic,
-};
+use crate::persistence::{lock, read_optional, read_required, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::BTreeMap,
-  fs::OpenOptions,
   path::{Path, PathBuf},
 };
-use tokn_hub_client_core::{discovery::DiscoveryGroup, secure::decode_public_key};
+use tokn_hub_client_core::secure::{decode_noise_public_key, decode_public_key};
 use url::Url;
 use uuid::Uuid;
 
@@ -17,17 +14,13 @@ use uuid::Uuid;
 pub struct SavedHost {
   pub host_id: String,
   pub host_public_key: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub machine_address: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub name: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub discovery_group: Option<DiscoveryGroup>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HubHosts {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  private_token: Option<String>,
   hosts: Vec<SavedHost>,
   selected_host: Option<String>,
 }
@@ -47,41 +40,6 @@ pub struct ClientStore {
 }
 
 impl ClientStore {
-  /// Validate an existing bundle without generating keys or taking a new lock.
-  /// Callers that migrate/write state must already hold its ownership lock.
-  pub fn validate_existing(state_dir: &Path) -> Result<(), String> {
-    let state: ClientHosts = read_required(&state_dir.join("client-hosts.json"))?;
-    validate_client_state(&state)?;
-    tokn_hub_client_core::secure::NoiseIdentity::load(&state_dir.join("client-noise.key"))?;
-    Ok(())
-  }
-
-  /// Open an existing identity/trust bundle without generating missing keys.
-  /// Used by upgraded desktops that continue using unmigrated legacy storage.
-  pub fn load_existing(state_dir: &Path, hub: &Url) -> Result<Self, String> {
-    let store = Self {
-      state_dir: state_dir.into(),
-      hub: canonical_hub(hub)?,
-    };
-    let path = store.path();
-    let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".lock");
-    let lock_path = PathBuf::from(lock_name);
-    reject_symlink(&lock_path)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    nofollow(&mut options);
-    let lock = options.open(&lock_path).map_err(
-      |_| "Saved desktop client ownership lock is missing; restore the complete client bundle before reconnecting",
-    )?;
-    validate_private(&lock)?;
-    lock
-      .try_lock()
-      .map_err(|_| "Saved desktop client state is being updated; retry shortly")?;
-    Self::validate_existing(state_dir)?;
-    Ok(store)
-  }
-
   pub fn load_or_create(state_dir: &Path, hub: &Url) -> Result<Self, String> {
     let store = Self {
       state_dir: state_dir.into(),
@@ -99,7 +57,7 @@ impl ClientStore {
       None => {
         if store.identity_file().try_exists().map_err(|e| e.to_string())? {
           return Err(
-            "Saved host pins are missing for an existing client identity; restore client-hosts.json before pairing"
+            "Saved host pins are missing for an existing client identity; restore client-hosts.json before connecting"
               .into(),
           );
         }
@@ -142,147 +100,62 @@ impl ClientStore {
     )
   }
 
-  pub fn save_host(&self, host: SavedHost) -> Result<(), String> {
-    validate_uuid(&host.host_id)?;
-    decode_public_key(&host.host_public_key)?;
-    validate_host_metadata(&host)?;
+  pub(crate) fn private_token(&self) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+    Ok(
+      self
+        .read()?
+        .hubs
+        .remove(&self.hub)
+        .and_then(|hub| hub.private_token)
+        .map(zeroize::Zeroizing::new),
+    )
+  }
+
+  // Keep existing pins even when a directory update omits a machine. A
+  // response from a request racing with "forget" cannot restore a credential.
+  pub(crate) fn update_private(
+    &self,
+    previous: Option<&str>,
+    token: Option<&str>,
+    roster: Option<&tokn_hub_client_core::private::Roster>,
+  ) -> Result<(), String> {
     let path = self.path();
     let _lock = lock(&path)?;
     let mut state = self.read()?;
-    if !state.hubs.contains_key(&self.hub) && state.hubs.len() >= 32 {
-      return Err("Saved Hub limit reached".into());
-    }
     let hub = state.hubs.entry(self.hub.clone()).or_default();
-    if let Some(existing) = hub.hosts.iter().find(|value| value.host_id == host.host_id) {
-      if existing.host_public_key != host.host_public_key {
-        return Err(
-          "Host identity changed; the saved key was preserved. Restore the host key before reconnecting".into(),
-        );
-      }
-      return Ok(());
+    if hub.private_token.as_deref() != previous {
+      return Err("Private device access changed. Refresh the Hub.".into());
     }
-    if hub.hosts.len() >= 64 {
-      return Err("Saved host limit reached".into());
-    }
-    hub.hosts.push(host);
-    validate_client_state(&state)?;
-    write_atomic(&path, &state)
-  }
-
-  /// Remember display metadata for an already-pinned host. The caller verifies
-  /// the directory mapping before entering this atomic local transaction.
-  pub fn remember_metadata(&self, host_id: &str, machine_address: &str, name: &str) -> Result<SavedHost, String> {
-    self.save_metadata(host_id, None, machine_address, name)
-  }
-
-  /// A successful pinned-key exchange also permits a changed address. Never
-  /// use an unverified directory entry as the key supplied to this method.
-  pub fn remember_authenticated_metadata(
-    &self,
-    host_id: &str,
-    verified_host_public_key: &str,
-    machine_address: &str,
-    name: &str,
-  ) -> Result<SavedHost, String> {
-    self.save_metadata(host_id, Some(verified_host_public_key), machine_address, name)
-  }
-
-  fn save_metadata(
-    &self,
-    host_id: &str,
-    verified_host_public_key: Option<&str>,
-    machine_address: &str,
-    name: &str,
-  ) -> Result<SavedHost, String> {
-    validate_uuid(host_id)?;
-    tokn_hub_client_core::address::parse_machine_address(machine_address)?;
-    tokn_hub_client_core::address::validate_machine_name(name)?;
-    let path = self.path();
-    let _lock = lock(&path)?;
-    let mut state = self.read()?;
-    let hub = state
-      .hubs
-      .get_mut(&self.hub)
-      .ok_or("Pair this machine before remembering its address")?;
+    let mut changed = previous != token;
     if hub
-      .hosts
-      .iter()
-      .any(|host| host.host_id != host_id && host.machine_address.as_deref() == Some(machine_address))
+      .selected_host
+      .as_ref()
+      .is_some_and(|id| !roster.is_some_and(|r| r.machines.iter().any(|m| &m.host_id == id)))
     {
-      return Err("This saved machine address belongs to a different UUID; its original identity was preserved".into());
+      hub.selected_host = None;
+      changed = true;
     }
-    let host = hub
-      .hosts
-      .iter_mut()
-      .find(|host| host.host_id == host_id)
-      .ok_or("Pair this machine before remembering its address")?;
-    if verified_host_public_key.is_some_and(|key| key != host.host_public_key) {
-      return Err("Machine key does not match its remembered identity".into());
-    }
-    if host
-      .machine_address
-      .as_deref()
-      .is_some_and(|address| address != machine_address)
-      && verified_host_public_key.is_none()
-    {
-      return Err("This host already has a different saved machine address".into());
-    }
-    host.machine_address = Some(machine_address.into());
-    host.name = Some(name.into());
-    let remembered = host.clone();
-    validate_client_state(&state)?;
-    write_atomic(&path, &state)?;
-    Ok(remembered)
-  }
-
-  /// Update only metadata returned by an authenticated channel to this pin.
-  pub fn remember_discovery_group(
-    &self,
-    host_id: &str,
-    host_public_key: &str,
-    group: Option<DiscoveryGroup>,
-  ) -> Result<SavedHost, String> {
-    if let Some(group) = &group {
-      group.validate()?;
-    }
-    let path = self.path();
-    let _lock = lock(&path)?;
-    let mut state = self.read()?;
-    let host = state
-      .hubs
-      .get_mut(&self.hub)
-      .and_then(|hub| hub.hosts.iter_mut().find(|host| host.host_id == host_id))
-      .ok_or("Pair this machine before remembering its discovery group")?;
-    if host.host_public_key != host_public_key {
-      return Err("Machine key does not match its remembered identity".into());
-    }
-    if host.discovery_group == group {
-      return Ok(host.clone());
-    }
-    host.discovery_group = group;
-    let remembered = host.clone();
-    write_atomic(&path, &state)?;
-    Ok(remembered)
-  }
-
-  /// Remove only an exact capability explicitly retired by this Hub. Read the
-  /// latest state under the lock so a concurrently refreshed group is retained.
-  pub fn retire_discovery_group(&self, group: &DiscoveryGroup) -> Result<(), String> {
-    group.validate()?;
-    let path = self.path();
-    let _lock = lock(&path)?;
-    let mut state = self.read()?;
-    let Some(hub) = state.hubs.get_mut(&self.hub) else {
-      return Ok(());
-    };
-    let mut changed = false;
-    for host in &mut hub.hosts {
-      if host.discovery_group.as_ref() == Some(group) {
-        host.discovery_group = None;
+    hub.private_token = token.map(str::to_owned);
+    if let Some(roster) = roster {
+      roster.validate()?;
+      for machine in &roster.machines {
+        if let Some(existing) = hub.hosts.iter().find(|h| h.host_id == machine.host_id) {
+          if existing.host_public_key != machine.host_public_key {
+            return Err("Host identity changed. The saved key was preserved.".into());
+          }
+          continue;
+        }
+        // The current roster provides display metadata. A reused display
+        // name never transfers trust from one machine identity to another.
+        hub.hosts.push(SavedHost {
+          host_id: machine.host_id.clone(),
+          host_public_key: machine.host_public_key.clone(),
+        });
         changed = true;
       }
     }
     if changed {
+      validate_client_state(&state)?;
       write_atomic(&path, &state)?;
     }
     Ok(())
@@ -298,26 +171,6 @@ impl ClientStore {
     )
   }
 
-  /// Forget a local pin without replacing this client's identity or revoking
-  /// its device key on the remote host.
-  pub fn forget_host(&self, host_id: &str) -> Result<(), String> {
-    let path = self.path();
-    let _lock = lock(&path)?;
-    let mut state = self.read()?;
-    let hub = state
-      .hubs
-      .get_mut(&self.hub)
-      .ok_or("No hosts have been paired with this Hub")?;
-    if !hub.hosts.iter().any(|host| host.host_id == host_id) {
-      return Err("This host has no saved identity".into());
-    }
-    hub.hosts.retain(|host| host.host_id != host_id);
-    if hub.selected_host.as_deref() == Some(host_id) {
-      hub.selected_host = None;
-    }
-    write_atomic(&path, &state)
-  }
-
   pub fn select_host(&self, host_id: &str) -> Result<(), String> {
     let path = self.path();
     let _lock = lock(&path)?;
@@ -325,9 +178,9 @@ impl ClientStore {
     let hub = state
       .hubs
       .get_mut(&self.hub)
-      .ok_or("No hosts have been paired with this Hub")?;
-    if !hub.hosts.iter().any(|host| host.host_id == host_id) {
-      return Err("Pair this host before selecting it".into());
+      .ok_or("This device has no Hub enrollment")?;
+    if hub.private_token.is_none() || !hub.hosts.iter().any(|host| host.host_id == host_id) {
+      return Err("This machine is not available on this Hub".into());
     }
     hub.selected_host = Some(host_id.into());
     write_atomic(&path, &state)
@@ -340,22 +193,17 @@ fn validate_client_state(state: &ClientHosts) -> Result<(), String> {
   }
   validate_uuid(&state.client_id)?;
   for hub in state.hubs.values() {
-    if hub.hosts.len() > 64 {
+    if let Some(token) = &hub.private_token {
+      decode_public_key(token).map_err(|_| "Invalid saved Hub device credential")?;
+    }
+    // Preserve pins for revoked machines up to the Hub registration limit.
+    if hub.hosts.len() > tokn_hub_client_core::private::MAX_MACHINE_PINS {
       return Err("Too many saved hosts".into());
     }
     let mut ids = std::collections::HashSet::new();
-    let mut addresses = std::collections::HashSet::new();
     for host in &hub.hosts {
       validate_uuid(&host.host_id)?;
-      decode_public_key(&host.host_public_key)?;
-      validate_host_metadata(host)?;
-      if host
-        .machine_address
-        .as_ref()
-        .is_some_and(|address| !addresses.insert(address))
-      {
-        return Err("Duplicate saved machine address".into());
-      }
+      decode_noise_public_key(&host.host_public_key)?;
       if !ids.insert(&host.host_id) {
         return Err("Duplicate saved host identity".into());
       }
@@ -367,19 +215,6 @@ fn validate_client_state(state: &ClientHosts) -> Result<(), String> {
     {
       return Err("Selected host has no saved identity".into());
     }
-  }
-  Ok(())
-}
-
-fn validate_host_metadata(host: &SavedHost) -> Result<(), String> {
-  if let Some(group) = &host.discovery_group {
-    group.validate()?;
-  }
-  if let Some(address) = &host.machine_address {
-    tokn_hub_client_core::address::parse_machine_address(address)?;
-  }
-  if let Some(name) = &host.name {
-    tokn_hub_client_core::address::validate_machine_name(name)?;
   }
   Ok(())
 }
@@ -418,55 +253,37 @@ mod tests {
   use tokn_hub_client_core::secure::NoiseIdentity;
 
   #[test]
-  fn client_pins_are_per_hub_and_cannot_be_silently_replaced() {
+  fn private_directory_pins_survive_omissions_and_a_late_refresh_cannot_undo_forget() {
+    use tokn_hub_client_core::private::{Machine, Roster};
     let directory = tempfile::tempdir().unwrap();
     let hub = Url::parse("https://hub.example").unwrap();
     let store = ClientStore::load_or_create(directory.path(), &hub).unwrap();
-    let mut host = SavedHost {
+    let token = NoiseIdentity::generate().unwrap().public_key();
+    let machine = Machine {
       host_id: Uuid::new_v4().to_string(),
       host_public_key: NoiseIdentity::generate().unwrap().public_key(),
-      machine_address: None,
-      name: None,
-      discovery_group: None,
+      machine_address: "private:studio".into(),
+      name: "Studio".into(),
     };
-    store.save_host(host.clone()).unwrap();
-    store.select_host(&host.host_id).unwrap();
-    let reopened = ClientStore::load_or_create(directory.path(), &hub).unwrap();
-    assert_eq!(reopened.selected_host().unwrap(), Some(host.host_id.clone()));
-    host.host_public_key = NoiseIdentity::generate().unwrap().public_key();
-    assert!(reopened.save_host(host.clone()).is_err());
-    let other = ClientStore::load_or_create(directory.path(), &Url::parse("https://other.example").unwrap()).unwrap();
-    assert!(other.hosts().unwrap().is_empty());
-    other.save_host(host).unwrap();
-    fs::remove_file(store.path()).unwrap();
-    assert!(ClientStore::load_or_create(directory.path(), &hub).is_err());
-    fs::remove_file(store.identity_file()).unwrap();
-    // A separately intact catalog also fails closed if only its key disappears.
-    let second_dir = tempfile::tempdir().unwrap();
-    let second = ClientStore::load_or_create(second_dir.path(), &hub).unwrap();
-    fs::remove_file(second.identity_file()).unwrap();
-    assert!(ClientStore::load_or_create(second_dir.path(), &hub).is_err());
-  }
-
-  #[test]
-  fn existing_client_never_generates_or_repairs_an_incomplete_bundle() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("client");
-    let hub = Url::parse("https://hub.example").unwrap();
-    assert!(ClientStore::load_existing(&root, &hub).is_err());
-    assert!(!root.exists());
-    let store = ClientStore::load_or_create(&root, &hub).unwrap();
-    let before = fs::read(store.identity_file()).unwrap();
-    let existing = ClientStore::load_existing(&root, &hub).unwrap();
-    assert!(existing.hosts().unwrap().is_empty());
-    assert_eq!(fs::read(store.identity_file()).unwrap(), before);
-    fs::remove_file(store.path()).unwrap();
-    assert!(ClientStore::load_existing(&root, &hub).is_err());
-    assert!(!store.path().exists());
-    assert_eq!(fs::read(store.identity_file()).unwrap(), before);
-    fs::remove_file(store.identity_file()).unwrap();
-    assert!(ClientStore::load_existing(&root, &hub).is_err());
-    assert!(!store.identity_file().exists());
+    let mut roster = Roster {
+      device_id: Uuid::new_v4().to_string(),
+      device_name: "Viewer".into(),
+      machines: vec![machine.clone()],
+    };
+    store.update_private(None, Some(&token), Some(&roster)).unwrap();
+    let other = ClientStore::load_or_create(directory.path(), &hub).unwrap();
+    roster.machines.clear();
+    other.update_private(Some(&token), Some(&token), Some(&roster)).unwrap();
+    roster.machines.push(Machine {
+      host_public_key: NoiseIdentity::generate().unwrap().public_key(),
+      ..machine.clone()
+    });
+    assert!(store.update_private(Some(&token), Some(&token), Some(&roster)).is_err());
+    assert_eq!(other.hosts().unwrap()[0].host_public_key, machine.host_public_key);
+    other.update_private(Some(&token), None, None).unwrap();
+    roster.machines[0] = machine;
+    assert!(store.update_private(Some(&token), Some(&token), Some(&roster)).is_err());
+    assert!(store.private_token().unwrap().is_none());
   }
 
   #[tokio::test]
@@ -512,107 +329,5 @@ mod tests {
     assert!(reopened.status(hub).await.is_err());
     assert!(!key.exists());
     assert_eq!(fs::read(&pins).unwrap(), original_pins);
-  }
-
-  #[test]
-  fn client_metadata_preserves_legacy_pins_selection_and_alias_ownership() {
-    let directory = tempfile::tempdir().unwrap();
-    let hub = Url::parse("https://hub.example").unwrap();
-    let store = ClientStore::load_or_create(directory.path(), &hub).unwrap();
-    let host: SavedHost = serde_json::from_value(serde_json::json!({
-      "host_id": Uuid::new_v4().to_string(), "host_public_key": NoiseIdentity::generate().unwrap().public_key(),
-    }))
-    .unwrap();
-    assert_eq!(host.machine_address, None);
-    assert_eq!(host.name, None);
-    assert_eq!(host.discovery_group, None);
-    store.save_host(host.clone()).unwrap();
-    store.select_host(&host.host_id).unwrap();
-    let remembered = store
-      .remember_metadata(&host.host_id, "alice:workstation", "Workstation")
-      .unwrap();
-    assert_eq!(remembered.host_public_key, host.host_public_key);
-    assert_eq!(remembered.machine_address.as_deref(), Some("alice:workstation"));
-    // The same UUID/key with no metadata is an ordinary authenticated reconnect,
-    // not an identity change and not a request to erase remembered labels.
-    store.save_host(host.clone()).unwrap();
-    let reopened = ClientStore::load_or_create(directory.path(), &hub).unwrap();
-    assert_eq!(reopened.hosts().unwrap(), vec![remembered.clone()]);
-    assert_eq!(reopened.selected_host().unwrap(), Some(host.host_id.clone()));
-    let renamed = reopened
-      .remember_metadata(&host.host_id, "alice:workstation", "Workstation display")
-      .unwrap();
-    assert_eq!(renamed.name.as_deref(), Some("Workstation display"));
-    assert!(
-      reopened
-        .remember_metadata(&host.host_id, "alice:other", "Workstation")
-        .is_err()
-    );
-    let second = SavedHost {
-      host_id: Uuid::new_v4().to_string(),
-      host_public_key: NoiseIdentity::generate().unwrap().public_key(),
-      machine_address: None,
-      name: None,
-      discovery_group: None,
-    };
-    reopened.save_host(second.clone()).unwrap();
-    assert!(
-      reopened
-        .remember_metadata(&second.host_id, "alice:workstation", "Another host")
-        .is_err()
-    );
-    assert!(
-      reopened
-        .remember_metadata(&second.host_id, "Alice:second", "Another host")
-        .is_err()
-    );
-    let other_hub =
-      ClientStore::load_or_create(directory.path(), &Url::parse("https://other.example").unwrap()).unwrap();
-    other_hub.save_host(second.clone()).unwrap();
-    other_hub
-      .remember_metadata(&second.host_id, "alice:workstation", "Other Hub")
-      .unwrap();
-    assert_eq!(reopened.hosts().unwrap()[0], renamed);
-    assert!(
-      reopened
-        .remember_authenticated_metadata(&host.host_id, &second.host_public_key, "alice:studio", "Studio")
-        .is_err()
-    );
-    let refreshed = reopened
-      .remember_authenticated_metadata(&host.host_id, &host.host_public_key, "alice:studio", "Studio")
-      .unwrap();
-    assert_eq!(refreshed.machine_address.as_deref(), Some("alice:studio"));
-    assert_eq!(refreshed.host_public_key, host.host_public_key);
-    assert_eq!(reopened.selected_host().unwrap(), Some(host.host_id));
-  }
-
-  #[test]
-  fn discovery_group_survives_reconnect_and_metadata_changes_and_rejects_invalid_storage() {
-    let directory = tempfile::tempdir().unwrap();
-    let hub = Url::parse("https://hub.example").unwrap();
-    let store = ClientStore::load_or_create(directory.path(), &hub).unwrap();
-    let host = SavedHost {
-      host_id: Uuid::new_v4().to_string(),
-      host_public_key: NoiseIdentity::generate().unwrap().public_key(),
-      machine_address: None,
-      name: None,
-      discovery_group: Some(DiscoveryGroup {
-        namespace: "personal".into(),
-        secret_digest: tokn_hub_client_core::protocol::encode(&[3; 32]),
-      }),
-    };
-    store.save_host(host.clone()).unwrap();
-    let mut reconnect = host.clone();
-    reconnect.discovery_group = None;
-    store.save_host(reconnect).unwrap();
-    let remembered = store
-      .remember_metadata(&host.host_id, "alice:laptop", "Laptop")
-      .unwrap();
-    assert_eq!(remembered.discovery_group, host.discovery_group);
-    let reopened = ClientStore::load_or_create(directory.path(), &hub).unwrap();
-    assert_eq!(reopened.hosts().unwrap(), vec![remembered]);
-    let mut invalid = host;
-    invalid.discovery_group.as_mut().unwrap().secret_digest = "short".into();
-    assert!(reopened.save_host(invalid).is_err());
   }
 }

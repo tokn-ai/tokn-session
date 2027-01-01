@@ -104,7 +104,7 @@
 }
 
 .connection-panel button:disabled,
-.relay-settings select:disabled {
+.reader-settings input:disabled {
   cursor: default;
 }
 
@@ -119,7 +119,7 @@
   transform: rotate(-90deg);
 }
 
-.relay-settings {
+.reader-settings {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -127,48 +127,7 @@
   font-size: 12px;
 }
 
-.relay-field {
-  display: grid;
-  gap: 8px;
-}
-
-.relay-field > label {
-  font-weight: 550;
-}
-
-.relay-settings input:not([type="checkbox"]),
-.relay-settings select {
-  appearance: none;
-  width: 100%;
-  min-width: 0;
-  min-height: 40px;
-  padding: 10px 12px;
-  color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  font: inherit;
-}
-
-.relay-select {
-  position: relative;
-}
-
-.relay-select select {
-  padding-right: 36px;
-  cursor: pointer;
-}
-
-.relay-select > svg {
-  position: absolute;
-  top: 50%;
-  right: 10px;
-  color: var(--text-muted);
-  transform: translateY(-50%);
-  pointer-events: none;
-}
-
-.relay-native {
+.reader-native {
   display: inline-flex;
   align-items: center;
   gap: 10px;
@@ -176,7 +135,7 @@
   cursor: pointer;
 }
 
-.relay-native input {
+.reader-native input {
   flex-shrink: 0;
   width: 16px;
   height: 16px;
@@ -184,14 +143,14 @@
   accent-color: var(--text);
 }
 
-.relay-settings p {
+.reader-settings p {
   margin: 0;
   color: var(--text-soft);
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
 
-.relay-settings [role="alert"] {
+.reader-settings [role="alert"] {
   color: var(--danger);
 }
 
@@ -270,11 +229,10 @@
 }
 
 @media (max-width: 860px) {
-  .connection-panel button:not(.icon-button), .relay-native { min-height: 40px; }
-  .relay-settings input:not([type="checkbox"]), .relay-settings select { font-size: 16px; }
+  .connection-panel button:not(.icon-button), .reader-native { min-height: 40px; }
 }
 
 @media (max-width: 380px) {
-  .connection-panel__header, .relay-settings, .remote-connection__body { padding: 16px; }
+  .connection-panel__header, .reader-settings, .remote-connection__body { padding: 16px; }
   .connection-panel__machine { margin: 16px 16px 0; flex-wrap: wrap; }
 }

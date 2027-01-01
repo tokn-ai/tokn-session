@@ -1,11 +1,9 @@
 use super::*;
 use serde::Deserialize;
-use tokn_viewer_core::{
-  service::{
-    CodexMcpServerStatusRequest, CompareSessionMcpConfigurationRequest, PrepareSessionMcpApplyRequest,
-    ReplaceSessionMcpServersRequest, SessionMcpCatalog, SetSessionMcpConfigurationRequest,
-  },
-  session_supervisor::SessionControlRequest,
+use tokn_session_service::interaction::SessionControlRequest;
+use tokn_viewer_core::service::{
+  CodexMcpServerStatusRequest, CompareSessionMcpConfigurationRequest, PrepareSessionMcpApplyRequest,
+  ReplaceSessionMcpServersRequest, SessionMcpCatalog, SetSessionMcpConfigurationRequest,
 };
 
 pub use tokn_interaction_core::{

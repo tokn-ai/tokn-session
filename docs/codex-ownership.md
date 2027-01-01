@@ -6,7 +6,16 @@ connection. The Tokn daemon owns its attachment and input receipts. Viewer,
 SDK and `tokn-session` can use that binding. Reading still goes through the
 session engine and requires access to the same local Codex history.
 
-## Connect
+## Choose a connection
+
+For ordinary CLI sessions on Unix, use **Share the Codex CLI daemon**.
+Automatic discovery uses this mode when there is no suitable saved profile.
+Codex starts or reuses its own daemon and supplies the socket path.
+
+Use **Connect to an endpoint** when you run a separate app-server at a
+specific socket. A saved profile can create and resume threads there. The
+server and Tokn need access to the same local history. Tokn verifies the
+thread ID and project folder before publishing a new session.
 
 1. Choose a private directory on the host. Set `SOCKET` to an unused absolute
    socket path inside it. Start `codex app-server --listen "unix://$SOCKET"`
@@ -24,16 +33,15 @@ Use the default `session.send(&message)` for Codex start-or-steer behavior.
 The SDK session supervisor rejects an explicit `DeliveryMode::Steer`.
 The terminal's dedicated steering command requires an active turn.
 
-The [app-server transport](https://learn.chatgpt.com/docs/app-server) is a
-WebSocket over a local socket. Tokn requires an explicit path. Its managed
-Codex profile still starts a private stdio process. Detaching from a shared
-server leaves that server running.
+Both socket modes use WebSockets over Unix sockets. Detaching leaves the
+server running. If the connection drops, Tokn automatically releases the
+CLI daemon client after confirmed cleanup. For an explicit endpoint, detach
+the old instance before reconnecting. Managed Codex profiles start a
+private stdio process.
 
 ## What the checks establish
 
-Tested on macOS with `codex-cli 0.180.0-alpha.5.1`, using the CLI daemon
-and the daemon in the native Tokn Viewer bundle. Run
-[`scripts/test-codex-owner.sh`](../scripts/test-codex-owner.sh) with a native
+Run [`scripts/test-codex-owner.sh`](../scripts/test-codex-owner.sh) with a native
 `codex` executable on PATH and `jq`. Set `TOKN_SESSION_CODEX_EXECUTABLE`
 to choose a build or `TOKN_TEST_DESKTOP` to use an absolute path to the
 packaged **Tokn** executable. Each test uses a fresh home, an empty project
@@ -41,34 +49,23 @@ and a scripted local model. These tests do not launch ChatGPT Desktop.
 
 | Scenario | Observed result |
 | --- | --- |
-| Tokn creates a thread | The CLI queues a follow-up. The original turn stays active until released. A second turn starts, SDK cancellation closes its stream and history records the interruption. CLI `exec resume` continues the same thread. |
+| Tokn creates a thread | The CLI queues a follow-up. The SDK checks that the cancellation target matches the second native turn, then interrupts it. CLI `exec resume` continues the same thread. |
 | CLI creates a thread | After restarting Tokn, a fresh attachment sees the same native thread and active turn. SDK Send steers that turn while CLI Queue creates a later turn. The Tokn terminal steers the follow-up. Each prompt appears once across the reading windows. |
-| Two private servers share a home | A refused resume can still admit one plain-text follow-up to the original writer. The writer runs it after the active turn. A queue receipt alone establishes neither active control nor completion. |
+| Two private servers share a home | The original writer runs each queued message once, both while busy and while idle. Queue admission leaves Tokn without a control binding. |
 
 The tests compare live turn IDs from an independent connection with the
 SDK's lifecycle observations. Steering can replace a model request within
 one native turn. Count turns by native ID and check completion separately.
 
-In a separate interactive check, `codex --remote` resumed a running thread
-and displayed both the partial response and the Tokn steering input.
-Escape interrupted that exact turn. Sending from the terminal then
-completed a new turn on the same thread.
+For the automatically discovered CLI daemon, run
+[`bun scripts/test-codex-daemon.ts`](../scripts/test-codex-daemon.ts).
+It also exercises a dropped control connection and a lease held by another
+Tokn client.
 
-## Stock Desktop boundary
+## Desktop scope
 
-ChatGPT Desktop 26.1218.51550 (build 48034) started a private stdio server
-in two fresh macOS profiles. One had no listener. The other already had a
-working default Unix listener verified by `codex app-server daemon version`.
-The bundled CLI rejected `codex --remote unix:// app`. The
-[Desktop launcher](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
-accepts a workspace. The documented
-[SSH workflow](https://learn.chatgpt.com/docs/remote-connections#connect-to-an-ssh-host)
-starts the remote server through SSH.
-
-This was a startup and transport check. No signed-in Desktop chat was
-submitted. Joining an app-started turn from the CLI and Tokn, and joining
-a Tokn-started turn from Desktop, remain unverified. A shared rollout, a
-deep link or the private Desktop input bridge cannot prove either direction.
-A three-client test needs a supported way to choose the same listener or to
-attach to Desktop's live owner, then compare thread and turn IDs across all
-three clients.
+`TOKN_TEST_DESKTOP` exercises the daemon in **Tokn Viewer**. A separate
+macOS startup check with ChatGPT Desktop 26.1218.51550 (build 48034)
+observed a private stdio server even with a default Unix listener running.
+That check did not submit a signed-in chat. Sharing a live turn with
+ChatGPT Desktop remains unverified.

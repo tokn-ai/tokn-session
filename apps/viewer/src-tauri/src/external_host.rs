@@ -148,40 +148,28 @@ mod macos {
     let Some(home) = root.parent().and_then(Path::parent).and_then(Path::parent) else {
       return false;
     };
-    let paths = tokn_session_storage::SessionPaths::from_home(home);
-    let tokens = [paths.legacy_hub_dir(), paths.hub_dir()].map(|state| {
-      format!(
-        "export TOKN_VIEWER_TOKEN=\"$(cat {})\"",
-        state.join("viewer.token").display()
-      )
-    });
-    // The deployed legacy command omitted --state-dir. New launchers may pin
-    // either recognized directory explicitly; all other shell/argv changes
-    // remain unrecognized so the app cannot stop an unrelated service.
-    let mut commands = vec![expected.clone()];
-    if kind == Kind::Connector {
-      for state in [paths.legacy_hub_dir(), paths.hub_dir()] {
-        commands.push(format!(
-          "{} --state-dir {} ;;",
-          expected.trim_end_matches(" ;;"),
-          state.display()
-        ));
-      }
-    }
+    let state_dir = tokn_session_storage::SessionPaths::from_home(home).hub_dir();
+    let token = format!(
+      "export TOKN_VIEWER_TOKEN=\"$(cat {})\"",
+      state_dir.join("viewer.token").display()
+    );
+    let explicit = format!(
+      "{} --state-dir {} ;;",
+      expected.trim_end_matches(" ;;"),
+      state_dir.display()
+    );
     let lines: Vec<_> = script.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     lines.len() == 8
       && lines[0] == "#!/bin/sh"
       && lines[1] == "set -eu"
-      && tokens.iter().any(|token| lines[2] == token)
+      && lines[2] == token
       && lines[3] == "case \"${1-}\" in"
       && lines[6] == "*) exit 2 ;;"
       && lines[7] == "esac"
-      && commands.iter().any(|expected| {
-        lines[match kind {
-          Kind::Api => 4,
-          Kind::Connector => 5,
-        }] == expected
-      })
+      && match kind {
+        Kind::Api => lines[4] == expected,
+        Kind::Connector => lines[5] == expected || lines[5] == explicit,
+      }
   }
   fn not_loaded(output: &std::process::Output, label: &str) -> bool {
     let error = String::from_utf8_lossy(&output.stderr);
@@ -252,7 +240,7 @@ mod macos {
   async fn services(state_dir: &Path, profile: Option<&HostProfile>) -> Result<Vec<Service>, String> {
     let home = dirs::home_dir().ok_or("Cannot resolve service directory")?;
     let paths = tokn_session_storage::SessionPaths::from_home(&home);
-    if state_dir != paths.legacy_hub_dir() && state_dir != paths.hub_dir() {
+    if state_dir != paths.hub_dir() {
       return Ok(Vec::new());
     }
     let (connector, api) = tokio::join!(
@@ -338,19 +326,18 @@ mod macos {
     use super::*;
     fn profile() -> HostProfile {
       HostProfile {
-        version: 1,
+        version: 2,
         host_id: "fixture".into(),
         hub_url: "https://hub.example/".into(),
         name: "Studio Mac".into(),
         viewer_url: "http://127.0.0.1:5558/".into(),
         allow_control: true,
         insecure_loopback: false,
-        passkey_origin: None,
         ice_servers: Vec::new(),
       }
     }
     fn launcher() -> String {
-      "#!/bin/sh\nset -eu\nexport TOKN_VIEWER_TOKEN=\"$(cat /test/.tokn/hub/viewer.token)\"\ncase \"${1-}\" in\napi) exec /test/.local/share/tokn-host/current/tokn-viewer-api --bind 127.0.0.1:5558 --api-only ;;\nhub) exec /test/.local/share/tokn-host/current/tokn-session-hub connect --hub https://hub.example --name \"Studio Mac\" --viewer-url http://127.0.0.1:5558 --allow-control ;;\n*) exit 2 ;;\nesac\n".into()
+      "#!/bin/sh\nset -eu\nexport TOKN_VIEWER_TOKEN=\"$(cat /test/.tokn/sessions/hub/viewer.token)\"\ncase \"${1-}\" in\napi) exec /test/.local/share/tokn-host/current/tokn-viewer-api --bind 127.0.0.1:5558 --api-only ;;\nhub) exec /test/.local/share/tokn-host/current/tokn-session-hub connect --hub https://hub.example --name \"Studio Mac\" --viewer-url http://127.0.0.1:5558 --allow-control ;;\n*) exit 2 ;;\nesac\n".into()
     }
     #[test]
     fn both_launchers_require_exact_commands_and_reject_extra_shell_instructions() {
@@ -412,26 +399,30 @@ mod macos {
       }
     }
     #[test]
-    fn recognized_storage_paths_support_both_launcher_generations() {
+    fn launcher_requires_the_current_state_directory() {
       let root = Path::new("/test/.local/share/tokn-host");
-      for token in ["/test/.tokn/hub", "/test/.tokn/sessions/hub"] {
-        let original = launcher().replace("/test/.tokn/hub/viewer.token", &format!("{token}/viewer.token"));
-        for state in [None, Some("/test/.tokn/hub"), Some("/test/.tokn/sessions/hub")] {
-          let script = match state {
-            Some(state) => original.replace("--allow-control ;;", &format!("--allow-control --state-dir {state} ;;")),
-            None => original.clone(),
-          };
-          for kind in [Kind::Api, Kind::Connector] {
-            assert!(matches_launcher(&script, root, kind, Some(&profile())));
-          }
-        }
-      }
-      assert!(!matches_launcher(
-        &launcher().replace("/test/.tokn/hub/viewer.token", "/other/viewer.token"),
+      let explicit =
+        |state: &str| launcher().replace("--allow-control ;;", &format!("--allow-control --state-dir {state} ;;"));
+      assert!(matches_launcher(
+        &explicit("/test/.tokn/sessions/hub"),
         root,
-        Kind::Api,
-        None
+        Kind::Connector,
+        Some(&profile())
       ));
+      assert!(!matches_launcher(
+        &explicit("/test/.tokn/hub"),
+        root,
+        Kind::Connector,
+        Some(&profile())
+      ));
+      for kind in [Kind::Api, Kind::Connector] {
+        assert!(!matches_launcher(
+          &launcher().replace("/test/.tokn/sessions/hub/viewer.token", "/test/.tokn/hub/viewer.token"),
+          root,
+          kind,
+          Some(&profile())
+        ));
+      }
     }
     fn service(kind: Kind) -> Service {
       Service {

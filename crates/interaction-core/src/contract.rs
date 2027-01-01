@@ -88,6 +88,14 @@ pub struct Capabilities {
   /// server in an exact bound session.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub named_mcp_server_status: bool,
+  /// An explicitly activated local thread can supply history over this connection.
+  /// Independent of who launched the server. This grants no configuration rights.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub native_session_history: bool,
+  /// A running state's revision is the native execution ID. A client must
+  /// observe that ID before offering a turn-specific interrupt.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub turn_scoped_cancel: bool,
   /// The runtime negotiated support for image prompt content independently of
   /// a model catalog. This does not assert a particular model's vision support.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -371,7 +379,12 @@ pub enum Command {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_id: Option<String>,
   },
-  CancelTurn,
+  /// Interrupt this observed execution. Providers without execution IDs
+  /// accept only an instance-scoped cancellation.
+  CancelTurn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_id: Option<String>,
+  },
 }
 impl Command {
   pub fn operation(&self) -> Operation {
@@ -400,7 +413,7 @@ impl Command {
       Self::ReplaceMcpServers { .. } => Operation::ReplaceMcpServers,
       Self::ListSubagents => Operation::ListSubagents,
       Self::CancelSubagent { .. } => Operation::CancelSubagent,
-      Self::CancelTurn => Operation::CancelTurn,
+      Self::CancelTurn { .. } => Operation::CancelTurn,
     }
   }
   pub fn is_mutation(&self) -> bool {
@@ -412,7 +425,7 @@ impl Command {
         | Self::RespondChild { .. }
         | Self::ReplaceMcpServers { .. }
         | Self::CancelSubagent { .. }
-        | Self::CancelTurn
+        | Self::CancelTurn { .. }
     )
   }
 }

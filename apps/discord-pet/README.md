@@ -1,14 +1,14 @@
 # Discord Pet
 
-`@tokn/discord-pet` is a Bun application that mirrors local root Codex and Pi
-conversations into Discord. It consumes the normalized JSONL emitted by
-`tokn-session-relay`, creates one public thread per root session, and publishes
-only user messages and final assistant messages.
+`@tokn/discord-pet` uses the [pet SDK client](../pet/README.md#session-access)
+to mirror new messages from root sessions on the local Tokn daemon. It
+creates one public thread per daemon session key. Only visible, finished user
+messages and final assistant replies are published. Startup and reconnect
+establish a baseline without reposting old conversations.
 
-JSONL uses the [Relay record format](../../docs/relay.md), with an `events`
-array and optional sibling `native`. The shared reader dispatches each batch
-in order, preserves session context, and ignores native-only records. Legacy
-single-`event` wire envelopes are no longer accepted.
+By default this standalone worker sees all providers on the machine. To
+limit publishing to particular repositories or providers, use the
+[supervisor's routing rules](../pet/README.md#configuration).
 
 Commentary, reasoning, tool activity, and child sessions are not published.
 The app uses Discord's REST API, so it requires no privileged gateway intents.
@@ -70,24 +70,12 @@ The bot needs these permissions in the target text channel:
 bun run start
 ```
 
-The app runs an incremental workspace Relay build, then spawns:
+The default launch builds the Rust client and CLI with Cargo and joins the
+local daemon in read-only mode. To use prebuilt executables or a custom file,
+supply their paths.
 
 ```sh
-tokn-session-relay stdout --format json
-```
-
-To consume an existing JSONL pipeline:
-
-```sh
-cargo run -q -p tokn-session-relay -- stdout --format json \
-  | bun run start -- --stdin
-```
-
-Other useful overrides:
-
-```sh
-bun run start -- --relay-bin /path/to/tokn-session-relay
-bun run start -- --codex-dir /path/to/codex --pi-dir /path/to/pi
+bun run start -- --client-bin /path/to/tokn-pet-client --session-bin /path/to/tokn-session
 bun run start -- --config /path/to/discord.yaml
 ```
 

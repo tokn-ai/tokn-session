@@ -5,15 +5,17 @@ connections, session bindings, pending interactions, and Viewer events. Both
 the CLI and native Desktop executable include it. Each can start a headless
 instance by relaunching its own executable with the `daemon` argument. An
 existing daemon can serve clients launched from either installation. On Unix
-it also publishes a dedicated SSH viewer endpoint for the same supervisor.
+it also publishes a dedicated Viewer endpoint for SSH and Windows WSL clients.
 
 ```sh
 tokn-session runtime list
+tokn-session daemon start
 tokn-session daemon
 tokn-session daemon stop
 ```
 
-`runtime list` connects to the daemon and starts it on demand. To supervise
+`daemon start` starts or reuses the background daemon and returns once it
+is ready. `runtime list` also starts it on demand. To supervise
 the host yourself, run `tokn-session daemon` in the foreground before
 connecting clients. A single per-user lock fences competing hosts. Background
 launches start a separate Unix session or a detached Windows process with

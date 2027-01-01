@@ -41,11 +41,6 @@ async fn serve(socket: TcpStream, identity: &NoiseIdentity, counts: &Counts) {
         last_id = stream_id;
         paths.insert(stream_id, path);
       }
-      InnerMessage::DiscoveryRequest {} => {
-        assert!(stream_id > last_id);
-        last_id = stream_id;
-        reply.push(InnerMessage::DiscoveryResponse { group: None });
-      }
       InnerMessage::DirectConfigRequest {} => {
         assert!(stream_id > last_id);
         last_id = stream_id;
@@ -110,7 +105,6 @@ async fn fixture() -> (Arc<Connection>, Arc<Counts>, tokio::task::JoinHandle<()>
       endpoint: endpoint.to_string(),
       host_id: "machine".into(),
       host_public_key: identity.public_key(),
-      discovery_group: None,
       transport: TransportState::default(),
     },
     endpoint,
@@ -140,14 +134,12 @@ async fn fixture() -> (Arc<Connection>, Arc<Counts>, tokio::task::JoinHandle<()>
 #[tokio::test]
 async fn concurrent_first_use_and_paused_events_share_the_health_handshake() {
   let (connection, counts, server) = fixture().await;
-  let (health, events, discovery) = tokio::try_join!(
+  let (health, events) = tokio::try_join!(
     connection.request("health", json!({})),
     connection.exchange("POST", "/api/v1/events", b"{}"),
-    connection.discovery(),
   )
   .unwrap();
   assert_eq!(health["path"], "/api/v1/health");
-  assert!(discovery.is_none());
   // The host fills the event stream's receive window while the consumer
   // leaves it paused. Independent commands on the same channel still finish.
   let (sessions, status) = tokio::try_join!(

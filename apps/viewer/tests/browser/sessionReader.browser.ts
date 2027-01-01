@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 import { expect, type Page } from "@playwright/test";
 import { promptEnd, replyEnd, test, title } from "./sessionFixture";
 
@@ -5,6 +6,42 @@ async function openSession(page: Page, url: string) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByRole("main", { name: "Session workspace" }).getByRole("button", { name: new RegExp(title) }).click();
 }
+
+test("reads Codex history without connecting to the configured app-server", async ({ page, viewer }, info) => {
+  let connections = 0;
+  const endpoint = createServer(socket => { connections++; socket.destroy(); });
+  await new Promise<void>((resolve, reject) => {
+    endpoint.once("error", reject);
+    endpoint.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = endpoint.address();
+    if (!address || typeof address === "string") throw new Error("Missing loopback test endpoint");
+    const url = new URL(viewer.url);
+    const token = new URLSearchParams(url.hash.slice(1)).get("token");
+    const headers = { Authorization: `Bearer ${token}` };
+    const saved = await page.request.post(new URL("/api/v1/save_rpc_runtime_profile", url).href, {
+      headers, data: { request: { expected_revision: 0, profile: {
+        name: "Local app-server", provider: "codex", mode: "attached", is_default: true,
+        endpoint: `ws://127.0.0.1:${address.port}`,
+      } } },
+    });
+    expect(saved.ok()).toBe(true);
+    await openSession(page, viewer.url);
+    const composer = page.getByRole("form", { name: "Send a message to this session" });
+    await expect(composer.getByText("History", { exact: true })).toBeVisible();
+    await expect(composer.getByRole("textbox", { name: "Message this session" })).toBeEnabled();
+    await expect(composer.getByRole("combobox", { name: "Codex connection" })).toHaveCount(0);
+    await expect(composer.getByRole("button", { name: "Stop" })).toHaveCount(0);
+    await expect(composer).not.toContainText(/RPC|Codex Desktop/);
+    await page.screenshot({ path: info.outputPath("codex-history.png"), animations: "disabled" });
+    const inventory = await page.request.post(new URL("/api/v1/list_rpc_runtimes", url).href, { headers, data: {} });
+    expect(await inventory.json()).toMatchObject({ runtimes: [] });
+    expect(connections).toBe(0);
+  } finally {
+    endpoint.close();
+  }
+});
 
 test("reads a clipped transcript and retries an interrupted detail request", async ({ page, viewer }) => {
   const errors: Error[] = [];

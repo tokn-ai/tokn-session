@@ -2,7 +2,10 @@
 //! time. Old snapshots keep the exact observations and item identities they
 //! saw, including while a provider is rewriting its current message.
 mod activity;
+mod history;
 mod items;
+pub mod output;
+pub use history::HistoryIndex;
 mod questions;
 mod source;
 mod turns;

@@ -1,5 +1,5 @@
 use super::*;
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 use tokn_session_core::{AgentCommunication, CompactionEvent, CompactionState};
 
 fn bookkeeping(event: &AgentEvent) -> bool {

@@ -17,7 +17,7 @@ const question = event("question", { type: "message", provider: "qoder", role: "
 const answer = event("answer", { type: "message", provider: "qoder", role: "assistant", is_bookkeeping: false,
   summary: "The parser handles all inputs." });
 const status: SessionControlStatus = {
-  session_key: session.session_key, provider: "qoder", transport: "rpc", can_select: false, can_cancel: true,
+  session_key: session.session_key, provider: "qoder", read_only: false, connected: true, cancel_target: { type: "bound", runtime_id: "runtime", instance_id: "instance" },
   available: true, message: "", runtime_id: "runtime", instance_id: "instance", is_running: true,
   live_output: { prompt_id: "prompt", truncated: false, parts: [{ kind: "text", text: "Checking the parser fixtures." }] },
 };

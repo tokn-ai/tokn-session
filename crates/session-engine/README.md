@@ -11,6 +11,18 @@ no network, storage, provider adapter or UI dependencies.
 | Navigation | `turns()` locates visible prompts and final replies. |
 | Sidebar | `activity()` reports running state, latest reply, unread counters and pending questions. Background indexing can fold `Activity` without retaining history. |
 
+## Interaction data
+
+The engine understands what a provider observed. A recorded question can
+remain visible after its callback closes. A turn started by another client
+can change activity without a Tokn input request. `output::LiveOutput` folds
+bounded transient deltas separately from durable history. Admitting commands,
+selecting live callbacks and managing processes belong outside the engine.
+
+`HistoryIndex` tracks prompt positions, model observations and dependencies
+such as a late result referring to a tool on an earlier page. The service
+chooses a bounded range and asks the source to read it.
+
 ## Commit a source batch
 
 Normalize provider records to `NormalizedRecord`. Start a transaction on the
@@ -53,8 +65,8 @@ An append folds only new observations. An edit to the last record can replay
 from one checkpoint every 128 observations. Earlier edits can require a full
 fold. A native-only edit invalidates the affected inspectors without replaying
 conversation content. A changed record ID, shape or dependency requires a new
-source image. The source owns that decision and never patches a different
-session into this state.
+source image. The service verifies the source identity and publishes a
+new generation when reconciliation requires a fresh baseline.
 
 `changes_from` accepts only a direct predecessor. `replay_start` returns a
 closed turn boundary that precedes the earliest affected item. A late tool
@@ -67,6 +79,6 @@ reply when its identity, phase, delivery and timestamp stay unchanged. A clock
 change can also affect the preceding work group and needs a wider replay.
 
 See [the reading service](../session-service/README.md),
-[source delivery](../../docs/relay.md#local-snapshotfollow-service),
+[source delivery](../../docs/session-snapshots.md),
 [Viewer subscriptions](../../docs/viewer-session-updates.md) and
 [component benchmarks](../../docs/viewer-performance.md).

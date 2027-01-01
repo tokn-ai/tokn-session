@@ -1,20 +1,16 @@
 use super::ViewerClient;
 use crate::{Error, InputReceipt};
 
+pub use tokn_session_service::interaction::{
+  CancelSessionTurnRequest, QuestionTarget, RespondSessionInteractionRequest, SessionControlRequest,
+  SessionControlStatus, SessionInputStatus, SessionInputStatusRequest, SessionInteraction, SessionInteractions,
+  SessionInteractionsRequest, SessionQuestionAnswer, SessionQuestionStatus, SessionQuestionStatusRequest,
+  SubmitSessionQuestionAnswersRequest, TurnTarget,
+};
 pub use tokn_viewer_core::{
   images::{ImageTarget, ReleaseImageUploadRequest, UploadImageChunkRequest, UploadImageChunkResponse},
-  interactions::{
-    RespondSessionInteractionRequest, SessionInteraction, SessionInteractions, SessionInteractionsRequest,
-  },
-  model::{
-    SessionInputStatus, SessionInputStatusRequest, SessionQuestionAnswer, SessionQuestionStatus,
-    SessionQuestionStatusRequest, SubmitSessionQuestionAnswersRequest,
-  },
   models::{
     ListSessionModelsRequest, ListSessionModelsResponse, ModelInputMode, SessionModelStatus, SessionModelStatusRequest,
-  },
-  session_supervisor::{
-    CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SessionTransport, SetSessionControlRequest,
   },
   workspace::{
     CreateProjectSessionRequest, ListSessionCreationModelsRequest, ManagedSessionDialog, ManagedSessionDialogResponse,
@@ -69,11 +65,6 @@ impl ViewerClient<'_> {
   /// Read the current control status, including available live output.
   pub async fn get_session_control(&self, request: SessionControlRequest) -> Result<SessionControlStatus, Error> {
     self.client.request("get_session_control", request).await
-  }
-
-  /// Set the control transport on this session.
-  pub async fn set_session_control(&self, request: SetSessionControlRequest) -> Result<SessionControlStatus, Error> {
-    self.client.request("set_session_control", request).await
   }
 
   /// Request cancellation of the session's current turn.

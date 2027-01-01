@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { getLocalHostStatus, listenForLocalHostStatus, startLocalHost, stopLocalHost, stopExternalLocalHost, removeExternalLocalHost, renameLocalHost } from "../lib/tauri";
+import { getLocalHostStatus, listenForLocalHostStatus, startLocalHost, stopLocalHost, stopExternalLocalHost, removeExternalLocalHost } from "../lib/tauri";
 import { isHosting, LocalHostContext } from "../lib/localHost";
 import type { LocalHostStatus, StartLocalHostRequest } from "../lib/types";
 import { HostDialog } from "./HostSetup";
@@ -103,6 +103,7 @@ export function LocalHostProvider({ children }: { children: ReactNode }) {
     await perform(() => startLocalHost({
       hub_url: settings.hub_url.trim(), name: settings.name.trim(), allow_control: settings.allow_control,
       ...(machine_name ? { machine_name } : {}),
+      ...(request?.enrollment_code?.trim() ? { enrollment_code: request.enrollment_code.trim() } : {}),
     }), { clear_external_conflict: true });
   }
   async function cancel() {
@@ -111,16 +112,12 @@ export function LocalHostProvider({ children }: { children: ReactNode }) {
     try { await perform(stopLocalHost, { supersede: true }); }
     finally { canceling.current = false; }
   }
-  async function rename(machine_name: string): Promise<boolean> {
-    if (!status?.machine_address || ["external", "background", "unavailable"].includes(status.phase)) return false;
-    return perform(() => renameLocalHost({ machine_name: machine_name.trim() }));
-  }
   async function manageExternal(remove: boolean) {
     if (pending.current || !status || isHosting(status)
       || !(remove ? status.external_remove_supported : status.external_stop_supported)) return;
     await perform(remove ? removeExternalLocalHost : stopExternalLocalHost);
   }
-  return <LocalHostContext value={{ status, busy, error, is_open, change, cancel, rename, stop_external: () => manageExternal(false), remove_external: () => manageExternal(true),
+  return <LocalHostContext value={{ status, busy, error, is_open, change, cancel, stop_external: () => manageExternal(false), remove_external: () => manageExternal(true),
     return_focus: return_focus.current, open, close: () => setOpen(false), retry: () => setAttempt((value) => value + 1) }}>
     {children}
     {is_open && <HostDialog />}

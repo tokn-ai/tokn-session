@@ -1,6 +1,10 @@
 //! One real app-server owns the socket. Codex CLI, the daemon, and the
 //! independent live-turn probe each open their own connection.
-use super::{MODEL, fixture_host, launch, model_config, model_tools, wait_for_codex_key};
+use super::{
+  MODEL, fixture_host, launch,
+  managed_history::{contains, wait_for, wait_for_key},
+  model_config, model_tools,
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, env, fs, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -12,8 +16,8 @@ use tokn_codex_adapter::{CodexAdapter, EndpointOptions};
 use tokn_interaction_core::{InteractionAdapter, Ownership};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, InputDeliveryStatus, Message, Provider, RuntimeMode, RuntimeProfileInput, Session, SessionFeed, SessionView,
-  UpdateLevel, Uuid,
+  Client, InputDeliveryStatus, Message, Provider, RuntimeMode, RuntimeProfileInput, Session, TurnTarget, UpdateLevel,
+  Uuid,
 };
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -120,7 +124,8 @@ impl Fixture {
     assert_eq!(active.working_directory(), Some(self.project.as_path()));
     let turn = active.turn_id().to_owned();
     probe.close().await?;
-    wait_view(session, UpdateLevel::All, |view| {
+    let mut feed = session.follow(UpdateLevel::All).await?;
+    wait_for(&mut feed, |view| {
       view.observations().any(|row| {
         row.event["type"] == "lifecycle"
           && row.event["phase"] == "started"
@@ -128,9 +133,8 @@ impl Fixture {
           && row.event["turn_id"] == turn
       })
     })
-    .await?
-    .close()
     .await?;
+    feed.close().await?;
     Ok(turn)
   }
 
@@ -158,30 +162,11 @@ impl Fixture {
   }
 }
 
-async fn wait_view(
-  session: &Session,
-  level: UpdateLevel,
-  ready: impl Fn(&SessionView) -> bool,
-) -> TestResult<SessionFeed> {
-  let mut feed = session.follow(level).await?;
-  timeout(WAIT, async {
-    while !ready(feed.view()) {
-      assert!(feed.next().await?.is_some());
-    }
-    Ok::<_, tokn_session_sdk::Error>(())
-  })
-  .await
-  .map_err(|_| "The expected history was not published")??;
-  Ok(feed)
-}
-
 // A fresh tail can start after the first prompt even in these short threads.
 // Check each logical message once across overlapping reading windows.
 async fn assert_history(session: &Session, reply: &str, inputs: &[&str]) -> TestResult {
-  let mut feed = wait_view(session, UpdateLevel::Messages, |view| {
-    view.timeline().any(|row| row.summary.contains(reply))
-  })
-  .await?;
+  let mut feed = session.follow(UpdateLevel::Messages).await?;
+  wait_for(&mut feed, |view| contains(view, reply)).await?;
   let mut rows = BTreeMap::new();
   loop {
     for row in feed.view().timeline() {
@@ -214,7 +199,7 @@ async fn cli_queues_and_rejoins_a_daemon_created_thread() -> TestResult {
     .await?
     .and_then(|s| s.session_id)
     .ok_or("Missing native thread")?;
-  let session = client.session_by_key(wait_for_codex_key(&client, &id).await?);
+  let session = client.session_by_key(wait_for_key(&client, &id).await?);
   let turn = fixture.active(&session, &id).await?;
   let queued = timeout(
     WAIT,
@@ -232,16 +217,25 @@ async fn cli_queues_and_rejoins_a_daemon_created_thread() -> TestResult {
   let next = fixture.active(&session, &id).await?;
   assert_ne!(turn, next);
   assert!(cancelled.stream_is_open());
-  let receipt = session.cancel_turn(Uuid::new_v4()).await?;
+  let observed = session.control_status().await?;
+  let Some(TurnTarget::Bound {
+    execution_id: Some(turn_id),
+    ..
+  }) = &observed.cancel_target
+  else {
+    return Err("Missing native cancellation target for the queued turn".into());
+  };
+  assert_eq!(turn_id, &next);
+  let receipt = session.cancel_turn(Uuid::new_v4(), &observed).await?;
   assert_eq!(receipt.status, InputDeliveryStatus::Accepted, "{receipt:?}");
-  wait_view(&session, UpdateLevel::All, |view| {
+  let mut feed = session.follow(UpdateLevel::All).await?;
+  wait_for(&mut feed, |view| {
     view.observations().any(|row| {
       row.event["type"] == "lifecycle" && row.event["turn_id"] == next && row.event["outcome"] == "interrupted"
     })
   })
-  .await?
-  .close()
   .await?;
+  feed.close().await?;
   timeout(WAIT, async {
     while cancelled.stream_is_open() {
       sleep(Duration::from_millis(25)).await;
@@ -288,7 +282,7 @@ async fn daemon_rejoins_and_steers_a_cli_created_thread() -> TestResult {
   let id = timeout(WAIT, thread_id(cli.stdout.as_mut().ok_or("Missing CLI stdout")?)).await??;
   model_tools(&fixture.model, 1, FIRST).await?;
   let (client, _) = fixture.connect().await?;
-  let key = wait_for_codex_key(&client, &id).await?;
+  let key = wait_for_key(&client, &id).await?;
   let session = client.session_by_key(&key);
   let turn = fixture.active(&session, &id).await?;
   let attached = session.attach().await?;

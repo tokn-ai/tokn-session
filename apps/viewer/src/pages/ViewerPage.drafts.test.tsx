@@ -20,7 +20,7 @@ vi.mock("../components/SessionDrawer", () => ({ SessionDrawer: ({ children }: { 
 vi.mock("../components/Inspector", () => ({ Inspector: () => null }));
 vi.mock("../components/StatusBar", () => ({ StatusBar: () => null }));
 vi.mock("../components/SettingsDialog", () => ({ SettingsDialog: () => null }));
-vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null }));
+vi.mock("../components/ReaderConnection", () => ({ ReaderConnection: () => null }));
 vi.mock("../components/Conversation", () => ({ Conversation: ({ session }: { session: SessionSummary | null }) =>
   <main aria-label="Saved conversation">{session?.title ?? "Choose a session"}</main> }));
 vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_session, on_draft_select, on_session_select }: {
@@ -144,8 +144,7 @@ describe("draft selection in the viewer", () => {
     const native = { ...created, provider: "qoder" as const, session_key: "qoder:created" };
     let response_sent = false;
     vi.mocked(invoke).mockImplementation(async (command, payload) => {
-      if (command === "get_session_control") return { session_key: native.session_key, provider: "qoder", transport: "rpc",
-        can_select: false, can_cancel: true, available: true, is_running: true, message: "", runtime_id: "runtime", instance_id: "instance",
+      if (command === "get_session_control") return { session_key: native.session_key, provider: "qoder", read_only: false, connected: true, cancel_target: { type: "bound", runtime_id: "runtime", instance_id: "instance" }, available: true, is_running: true, message: "", runtime_id: "runtime", instance_id: "instance",
         live_output: { prompt_id: "managed-window", truncated: false, parts: [{ kind: "text", text: "Checking the fixture" }] } };
       if (command === "list_session_interactions") return { session_key: native.session_key, runtime_id: "runtime", instance_id: "instance", interactions: [{
         interaction_id: "native-permission", kind: "permission", title: "Read fixture?", details: "cat fixture.txt", questions: [],

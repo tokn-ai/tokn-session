@@ -9,6 +9,10 @@ Read-only discovery and normalization of persisted Codex rollout JSONL and
 Zstandard-compressed `.jsonl.zst` files into
 `tokn_session_core::AgentEvent`.
 
+`normalize::rpc::Transcript` accepts Codex app-server turn pages and ordered
+notifications from an existing owner. It keeps native turn and item IDs
+so a completed item and its turn summary produce one logical answer.
+
 ```toml
 [dependencies]
 tokn-session-codex = "0.1.1"

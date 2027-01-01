@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tokn_session_client::Source;
+use tokn_session_core::Provider as Source;
 
 use crate::session_control::{ControlKind, ControlOptions};
 
@@ -11,9 +11,8 @@ pub struct Cli {
 
 #[derive(Debug)]
 pub enum Command {
-  Daemon {
-    stop: bool,
-  },
+  Daemon(DaemonCommand),
+  HubQr(Vec<String>),
   Runtime(crate::runtime::RuntimeCommand),
   Tools(crate::tools::ToolCommand),
   Help,
@@ -58,6 +57,13 @@ pub enum Command {
   },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DaemonCommand {
+  Serve,
+  Start,
+  Stop,
+}
+
 #[derive(Debug)]
 pub enum AppendTarget {
   Continue,
@@ -83,15 +89,24 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
   let options = match command.as_str() {
     "--help" | "-h" | "help" => return Ok(Cli { command: Command::Help }),
     "daemon" => {
-      let stop = match args {
-        [] => false,
-        [action] if action == "stop" => true,
+      let daemon = match args {
+        [] => DaemonCommand::Serve,
+        [action] if action == "start" => DaemonCommand::Start,
+        [action] if action == "stop" => DaemonCommand::Stop,
         [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => return Ok(Cli { command: Command::Help }),
-        _ => return Err("usage: tokn-session daemon [stop]".into()),
+        _ => return Err("usage: tokn-session daemon [start|stop]".into()),
       };
       return Ok(Cli {
-        command: Command::Daemon { stop },
+        command: Command::Daemon(daemon),
       });
+    }
+    "hub" => {
+      let command = match args {
+        [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => Command::Help,
+        [action, options @ ..] if action == "qr" => Command::HubQr(options.to_vec()),
+        _ => return Err("usage: tokn-session hub qr [--hub <url> | --state-dir <directory>]".into()),
+      };
+      return Ok(Cli { command });
     }
     "runtime" => {
       return Ok(Cli {
@@ -394,7 +409,8 @@ pub fn help() -> String {
   tokn-session show [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--format pretty|jsonl] [--scope self|tree] [--session-dir <dir>] <session-id-or-path>
   tokn-session tools list [--json]
   tokn-session tools install|update|remove <tool>
-  tokn-session daemon [stop]
+  tokn-session daemon [start|stop]
+  tokn-session hub qr [--hub <url> | --state-dir <directory>]
   tokn-session runtime list [--json]
   tokn-session runtime status <instance-id>
   tokn-session runtime start|connect <profile-id-or-name>
@@ -411,6 +427,27 @@ pub fn help() -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn hub_only_forwards_qr_and_preserves_each_argument() {
+    let parsed = parse(vec!["hub".into(), "qr".into(), "--state-dir".into(), "my hub".into()]).unwrap();
+    assert!(matches!(parsed.command, Command::HubQr(options) if options == ["--state-dir", "my hub"]));
+    assert!(parse(vec!["hub".into(), "host-code".into()]).is_err());
+  }
+
+  #[test]
+  fn daemon_supports_foreground_and_idempotent_background_start() {
+    for (argument, expected) in [
+      (None, DaemonCommand::Serve),
+      (Some("start"), DaemonCommand::Start),
+      (Some("stop"), DaemonCommand::Stop),
+    ] {
+      let mut args = vec!["daemon".to_string()];
+      args.extend(argument.map(str::to_owned));
+      assert!(matches!(parse(args).unwrap().command, Command::Daemon(action) if action == expected));
+    }
+    assert!(parse(vec!["daemon".into(), "start".into(), "extra".into()]).is_err());
+  }
 
   #[test]
   fn show_defaults_to_self_scope() {

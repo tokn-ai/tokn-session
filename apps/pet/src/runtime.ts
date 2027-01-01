@@ -1,8 +1,9 @@
-import type { RelayEvent } from "@tokn/discord-pet/protocol";
+import type { PetEvent } from "@tokn/pet-client/protocol";
 
 export interface PetWorker {
   start(): Promise<void>;
-  handle(event: RelayEvent): Promise<void>;
+  connectionChanged?(connected: boolean): void;
+  handle(event: PetEvent): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -35,7 +36,11 @@ export class WorkerRuntime {
     this.#accepting = true;
   }
 
-  async enqueue(event: RelayEvent): Promise<void> {
+  connectionChanged(connected: boolean): void {
+    this.#worker.connectionChanged?.(connected);
+  }
+
+  async enqueue(event: PetEvent): Promise<void> {
     while (this.#accepting && this.#pending >= this.#capacity) {
       await new Promise<void>((resolvePromise) => {
         this.#spaceWaiters.push(resolvePromise);

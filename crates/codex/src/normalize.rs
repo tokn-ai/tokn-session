@@ -11,6 +11,7 @@ mod item_lifecycle;
 mod questions;
 mod response_metadata;
 mod retention;
+pub mod rpc;
 mod turn_lifecycle;
 
 use sha2::{Digest, Sha256};

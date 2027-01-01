@@ -1,14 +1,22 @@
 //! A live tail and independent, generation-checked historical windows.
 //! Local and socket readers use the same offsets and commit boundaries.
 use crate::cursor::{history_cursor_at, history_seek, parse_history_cursor};
+use crate::protocol::WindowSeek;
+use crate::reader::SessionReader;
 use crate::subscription::{Connection, SessionSubscription};
-use std::sync::Arc;
+pub use crate::{
+  reader::viewport::{Seek, Viewport},
+  window::{Inspection, SessionWindow, encoded_size, metadata_needs_body},
+};
+use std::sync::{Arc, Mutex, Weak};
 use tokn_session_core::Provider;
-use tokn_session_source::{WindowSeek, identity::SessionLocator};
-pub use tokn_session_source::{reader::viewport::Viewport, window::SessionWindow};
+use tokn_session_source::identity::SessionLocator;
 
 #[derive(Clone, Debug, Default)]
 pub struct WindowInfo {
+  // Only a live subscription can seek. A retained display pins its immutable
+  // pages for inspection without a reference to the mutable follower.
+  reader: Option<Weak<Mutex<SessionReader>>>,
   pub revision: String,
   pub event_offset: usize,
   pub has_earlier: bool,
@@ -28,6 +36,7 @@ impl SessionSubscription {
     let (snapshot, source) = self.next_display().await?;
     Ok(CommittedWindow {
       info: WindowInfo {
+        reader: source.as_ref().map(|s| s.reader.clone()),
         generation: snapshot.generation,
         revision: snapshot.revision,
         event_offset: snapshot.event_offset,
@@ -40,12 +49,24 @@ impl SessionSubscription {
 }
 
 impl WindowInfo {
+  pub fn is_local(&self) -> bool {
+    self.reader.is_some()
+  }
+
+  pub fn for_viewport(&self, view: &Viewport) -> Self {
+    Self {
+      event_offset: view.start,
+      has_earlier: view.has_earlier,
+      ..self.clone()
+    }
+  }
+
   /// Blocking journal read. The caller already owns the tail's source image.
   pub fn viewport(&self, tail: &SessionWindow, seek: WindowSeek) -> Result<Viewport, String> {
-    let source = tail.source.as_ref().ok_or("Missing local session journal")?;
-    let reader = source
+    let reader = self
       .reader
-      .upgrade()
+      .as_ref()
+      .and_then(Weak::upgrade)
       .ok_or("Session reader unavailable. Refresh before paging")?;
     reader
       .lock()
@@ -64,7 +85,7 @@ impl WindowInfo {
     let (snapshot, anchor, next) =
       SessionSubscription::read_window(connection, key, self.generation.clone(), seek).await?;
     if snapshot.loaded.reference.id != locator.session_id || snapshot.loaded.reference.path != locator.source_path {
-      return Err("Relay page does not belong to this session".into());
+      return Err("Snapshot page does not belong to this session".into());
     }
     Ok(Viewport {
       display: Arc::new(SessionWindow::new(snapshot.loaded, None)),

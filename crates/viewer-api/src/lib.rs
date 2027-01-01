@@ -23,9 +23,10 @@ use tower_http::{
 };
 
 mod local;
+mod private_host;
 pub mod runtime_control;
 mod shared;
-pub mod ssh_host;
+pub use private_host::PrivateViewerHost;
 
 /// Serve a supervisor's loopback listener, giving open requests a bounded
 /// drain before releasing the native processes and publication leases.
@@ -64,7 +65,7 @@ struct ApiState {
 pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 /// Version of the SDK contract served by the Viewer API.
-pub const SDK_PROTOCOL_VERSION: u32 = 39;
+pub const SDK_PROTOCOL_VERSION: u32 = 42;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -297,7 +298,6 @@ async fn command(
     "get_session_control" => call!(get_session_control),
     "list_session_interactions" => call!(list_session_interactions),
     "respond_session_interaction" => call!(respond_session_interaction),
-    "set_session_control" => call!(set_session_control),
     "cancel_session_turn" => call!(cancel_session_turn),
     "validate_rpc_runtime_profile" => call!(validate_rpc_runtime_profile),
     "save_rpc_runtime_profile" => call!(save_rpc_runtime_profile),
@@ -445,7 +445,7 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
         .request_session_index_retry()
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
     ),
-    "get_relay_status" => serde_json::to_value(service.relay.status()),
+    "get_reader_status" => serde_json::to_value(service.reader.status()),
     "get_machine_settings" => {
       let mut settings = service
         .get_machine_settings()
@@ -1128,11 +1128,9 @@ mod tests {
   #[tokio::test]
   async fn http_matches_core_and_sse_reports_live_updates() {
     use http_body_util::BodyExt;
-    use tokn_session_source::{FeedConfig, ProviderRoot};
-    use tokn_viewer_core::{
-      model::ListSessionsRequest,
-      relay::{RelayMode, RelaySettings},
-    };
+    use tokn_session_index::{SessionIndex, SessionMetadata, SourceReplacement, SourceState};
+    use tokn_session_service::index::{index_catalog_source_key, index_session_key};
+    use tokn_viewer_core::model::{ListSessionsRequest, SessionLocator, ViewerProvider};
     let root = tempfile::tempdir().unwrap();
     let sessions = root.path().join("sessions");
     std::fs::create_dir(&sessions).unwrap();
@@ -1144,29 +1142,29 @@ mod tests {
       ),
     )
     .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let config = FeedConfig::new(vec![ProviderRoot::new(
-      serde_json::from_str("\"pi\"").unwrap(),
-      sessions,
-    )]);
-    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
-    let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
-    service
-      .relay
-      .configure(RelaySettings {
-        mode: RelayMode::External,
-        endpoint,
-        ..Default::default()
-      })
+    let index_path = root.path().join("index.sqlite");
+    let locator = SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Pi,
+      session_id: "one".into(),
+      source_path: sessions.join("one.jsonl"),
+    };
+    let key = index_session_key(&locator).unwrap();
+    SessionIndex::open(&index_path)
+      .unwrap()
+      .replace_sources(&[
+        SourceReplacement::baseline(
+          SourceState::new(key.source_key(), "fixture", 0),
+          vec![SessionMetadata::new(key, locator.source_path.to_str().unwrap())],
+        ),
+        SourceReplacement::baseline(
+          SourceState::new(index_catalog_source_key(locator.provider), "fixture", 0),
+          vec![],
+        ),
+      ])
       .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-      while !service.relay.has_catalog() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-      }
-    })
-    .await
-    .unwrap();
+    let service = ViewerService::native(index_path).unwrap();
+    service.reader.configure(Default::default()).unwrap();
     let direct = serde_json::to_value(service.list_sessions(ListSessionsRequest::default()).unwrap()).unwrap();
     let (events, _) = broadcast::channel(2);
     let app = hosted_test_router(
@@ -1244,14 +1242,14 @@ mod tests {
     assert!(String::from_utf8_lossy(&ready).contains("event: ready"));
     events
       .send(ViewerEvent::new(
-        "relay-changed",
+        "history-changed",
         json!({"session_key":key,"reset":false}),
       ))
       .unwrap();
     let update = body.frame().await.unwrap().unwrap().into_data().unwrap();
-    assert!(String::from_utf8_lossy(&update).contains("relay-changed"));
+    assert!(String::from_utf8_lossy(&update).contains("history-changed"));
     for _ in 0..4 {
-      events.send(ViewerEvent::new("relay-changed", json!({}))).unwrap();
+      events.send(ViewerEvent::new("history-changed", json!({}))).unwrap();
     }
     assert!(
       body.frame().await.is_none(),
@@ -1269,7 +1267,6 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    service.relay.shutdown().await;
-    server.abort();
+    service.reader.shutdown().await;
   }
 }

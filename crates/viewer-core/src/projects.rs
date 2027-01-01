@@ -11,7 +11,6 @@ pub(crate) use discovery::{ProjectRegistryState, valid_discovered_cwd};
 
 use crate::{
   ViewerService,
-  relay::RelayMode,
   workspace::{
     ProjectDiscoveryState, ProjectOrigin, ProjectWorkspaceSnapshot, RegisterProjectRequest, RegisteredProject,
   },
@@ -19,24 +18,20 @@ use crate::{
 
 const MAX_FOLDER_PATH_BYTES: usize = 4096;
 const MAX_PROJECT_NAME_CHARS: usize = 160;
-const EXTERNAL_REGISTRY_REASON: &str =
-  "Projects belong to this computer's local reader. Switch from External reader mode to manage them.";
 
 impl ViewerService {
   /// Lists durable launch folders, seeding verified indexed cwd metadata once
   /// without parsing provider histories or proving disappearance.
   pub fn list_registered_projects(&self) -> Result<ProjectWorkspaceSnapshot, String> {
     self.check_project_share_scope()?;
-    if self.relay.status().settings.mode != RelayMode::External {
-      self.bootstrap_project_registry()?;
-    }
+    self.bootstrap_project_registry()?;
     self.refresh_project_registry_snapshot()
   }
 
   /// Registers an existing directory. Symlink aliases resolve to one stable
   /// registration, while separate worktrees retain their own launch folders.
   pub fn register_project(&self, request: RegisterProjectRequest) -> Result<RegisteredProject, String> {
-    self.check_local_project_registry()?;
+    self.check_project_share_scope()?;
     let folder_path = canonical_folder(&request.folder_path)?;
     let name = project_name(request.name.as_deref(), Path::new(&folder_path))?;
     let created_at_ms = current_time_ms();
@@ -85,7 +80,7 @@ impl ViewerService {
   /// its exact launch directory. A missing folder or redirected symlink must
   /// never silently launch in a different working directory.
   pub fn validated_project(&self, project_id: &str) -> Result<RegisteredProject, String> {
-    self.check_local_project_registry()?;
+    self.check_project_share_scope()?;
     if project_id.is_empty() || project_id.len() > 128 || project_id.chars().any(char::is_control) {
       return Err("Invalid registered project identity".into());
     }
@@ -108,14 +103,6 @@ impl ViewerService {
   fn check_project_share_scope(&self) -> Result<(), String> {
     if self.session_scope.is_some() {
       return Err("Project registration is unavailable in a session share".into());
-    }
-    Ok(())
-  }
-
-  fn check_local_project_registry(&self) -> Result<(), String> {
-    self.check_project_share_scope()?;
-    if self.relay.status().settings.mode == RelayMode::External {
-      return Err(EXTERNAL_REGISTRY_REASON.into());
     }
     Ok(())
   }
@@ -408,32 +395,5 @@ mod tests {
         .is_err()
     );
     assert!(shared.validated_project(&project.project_id).is_err());
-  }
-
-  #[tokio::test]
-  async fn external_reader_never_exposes_or_mutates_this_computers_registry() {
-    let directory = tempfile::tempdir().unwrap();
-    let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
-    let project = register(&service, directory.path());
-    service
-      .relay
-      .configure(crate::relay::RelaySettings {
-        mode: RelayMode::External,
-        ..Default::default()
-      })
-      .unwrap();
-    let snapshot = service.list_registered_projects().unwrap();
-    assert!(!snapshot.available);
-    assert!(snapshot.unavailable_reason.is_some());
-    assert!(snapshot.projects.is_empty());
-    assert!(service.validated_project(&project.project_id).is_err());
-    assert!(
-      service
-        .register_project(RegisterProjectRequest {
-          folder_path: directory.path().to_str().unwrap().into(),
-          name: None,
-        })
-        .is_err()
-    );
   }
 }

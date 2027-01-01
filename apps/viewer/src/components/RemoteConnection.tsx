@@ -6,12 +6,12 @@ import { HostQuickControl } from "./HostSetup";
 import { CloseIcon } from "./Icons";
 import "./ConnectionPanel.css";
 
-/** The same compact connection entry point for direct, Hub, and paired viewers. */
+/** Shared connection controls for direct and Hub viewers. */
 export function RemoteConnection({ name, state, hub_url, method, encrypted = false, transport, children }: {
   name: string;
   state: ConnectionState;
   hub_url?: string;
-  method?: "ssh";
+  method?: "ssh" | "wsl";
   encrypted?: boolean;
   transport?: TransportState;
   children: ReactNode;
@@ -22,9 +22,9 @@ export function RemoteConnection({ name, state, hub_url, method, encrypted = fal
   const close = useCallback(() => setOpen(false), []);
   const panel_ref = useFloatingPanel(is_open, close, trigger_ref);
   const label = state === "connected" ? "Connected" : state === "reconnecting" ? "Reconnecting" : "Connecting";
-  const path_label = method === "ssh" ? "SSH" : transport?.kind === "direct" ? "Direct" : transport?.kind === "relay" ? "Relayed" : undefined;
+  const path_label = method ? method.toUpperCase() : transport?.kind === "direct" ? "Direct" : transport?.kind === "relay" ? "Relayed" : undefined;
   return (
-    <div className="relay-connection">
+    <div className="connection-menu">
       <button
         aria-controls={id}
         aria-expanded={is_open}
@@ -54,7 +54,7 @@ export function RemoteConnection({ name, state, hub_url, method, encrypted = fal
           </dl>
           {transport?.kind === "relay" && transport.reason && <p className="connection-state">{transport.reason}</p>}
           <p className="connection-state" role="status">{state === "reconnecting" ? "Reconnecting · showing last received data" : label}</p>
-          {method !== "ssh" && <HostQuickControl on_open_settings={close} return_focus={trigger_ref} />}
+          {!method && <HostQuickControl on_open_settings={close} return_focus={trigger_ref} />}
           <div className="remote-connection__actions">{children}</div>
         </div>
       </div>}

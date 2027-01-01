@@ -119,7 +119,7 @@ impl ViewerService {
         continue;
       }
       let provider = locator.provider;
-      if unavailable.contains(&provider) || self.relay.external_catalog_covers(provider) {
+      if unavailable.contains(&provider) {
         continue;
       }
       let key = index_session_key(&locator)?;

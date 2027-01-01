@@ -3,7 +3,7 @@ import type { ConnectionState, UnlistenFn, ViewerClient } from "./transport";
 import type { TransportState } from "./types";
 
 type EventHandler = (event: { payload: unknown }) => void;
-type NativeConnection = "hub_client" | "ssh_viewer";
+type NativeConnection = "hub_client" | "machine_viewer";
 type ConnectionEvent = { connection_id: string; event: string; payload: unknown };
 type StateEvent = { connection_id: string; state: ConnectionState | "closed" };
 type TransportEvent = { connection_id: string; transport: TransportState };
@@ -79,7 +79,7 @@ export class NativeViewerClient implements ViewerClient {
       }
       await invokeHost(`${this.native}_listen`, {
         connection_id: this.subscription_prefix,
-        ...(this.native === "ssh_viewer" ? { subscription_prefix: this.subscription_prefix } : {}),
+        ...(this.native === "machine_viewer" ? { subscription_prefix: this.subscription_prefix } : {}),
       });
       if (this.closed) throw new Error("Machine disconnected");
     } catch (error) {

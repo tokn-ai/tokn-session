@@ -160,7 +160,7 @@ fn durable_input_reservation_survives_runtime_loss_without_replay() {
       };
       assert_eq!(duplicate.status, InputDeliveryStatus::Pending);
       assert_eq!(duplicate.request_id, alias.request_id);
-      assert!(broker.begin_transition(target).is_err());
+      assert!(broker.begin_configuration_change(target).is_err());
       assert_eq!(
         broker
           .submit_control(target, control.clone(), async { Ok(Admission::Accepted) })
@@ -298,7 +298,7 @@ async fn durable_reservation_and_terminal_storage_faults_fail_closed() {
     InputDeliveryStatus::Unknown
   );
   assert!(unusable.message_receipt(target, &input).await.is_err());
-  assert!(unusable.begin_transition(target).is_ok());
+  assert!(unusable.begin_configuration_change(target).is_ok());
 
   fs::remove_dir(&path).unwrap();
   let broker = InputBroker::with_message_receipt_journal(path.clone());
@@ -315,7 +315,7 @@ async fn durable_reservation_and_terminal_storage_faults_fail_closed() {
     })
     .await;
   assert_eq!(receipt.status, InputDeliveryStatus::Unknown);
-  assert!(broker.begin_transition(target).is_err());
+  assert!(broker.begin_configuration_change(target).is_err());
   fs::remove_dir(&path).unwrap();
   fs::rename(backup, &path).unwrap();
   let restarted = InputBroker::with_message_receipt_journal(path);
@@ -356,7 +356,7 @@ async fn durable_unknown_outlives_volatile_receipt_eviction() {
     InputDeliveryStatus::Accepted
   );
   assert!(broker.retained_message_receipt(target, &interrupted).is_none());
-  assert!(broker.begin_transition(target).is_err());
+  assert!(broker.begin_configuration_change(target).is_err());
   assert_eq!(
     broker
       .message_receipt(target, &interrupted)

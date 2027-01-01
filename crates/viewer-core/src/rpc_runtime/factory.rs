@@ -72,14 +72,17 @@ struct InstalledHandle {
   _lease: Arc<ToolLease>,
 }
 
-pub(super) fn zcode_adapter(handle: &dyn RuntimeHandle) -> Result<&tokn_zcode_adapter::ZCodeAdapter, InteractionError> {
+pub(super) fn concrete_handle(handle: &dyn RuntimeHandle) -> Option<&Handle> {
   let handle = handle as &dyn std::any::Any;
-  let concrete = handle.downcast_ref::<Handle>().or_else(|| {
+  handle.downcast_ref::<Handle>().or_else(|| {
     handle
       .downcast_ref::<InstalledHandle>()
       .map(|installed| &installed.handle)
-  });
-  match concrete {
+  })
+}
+
+pub(super) fn zcode_adapter(handle: &dyn RuntimeHandle) -> Result<&tokn_zcode_adapter::ZCodeAdapter, InteractionError> {
+  match concrete_handle(handle) {
     Some(Handle::ZCode { adapter, .. }) => Ok(adapter),
     _ => Err(InteractionError::unsupported(
       "The runtime cannot manage ZCode subagent settings",
@@ -142,6 +145,7 @@ impl RuntimeHandle for InstalledHandle {
 
   fn queue_after_writer_conflict<'a>(
     &'a self,
+    conflict: core_runtime::WriterConflict,
     key: &'a str,
     native_id: &'a str,
     request_id: &'a str,
@@ -149,7 +153,7 @@ impl RuntimeHandle for InstalledHandle {
   ) -> AdapterFuture<'a, Result<(), InteractionError>> {
     self
       .handle
-      .queue_after_writer_conflict(key, native_id, request_id, text)
+      .queue_after_writer_conflict(conflict, key, native_id, request_id, text)
   }
 
   fn create_native<'a>(
@@ -474,6 +478,22 @@ async fn open_codex(
         message: error.error.to_string(),
         cleanup_confirmed: preserves_cleanup && error.cleanup_confirmed,
       })?
+  } else if profile.profile.mode == RpcRuntimeMode::CodexDaemon {
+    profile.validate_launch_ready().map_err(RuntimeOpenError::not_started)?;
+    #[cfg(unix)]
+    {
+      CodexAdapter::connect_cli_daemon(
+        options,
+        &path(profile).map_err(RuntimeOpenError::not_started)?,
+        &cwd(profile).map_err(RuntimeOpenError::not_started)?,
+      )
+      .await
+      .map_err(|error| RuntimeOpenError::not_started(error.message))?
+    }
+    #[cfg(not(unix))]
+    return Err(RuntimeOpenError::not_started(
+      "The shared Codex daemon requires a Unix host",
+    ));
   } else {
     if has_roles {
       return Err(RuntimeOpenError::not_started(
@@ -793,6 +813,9 @@ fn verify_zcode_history_identity(
 pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String {
   // Native diagnostics can quote encoded credentials or inherited environment
   // values. A public error must not depend on matching literal secret strings.
+  if profile.profile.mode == RpcRuntimeMode::CodexDaemon {
+    return "Could not connect to the Codex CLI daemon. Check `codex app-server daemon start` on this host or choose a private managed Codex profile.".into();
+  }
   format!(
     "Could not start or connect {:?}. Validate this host's executable, folder, endpoint, authentication, and agent configuration.",
     profile.profile.provider
@@ -802,6 +825,7 @@ pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String
 impl core_runtime::RuntimeHandle for Handle {
   fn queue_after_writer_conflict<'a>(
     &'a self,
+    conflict: core_runtime::WriterConflict,
     key: &'a str,
     native_id: &'a str,
     request_id: &'a str,
@@ -818,6 +842,11 @@ impl core_runtime::RuntimeHandle for Handle {
           "This runtime cannot queue for the existing writer",
         ));
       };
+      if !adapter.is_local_app_server() {
+        return Err(InteractionError::unsupported(
+          "Queuing for another Codex writer requires a local CLI daemon or private process",
+        ));
+      }
       let authorization = read_codex_app_tools(app_tools.as_ref(), native_id)
         .await
         .map_err(|error| InteractionError::unavailable(error.into_message()))?;
@@ -835,7 +864,8 @@ impl core_runtime::RuntimeHandle for Handle {
         .await
         .map_err(InteractionError::unavailable)?;
       adapter
-        .queue_external_writer(
+        .queue_after_writer_conflict(
+          conflict,
           native_id,
           &history,
           request_id,
@@ -1346,7 +1376,7 @@ impl Host {
     grok_subagents: Vec<GrokSubagent>,
   ) -> Result<Arc<dyn RuntimeHandle>, RuntimeOpenError> {
     let lease = match (&self.resolver.tool_store, profile.profile.mode) {
-      (Some(store), RpcRuntimeMode::Managed) => {
+      (Some(store), RpcRuntimeMode::Managed | RpcRuntimeMode::CodexDaemon) => {
         let store = store.clone();
         let executable = path(profile).map_err(RuntimeOpenError::not_started)?;
         let tool = discovery::tool_id(profile.profile.provider);
@@ -1426,11 +1456,12 @@ impl core_runtime::RuntimeHost for Host {
       revision: profile.revision,
       name: profile.profile.name.clone(),
       provider: profile.profile.provider,
-      ownership: match profile.profile.mode {
-        RpcRuntimeMode::Managed => Ownership::Managed,
-        RpcRuntimeMode::Attached => Ownership::Attached,
-      },
+      ownership: profile.profile.mode.ownership(),
     }
+  }
+
+  fn detach_on_disconnect(&self, profile: &Self::Profile) -> bool {
+    profile.profile.provider == Provider::Codex && profile.profile.mode == RpcRuntimeMode::CodexDaemon
   }
 
   fn validate_launch_ready(&self, profile: &Self::Profile) -> Result<(), String> {

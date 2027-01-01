@@ -883,7 +883,10 @@ impl InteractionAdapter for OpenCodeAdapter {
         Command::CancelSubagent { .. } => Err(InteractionError::invalid(
           "OpenCode does not accept a child execution ID",
         )),
-        Command::CancelTurn => {
+        Command::CancelTurn { execution_id: Some(_) } => Err(InteractionError::unsupported(
+          "This runtime does not support execution-specific cancellation",
+        )),
+        Command::CancelTurn { execution_id: None } => {
           self.require_v2_session(session).await?;
           self.ensure_open()?;
           self.check_child().await?;

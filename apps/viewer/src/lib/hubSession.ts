@@ -7,7 +7,6 @@ export const HUB_CHUNK_BYTES = 32 * 1024;
 const RESPONSE_WINDOW = 8;
 export const MAX_HUB_STREAMS = 16;
 const CONTROL_RESPONSES: Readonly<Record<string, string | undefined>> = {
-  discovery_request: "discovery_response",
   direct_config_request: "direct_config",
   direct_offer: "direct_answer",
 };

@@ -12,51 +12,13 @@ pub use client::{
 pub use events::{DaemonEvent, DaemonEvents};
 pub use tokn_viewer_api::SDK_PROTOCOL_VERSION;
 
-use axum::{Router, extract::Path, http::StatusCode, routing::get};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
-use rand::{RngCore, rngs::OsRng};
-use sha2::Sha256;
 use std::net::Ipv4Addr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tokn_session_loopback::{random_secret, readiness_router};
 use tokn_session_storage::{SessionPaths, runtime_control::RuntimeControlOwner};
-use tokn_viewer_api::{HostedEndpoint, ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
-use tokn_viewer_core::{ViewerService, relay_settings, runtime::ViewerRuntime};
-
-fn random_secret() -> Result<String, String> {
-  let mut secret = [0; 32];
-  OsRng.try_fill_bytes(&mut secret).map_err(|error| error.to_string())?;
-  Ok(URL_SAFE_NO_PAD.encode(secret))
-}
-
-// The client can encounter a stale registration whose port has been reused.
-// Prove server identity before sending the bearer or any request content.
-fn readiness_proof(token: &str, challenge: &str) -> String {
-  let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts keys of every length");
-  mac.update(b"tokn-session-daemon/ready/v1:");
-  mac.update(challenge.as_bytes());
-  URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-}
-
-fn readiness_router(token: String) -> Router {
-  Router::new().route(
-    "/daemon/ready/{challenge}",
-    get(move |Path(challenge): Path<String>| {
-      let token = token.clone();
-      async move {
-        if challenge.len() != 43
-          || !challenge
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
-          return Err(StatusCode::BAD_REQUEST);
-        }
-        Ok(readiness_proof(&token, &challenge))
-      }
-    }),
-  )
-}
+use tokn_viewer_api::{HostedEndpoint, PrivateViewerHost, ViewerAccess, ViewerApi};
+use tokn_viewer_core::{ViewerService, reader_settings, runtime::ViewerRuntime};
 
 async fn listener() -> Result<(TcpListener, u16), String> {
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -79,9 +41,9 @@ pub async fn serve_from_desktop() -> Result<(), String> {
 async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   let paths = SessionPaths::discover()?;
   let owner = RuntimeControlOwner::acquire(&paths)?;
-  let mut ssh = PrivateViewerHost::bind(&paths).await?;
+  let mut viewer_host = PrivateViewerHost::bind(&paths).await?;
   #[cfg(unix)]
-  if ssh.is_none() {
+  if viewer_host.is_none() {
     return Err("The default viewer workspace is already served by another process. Stop that supervisor before starting the daemon.".into());
   }
   let (private_listener, private_port) = listener().await?;
@@ -90,14 +52,14 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   let hosted_token = random_secret()?;
   let (service, settings) = tokio::task::spawn_blocking(move || {
     let service = ViewerService::native_daemon(paths.index_path(), review::reviewer(&paths, desktop_binary))?;
-    let settings = relay_settings::native_path(&paths).and_then(|path| relay_settings::load(&path));
+    let settings = reader_settings::load(&reader_settings::native_path(&paths));
     Ok::<_, String>((service, settings))
   })
   .await
   .map_err(|error| error.to_string())??;
   let registration = owner.publish(private_port, token.clone())?;
-  if let Err(error) = settings.and_then(|settings| service.relay.configure(settings)) {
-    service.relay.configuration_failed(error);
+  if let Err(error) = settings.and_then(|settings| service.reader.configure(settings)) {
+    service.reader.configuration_failed(error);
   }
   let shutdown = CancellationToken::new();
   let workers = ViewerRuntime::start(service.clone());
@@ -123,7 +85,7 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
     tokn_viewer_api::serve_loopback(private_listener, private_api, shutdown.clone()),
     tokn_viewer_api::serve_loopback(hosted_listener, hosted_api, shutdown.clone()),
     async {
-      if let Some(host) = &mut ssh {
+      if let Some(host) = &mut viewer_host {
         host.serve(&api).await?;
       }
       Ok(())
@@ -133,8 +95,8 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   shutdown.cancel();
   drop(workers);
   service.shutdown_managed_sessions().await;
-  service.relay.shutdown().await;
-  drop(ssh);
+  service.reader.shutdown().await;
+  drop(viewer_host);
   drop(registration);
   result.map(|_| ())
 }

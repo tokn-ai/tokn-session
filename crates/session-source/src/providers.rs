@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tokn_session_client::AgentClient;
+use crate::catalog::SessionCatalog;
 use tokn_session_core::Provider;
 use tokn_session_dsh::DshSessionSource;
 use tokn_session_grok::GrokSessionSource;
@@ -8,7 +8,35 @@ use tokn_session_opencode::OpenCodeSessionSource;
 use tokn_session_qoder::QoderSessionSource;
 use tokn_session_workbuddy::WorkBuddySessionSource;
 
-use crate::ProviderRoot;
+#[derive(Clone, Debug)]
+pub struct ProviderRoot {
+  pub provider: Provider,
+  pub path: PathBuf,
+}
+
+impl ProviderRoot {
+  pub fn new(provider: Provider, path: PathBuf) -> Self {
+    Self { provider, path }
+  }
+}
+
+/// Provider roots and read policy for a history server.
+#[derive(Clone, Debug)]
+pub struct SourceConfig {
+  pub roots: Vec<ProviderRoot>,
+  pub poll_interval: std::time::Duration,
+  pub include_native: bool,
+}
+
+impl SourceConfig {
+  pub fn new(roots: Vec<ProviderRoot>) -> Self {
+    Self {
+      roots,
+      poll_interval: std::time::Duration::from_secs(30),
+      include_native: false,
+    }
+  }
+}
 
 pub const PROVIDERS: [Provider; 8] = Provider::ALL;
 
@@ -20,10 +48,10 @@ pub fn database(provider: Provider, path: Option<PathBuf>) -> OpenCodeSessionSou
   }
 }
 
-/// Resolve provider-owned storage configuration for the shared reader and standalone feeds.
+/// Resolve provider-owned storage configuration for the session reader.
 pub fn provider_roots(provider: Provider, path: Option<PathBuf>) -> Result<Vec<ProviderRoot>, String> {
   let paths = match provider {
-    Provider::Codex | Provider::Pi => AgentClient::file_session_roots(provider, path)?,
+    Provider::Codex | Provider::Pi => SessionCatalog::file_session_roots(provider, path)?,
     Provider::OpenCode | Provider::ZCode => vec![database(provider, path).database_path()?],
     Provider::WorkBuddy => vec![WorkBuddySessionSource::new(path).config_dir()?],
     Provider::Dsh => vec![DshSessionSource::new(path).session_root()?],

@@ -220,6 +220,18 @@ pub struct ThreadStartResponse {
 
 pub type ThreadResumeResponse = ThreadStartResponse;
 
+/// Displayable fields from a thread read, start or resume response. Other
+/// fields can include private launch configuration and embedded turns.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistoryContext {
+  pub id: String,
+  pub cwd: Option<String>,
+  pub created_at: Option<i64>,
+  pub model: Option<String>,
+  pub model_provider: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadReadResponse {
@@ -327,6 +339,15 @@ pub struct Turn {
   pub error: Option<Value>,
   #[serde(flatten)]
   pub extra: Map<String, Value>,
+}
+
+/// A descending page of native turns. The cursor is opaque to clients.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTurnsPage {
+  pub data: Vec<Turn>,
+  #[serde(default)]
+  pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

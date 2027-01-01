@@ -1,8 +1,14 @@
-//! Exercise the public SDK against Codex in an isolated home with a local model.
+//! Exercise the public SDK against Codex in isolated local and offline Linux fixtures.
 #[path = "sdk_codex/app_dynamic_tools.rs"]
 mod app_dynamic_tools;
 #[path = "sdk_codex/child_attention.rs"]
 mod child_attention;
+#[cfg(unix)]
+#[path = "sdk_codex/cli_daemon.rs"]
+mod cli_daemon;
+#[cfg(unix)]
+#[path = "sdk_codex/cli_reconnect.rs"]
+mod cli_reconnect;
 #[path = "sdk_codex/delayed_history.rs"]
 mod delayed_history;
 #[path = "sdk_codex/external_writer.rs"]
@@ -11,6 +17,8 @@ mod external_writer;
 mod live_binding_recovery;
 #[path = "sdk_codex/live_subagents.rs"]
 mod live_subagents;
+#[path = "sdk_codex/managed_history.rs"]
+mod managed_history;
 #[path = "sdk_codex/mcp_overlay.rs"]
 mod mcp_overlay;
 #[path = "sdk_codex/restart_receipts.rs"]
@@ -45,9 +53,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  AgentRuntime, Client, CodexMcpServerState, CreateSession, Error, ErrorKind, HistoryProvider, InputDeliveryStatus,
+  AgentRuntime, Client, CodexMcpServerState, CreateSession, Error, ErrorKind, InputDeliveryStatus,
   ManagedSessionStatus, Message, Project, Provider, RuntimeMode, RuntimeProfileInput, Session, SessionAttachment,
-  SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime, SessionQuery, SessionSnapshot, Uuid,
+  SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime, SessionSnapshot, Uuid,
 };
 
 const READY: &str = "fixture_ready";
@@ -275,28 +283,6 @@ fn fixture_host() -> TestResult<PathBuf> {
       .ok_or("Missing fixture daemon executable")?
       .into(),
   )
-}
-
-async fn wait_for_codex_key(client: &Client, id: &str) -> TestResult<String> {
-  let query = SessionQuery {
-    providers: vec![HistoryProvider::Codex],
-    ..Default::default()
-  };
-  tokio::time::timeout(Duration::from_secs(20), async {
-    loop {
-      let page = client.list_sessions(&query, None, 10).await?;
-      if let Some(row) = page
-        .sessions
-        .into_iter()
-        .find(|row| row.session_id == id && !row.discovery_pending)
-      {
-        return Ok(row.session_key);
-      }
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  })
-  .await
-  .map_err(|_| "The daemon did not verify the native Codex thread")?
 }
 
 async fn wait_idle(session: &Session) -> TestResult<SessionSnapshot> {

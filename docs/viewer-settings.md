@@ -19,7 +19,7 @@ files fail visibly without being overwritten. A reset only restores display defa
 The settings page and existing quick controls share this store. An unrelated
 preference does not restart subscriptions or reload history. Changing delivery
 retains the existing per-level cache and baseline rules. Machine selection,
-pairing identities, reading markers, and session caches have independent owners.
+device identities, reading markers, and session caches have independent owners.
 
 ## Selected machine
 
@@ -27,12 +27,12 @@ pairing identities, reading markers, and session caches have independent owners.
 status/settings, edit capabilities, and detected provider source locations.
 Discovery uses the same provider-root resolvers as the reader without listing
 catalogs, decoding bodies, or opening databases. Missing locations and resolution
-errors remain visible. External Relays may use different source locations.
+errors remain visible.
 Custom source overrides are not implemented by this page.
 
-Local Tauri snapshots permit the existing validated `configure_relay` command,
-which saves `~/.tokn/sessions/viewer/relay.json`, reconfigures the reader, and reconciles the
-index. Reader drafts require Apply; live status events do not overwrite unsaved
+Local Tauri clients use `configure_reader` to apply the `include_native`
+inspection preference in `~/.tokn/sessions/viewer/reader.json`. The reader
+uses the host's indexed catalog. Reader drafts require Apply; live status events do not overwrite unsaved
 edits. Hooks register status listeners before reading a baseline and guard late
 reads/writes with machine-bound transports and lifecycle generations.
 
@@ -52,13 +52,12 @@ and the current boundary between runtime setup and conversation controls.
 
 For the selected local desktop computer, Settings reuses the app-owned host
 state and existing hosting dialog for Hub/name/access changes, verified service
-actions, and explicit pairing display. It does not load pairing secrets when
-Settings opens. Generic remote snapshots have no hosting-management capability;
-the page identifies the selected machine and explains this limit.
+actions and first-time host enrollment. Remote snapshots have no hosting controls.
+The page identifies the selected machine and explains this limit.
 
 Saved hosting settings, runtime status, host identity, and device trust remain
 separate. “Host this computer” on Machines continues to refer to the viewing
 computer, including while another machine is selected.
 
 See [native storage](native-storage.md) for the directory layout, native machine
-bookmarks, preserved client/host identities, and offline legacy Hub migration.
+bookmarks, client identities and host enrollment.

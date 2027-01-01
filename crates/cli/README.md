@@ -23,11 +23,21 @@ a root session with its children. Unknown provider records remain visible in
 normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
 
+With `tokn-session-hub` installed alongside the CLI or on `PATH`, run
+`tokn-session hub qr` to [open the saved Hub on a phone](../../docs/hub.md#open-the-hub-on-a-phone).
+It reads the saved origin from `~/.tokn/sessions/hub/`. Use `--hub` to choose
+an explicit HTTPS origin or `--state-dir` for a different directory.
+
 `resume` opens the terminal session picker. Supply a session ID or path to open
 its history directly. The browser follows the latest committed window. Page Up
 and Page Down move across overlapping windows. Press `G` for the latest turns
 and `r` to refresh. `show` requests a full report through the same source reader.
 Pretty output renders engine items and JSONL emits individual observations.
+
+For Codex, `show` and `resume` check the local daemon for a verified managed
+thread. While it owns the thread, output includes live app-server events.
+Earlier turns come from the app-server's paginated history. Other sessions
+use the rollout. Reading never starts a daemon or takes over a thread.
 
 Press `s` to steer
 an active Codex turn or `e` to edit the last user message in a ZCode session.
@@ -59,9 +69,10 @@ See [Host tools](../tools/README.md) for discovery order and additional tools.
 
 The CLI and **Settings → Agent runtimes** connect to the same per-user daemon.
 The first local runtime command starts it automatically. Closing either client
-keeps managed agents running. Use `tokn-session daemon` to run the host in
-the foreground and `tokn-session daemon stop` to shut it down and reap its
-managed processes.
+keeps managed agents running. Use `tokn-session daemon start` to start or
+reuse the background host, including for a [Windows Viewer connected to WSL](../../docs/wsl-connections.md).
+Run `tokn-session daemon` to serve in the foreground and `tokn-session daemon stop`
+to shut it down and reap its managed processes.
 
 ```sh
 tokn-session runtime list

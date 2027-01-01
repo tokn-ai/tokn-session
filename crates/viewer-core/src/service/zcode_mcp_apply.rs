@@ -105,14 +105,13 @@ impl ViewerService {
     let binding = self.zcode_mcp_apply_binding(&target, Some(prepared))?;
     // This blocks actor ingress after the idle preflight and rejects any
     // already pending or uncertain message/control on this exact session.
-    let _transition = self
+    let _change = self
       .input_broker
-      .0
-      .begin_transition(&target.input.identity())
+      .begin_configuration_change(&target.input.identity())
       .map_err(|_| {
         InteractionError::new(
           ErrorKind::Conflict,
-          "ZCode input or another session transition is pending or uncertain",
+          "ZCode input or a configuration change is pending or uncertain",
         )
       })?;
     let storage = self.zcode_mcp_configuration_storage()?;

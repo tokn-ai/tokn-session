@@ -15,17 +15,17 @@ impl SessionSupervisor {
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
     if self.runtimes.binding_needs_recovery(&target.session_key) {
       return Err(DeliveryError::not_sent(
-        "RPC event loss paused input. Attach all suspended sessions where supported, or close the runtime.",
+        "Missed runtime events paused input. Attach all suspended sessions where supported, or close the runtime.",
       ));
     }
     if let Some(binding) = self.runtimes.binding(&target.session_key) {
       let snapshot = self
         .runtimes
         .binding_snapshot(&target.session_key)
-        .ok_or_else(|| DeliveryError::not_sent("RPC runtime disconnected; reconnect it before sending"))?;
+        .ok_or_else(|| DeliveryError::not_sent("The runtime disconnected. Reconnect before sending."))?;
       if !snapshot.connected || snapshot.recovery_required || snapshot.reattach_required {
         return Err(DeliveryError::not_sent(
-          "RPC state requires recovery; reconnect the runtime before sending",
+          "Reconnect the runtime to recover this session before sending.",
         ));
       }
       if !binding.capabilities.supports(Operation::Message) {
@@ -61,7 +61,7 @@ impl SessionSupervisor {
         } else if provider == Provider::ZCode {
           "Connected through ZCode. Send starts idle sessions or guides active work; guidance may become a follow-up. Queue waits for the current turn."
         } else {
-          "Connected through agent RPC. Send starts or steers this session."
+          "Send starts a turn or steers the running turn."
         }
         .into(),
         images_available,
@@ -72,7 +72,12 @@ impl SessionSupervisor {
       .await
       .map_err(|error| DeliveryError::not_sent(error.message))?;
     Ok(input::InputCapability {
-      message: "Send will connect the configured RPC runtime and resume this session.".into(),
+      message: if provider == Provider::Codex {
+        "Send resumes this thread. If another client owns it, Codex can queue a text message for that client."
+      } else {
+        "Send connects to the configured runtime and resumes this session."
+      }
+      .into(),
       images_available: matches!(
         target.input.provider,
         ViewerProvider::Codex | ViewerProvider::Qoder | ViewerProvider::Grok
@@ -90,7 +95,7 @@ impl SessionSupervisor {
     // Pi's exclusive driver retains its existing admission workflow separately.
     if request.model_selection.is_some() && target.input.provider != ViewerProvider::ZCode {
       return Err(DeliveryError::not_sent(
-        "This RPC runtime cannot atomically apply a draft model on Send",
+        "This runtime cannot apply a draft model as part of Send.",
       ));
     }
     if let Some(selection) = &request.model_selection {
@@ -155,7 +160,7 @@ impl SessionSupervisor {
     let model = if let Some(selection) = &request.model_selection {
       if !binding.capabilities.per_input_model {
         return Err(DeliveryError::not_sent(
-          "This RPC runtime cannot bind model intent to each input",
+          "This runtime cannot apply a model choice to an individual message.",
         ));
       }
       let catalog = self.rpc_models(target, true).await.map_err(DeliveryError::not_sent)?;
@@ -304,7 +309,7 @@ impl SessionSupervisor {
   ) -> Result<ListSessionModelsResponse, String> {
     let Some(binding) = self.runtimes.binding(&target.session_key) else {
       return Ok(ListSessionModelsResponse {
-        status: SessionModelStatus::unavailable("Send a message to connect this session's RPC runtime"),
+        status: SessionModelStatus::unavailable("Live model shown after connection."),
         models: Vec::new(),
       });
     };
@@ -314,7 +319,7 @@ impl SessionSupervisor {
       .await
     {
       Ok(Reply::State(state)) => state,
-      Ok(_) => return Err("RPC runtime returned an unexpected model state".into()),
+      Ok(_) => return Err("The runtime returned an unexpected model state".into()),
       Err(error) => return Err(error.message),
     };
     let models = if catalog && binding.capabilities.supports(Operation::Models) {
@@ -324,7 +329,7 @@ impl SessionSupervisor {
         .await
       {
         Ok(Reply::Models(models)) => models,
-        Ok(_) => return Err("RPC runtime returned an unexpected model catalog".into()),
+        Ok(_) => return Err("The runtime returned an unexpected model catalog".into()),
         Err(error) => return Err(error.message),
       }
     } else {
@@ -336,9 +341,7 @@ impl SessionSupervisor {
         state: SessionModelState::live(state.model, &binding.target.instance_id),
         can_select: supports_model_input,
         can_list: binding.capabilities.supports(Operation::Models),
-        reason: (!supports_model_input).then(|| {
-          "This RPC runtime exposes its model catalog but cannot atomically apply a draft model on Send".into()
-        }),
+        reason: (!supports_model_input).then(|| "This runtime cannot apply a model choice as part of Send.".into()),
         runtime_generation: Some(binding.target.instance_id),
         updates_default: false,
         supports_model_input,
@@ -348,18 +351,18 @@ impl SessionSupervisor {
     })
   }
 
-  pub(crate) async fn pending_rpc(&self, target: &VerifiedSession) -> Result<Vec<PendingInteraction>, String> {
-    let binding = self
-      .runtimes
-      .binding(&target.session_key)
-      .ok_or("No connected RPC session owns this request")?;
+  pub(crate) async fn pending_rpc(
+    &self,
+    target: &VerifiedSession,
+    binding: &RpcSessionBinding,
+  ) -> Result<Vec<PendingInteraction>, String> {
     let reply = self
       .runtimes
-      .execute_binding(&binding, uuid::Uuid::new_v4().to_string(), Command::PendingInteractions)
+      .execute_binding(binding, uuid::Uuid::new_v4().to_string(), Command::PendingInteractions)
       .await;
     match reply {
       Ok(Reply::Interactions(interactions)) => Ok(interactions),
-      Ok(_) => Err("RPC runtime returned unexpected pending input".into()),
+      Ok(_) => Err("The runtime returned unexpected pending input".into()),
       Err(error) => {
         if error.kind != ErrorKind::Unavailable {
           return Err(error.message);
@@ -387,43 +390,12 @@ impl SessionSupervisor {
     }
   }
 
-  pub(crate) async fn respond_rpc(
-    &self,
-    target: &VerifiedSession,
-    request_id: String,
-    interaction_id: String,
-    response: tokn_interaction_core::InteractionResponse,
-  ) -> Result<Admission, DeliveryError> {
-    if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
-      return Err(DeliveryError::not_sent("This session's control transport changed"));
-    }
-    let binding = self
-      .runtimes
-      .binding(&target.session_key)
-      .ok_or_else(|| DeliveryError::not_sent("The live request no longer has an RPC owner"))?;
-    self
-      .respond_rpc_binding(
-        target,
-        &binding,
-        request_id,
-        Command::Respond {
-          interaction_id,
-          response,
-        },
-      )
-      .await
-  }
-
   pub(crate) async fn respond_rpc_binding(
     &self,
-    target: &VerifiedSession,
     binding: &crate::rpc_runtime::RpcSessionBinding,
     request_id: String,
     command: Command,
   ) -> Result<Admission, DeliveryError> {
-    if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
-      return Err(DeliveryError::not_sent("This session's control transport changed"));
-    }
     match self
       .runtimes
       .execute_binding(binding, request_id, command)
@@ -432,36 +404,31 @@ impl SessionSupervisor {
     {
       Reply::Acknowledged => Ok(Admission::Accepted),
       Reply::Pending => Err(DeliveryError::uncertain(
-        "The answer is still awaiting RPC confirmation",
+        "The runtime has not confirmed the answer yet.",
       )),
       _ => Err(DeliveryError::uncertain(
-        "RPC returned an unexpected answer acknowledgement",
+        "The runtime returned an unexpected answer acknowledgement.",
       )),
     }
   }
 
-  pub(crate) async fn cancel(&self, target: &VerifiedSession, request_id: String) -> Result<Admission, DeliveryError> {
-    if self.managed.input_status(&target.session_key).is_some() {
-      self
-        .managed
-        .stop(crate::workspace::ManagedSessionRequest {
-          request_id: None,
-          session_key: Some(target.session_key.clone()),
-        })
-        .await
-        .map_err(DeliveryError::uncertain)?;
-      return Ok(Admission::Accepted);
-    }
-    if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
-      return Err(DeliveryError::not_sent("Stop this turn in Codex Desktop"));
-    }
-    let binding = self
-      .runtimes
-      .binding(&target.session_key)
-      .ok_or_else(|| DeliveryError::not_sent("This session has no connected RPC runtime"))?;
+  pub(crate) async fn cancel(
+    &self,
+    target: &VerifiedSession,
+    route: tokn_session_service::interaction::CancelRoute,
+    request_id: String,
+  ) -> Result<Admission, DeliveryError> {
+    use tokn_session_service::interaction::CancelRoute;
+    let (binding, execution_id) = match route {
+      CancelRoute::Managed { instance_id } => {
+        self.managed.stop_instance(&target.session_key, &instance_id).await?;
+        return Ok(Admission::Accepted);
+      }
+      CancelRoute::Bound { binding, execution_id } => (binding, execution_id),
+    };
     match self
       .runtimes
-      .execute_binding(&binding, request_id, Command::CancelTurn)
+      .execute_binding(&binding, request_id, Command::CancelTurn { execution_id })
       .await
       .map_err(delivery_error)?
     {
@@ -517,7 +484,7 @@ fn admission(reply: Reply) -> Result<Admission, DeliveryError> {
       "Message admission is still pending; check the conversation before retrying",
     )),
     _ => Err(DeliveryError::uncertain(
-      "RPC runtime returned an unexpected message acknowledgement",
+      "The runtime returned an unexpected message acknowledgement",
     )),
   }
 }

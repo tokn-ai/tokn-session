@@ -55,12 +55,12 @@ export function rpcRuntimeInput(draft: RpcRuntimeDraft): RpcRuntimeProfileInput 
   }
   return {
     profile_id: draft.profile_id, name: draft.name.trim(), provider: draft.provider, mode: draft.mode,
-    executable: draft.mode === "managed" ? draft.executable.trim() || null : null,
+    executable: draft.mode !== "attached" ? draft.executable.trim() || null : null,
     arguments: draft.mode === "managed" ? args : [],
-    working_directory: draft.mode === "managed" || draft.provider === "open_code" ? draft.working_directory.trim() || null : null,
+    working_directory: draft.mode !== "attached" || draft.provider === "open_code" ? draft.working_directory.trim() || null : null,
     endpoint: draft.mode === "attached" ? draft.endpoint.trim() || null : null,
     environment: draft.mode === "managed" ? environment : {},
-    credentials: draft.mode === "managed" ? { type: "none" } : draft.credential_action === "keep" ? null
+    credentials: draft.mode !== "attached" ? { type: "none" } : draft.credential_action === "keep" ? null
       : draft.credential_action === "none" ? { type: "none" }
       : draft.credential_action === "bearer" ? { type: "bearer", token: draft.token }
       : { type: "basic", username: draft.username, password: draft.password },

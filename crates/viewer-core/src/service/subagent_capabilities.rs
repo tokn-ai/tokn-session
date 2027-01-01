@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
   model::{SessionLocator, ViewerProvider},
-  session_supervisor::{SessionControlRequest, SessionTransport},
+  session_supervisor::SessionControlRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokn_interaction_core::{InteractionError, Operation, Ownership, Provider, RuntimeSnapshot};
@@ -66,19 +66,9 @@ impl ViewerService {
       return Ok(project_capabilities(key, Unsupported, provider, Err(Unsupported)));
     };
 
-    let live = if self
-      .sessions
-      .transport(&target)
-      .await
-      .map_err(|_| InteractionError::unavailable("Could not verify the session transport"))?
-      == SessionTransport::Rpc
-    {
-      match self.cached_session_runtime(&target, provider) {
-        Err(NeedsAttachment) if !target.cwd.is_absolute() => Err(NeedsRecovery),
-        observed => observed,
-      }
-    } else {
-      Err(Unsupported)
+    let live = match self.cached_session_runtime(&target, provider) {
+      Err(NeedsAttachment) if !target.cwd.is_absolute() => Err(NeedsRecovery),
+      observed => observed,
     };
     Ok(project_capabilities(target.session_key, saved, Some(provider), live))
   }

@@ -86,9 +86,6 @@ impl ViewerService {
     if self.session_scope.is_some() {
       return Err("Managed sessions are unavailable in a session share".into());
     }
-    if self.relay.status().settings.mode == crate::relay::RelayMode::External {
-      return Err("Create and manage sessions on this machine's local connection.".into());
-    }
     Ok(())
   }
 
@@ -695,7 +692,7 @@ mod tests {
   async fn a_cold_created_session_opens_through_the_existing_snapshot_reader() {
     let (_directory, service, project, locator) = fixture();
     let key = encode_session_key(&locator).unwrap();
-    service.relay.configure(Default::default()).unwrap();
+    service.reader.configure(Default::default()).unwrap();
     let reader = service.clone();
     let expected = key.clone();
     tokio::task::spawn_blocking(move || {
@@ -713,7 +710,7 @@ mod tests {
     })
     .await
     .unwrap();
-    service.relay.shutdown().await;
+    service.reader.shutdown().await;
   }
 
   #[cfg(unix)]
@@ -812,6 +809,15 @@ for line in sys.stdin:
     }
     let prompts = std::fs::read_to_string(Path::new(&project.folder_path).join("prompts.jsonl")).unwrap();
     assert_eq!(prompts.lines().count(), 2, "a retried follow-up must be delivered once");
+    let worker = service.sessions.managed.active_instance(&key).unwrap();
+    let error = service
+      .sessions
+      .managed
+      .stop_instance(&key, "old-worker")
+      .await
+      .unwrap_err();
+    assert!(!error.may_have_been_sent);
+    assert_eq!(service.sessions.managed.active_instance(&key), Some(worker));
     service.stop_managed_session(identity.clone()).await.unwrap();
     assert_eq!(
       service
@@ -874,7 +880,7 @@ for line in sys.stdin:
       std::fs::read_to_string(Path::new(&project.folder_path).join("prompts.jsonl")).unwrap(),
       format!("{prompts}\"after restart\"\n")
     );
-    service.relay.shutdown().await;
+    service.reader.shutdown().await;
   }
 
   #[test]

@@ -20,22 +20,11 @@ pub const MAX_CHUNK: usize = 32 * 1024;
 pub const MAX_REQUEST_BODY: usize = crate::protocol::MAX_BODY;
 /// Maximum in-flight requests on one authenticated viewer connection.
 pub const MAX_STREAMS: usize = 16;
-pub const MAX_AUTH_PAYLOAD: usize = 32 * 1024;
 pub const MAX_DIRECT_SDP: usize = 32 * 1024;
 pub const MAX_ICE_SERVERS: usize = 8;
 const PROLOGUE: &[u8] = b"tokn-hub-e2ee-v1";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostAuthOperation {
-  RegisterStart,
-  RegisterFinish,
-  LoginStart,
-  LoginFinish,
-}
-
 /// Viewer exchanges share a Noise channel and carry independent response credits.
-/// Host authentication and direct negotiation have dedicated channel lifetimes.
 /// Application data starts only after completing the IK handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -45,19 +34,6 @@ pub enum InnerMessage {
     frame: Box<InnerMessage>,
   },
   Cancel {},
-  /// Host-owned passkey authentication, carried only inside a fresh Noise channel.
-  AuthRequest {
-    operation: HostAuthOperation,
-    payload: serde_json::Value,
-  },
-  AuthResponse {
-    payload: serde_json::Value,
-  },
-  /// Learn current discovery metadata from an already authorized host.
-  DiscoveryRequest {},
-  DiscoveryResponse {
-    group: Option<crate::discovery::DiscoveryGroup>,
-  },
   /// Direct negotiation is authenticated and encrypted before any peer is created.
   DirectConfigRequest {},
   DirectConfig {
@@ -69,7 +45,7 @@ pub enum InnerMessage {
   DirectAnswer {
     sdp: String,
   },
-  /// Full-host access authenticated against the host's paired-device registry.
+  /// Requests require a current grant for the authenticated device key.
   DeviceRequest {
     method: String,
     path: String,
@@ -109,8 +85,6 @@ impl InnerMessage {
           || !matches!(
             frame.as_ref(),
             Self::DeviceRequest { .. }
-              | Self::DiscoveryRequest {}
-              | Self::DiscoveryResponse { .. }
               | Self::DirectConfigRequest {}
               | Self::DirectConfig { .. }
               | Self::DirectOffer { .. }
@@ -129,23 +103,8 @@ impl InnerMessage {
         }
         frame.validate()?;
       }
-      Self::AuthRequest { payload, .. } | Self::AuthResponse { payload } => {
-        if !payload.is_object()
-          || serde_json::to_vec(payload)
-            .map_err(|_| "Invalid host authentication payload")?
-            .len()
-            > MAX_AUTH_PAYLOAD
-        {
-          return Err("Host authentication requires a bounded object payload".into());
-        }
-      }
       Self::DirectConfig { ice_servers } => {
         validate_ice_servers(ice_servers)?;
-      }
-      Self::DiscoveryResponse { group } => {
-        if let Some(group) = group {
-          group.validate()?;
-        }
       }
       Self::DirectOffer { sdp } | Self::DirectAnswer { sdp } => {
         if sdp.is_empty()
@@ -193,11 +152,7 @@ impl InnerMessage {
           return Err("Invalid encrypted response window".into());
         }
       }
-      Self::DiscoveryRequest {}
-      | Self::DirectConfigRequest {}
-      | Self::RequestEnd {}
-      | Self::End {}
-      | Self::Cancel {} => {}
+      Self::DirectConfigRequest {} | Self::RequestEnd {} | Self::End {} | Self::Cancel {} => {}
     }
     Ok(())
   }
@@ -233,8 +188,7 @@ pub fn validate_ice_servers(servers: &[String]) -> Result<(), String> {
   Ok(())
 }
 
-/// An IK initiator must already know the authentic host public key obtained
-/// through host-verified pairing.
+/// Initiators authenticate the host with its pinned key from the Hub roster.
 pub struct NoiseInitiator {
   state: snow::HandshakeState,
   pinned_host: String,
@@ -329,28 +283,20 @@ impl NoiseResponder {
 pub struct SecureChannel {
   state: snow::TransportState,
   remote_public_key: String,
-  channel_binding: String,
   failed: bool,
 }
 
 impl SecureChannel {
   fn from_handshake(state: snow::HandshakeState, remote_public_key: String) -> Result<Self, String> {
-    let channel_binding = encode(state.get_handshake_hash());
     Ok(Self {
       state: state.into_transport_mode().map_err(noise_error)?,
       remote_public_key,
-      channel_binding,
       failed: false,
     })
   }
 
   pub fn remote_public_key(&self) -> &str {
     &self.remote_public_key
-  }
-
-  /// Bind endpoint authentication ceremonies to this completed Noise handshake.
-  pub fn channel_binding(&self) -> &str {
-    &self.channel_binding
   }
 
   pub fn encrypt(&mut self, message: &InnerMessage) -> Result<Vec<u8>, String> {
@@ -565,26 +511,6 @@ mod tests {
   }
 
   #[test]
-  fn handshake_bindings_are_shared_by_peers_and_unique_per_channel() {
-    let client = NoiseIdentity::generate().unwrap();
-    let host = NoiseIdentity::generate().unwrap();
-    let handshake = || {
-      let mut initiator = NoiseInitiator::new(&client, &host.public_key()).unwrap();
-      let (reply, responder) = NoiseResponder::new(&host)
-        .unwrap()
-        .accept(&initiator.start().unwrap())
-        .unwrap();
-      (initiator.finish(&reply).unwrap(), responder)
-    };
-    let (first_client, first_host) = handshake();
-    let (second_client, second_host) = handshake();
-    assert_eq!(first_client.channel_binding(), first_host.channel_binding());
-    assert_eq!(second_client.channel_binding(), second_host.channel_binding());
-    assert_ne!(first_client.channel_binding(), second_client.channel_binding());
-    assert_eq!(decode(first_client.channel_binding(), 32).unwrap().len(), 32);
-  }
-
-  #[test]
   fn byte_records_preserve_bounds_order_and_fail_closed_protocol_decoding() {
     let (mut client, mut host) = pair();
     let plaintext = vec![42; MAX_PLAINTEXT];
@@ -602,45 +528,16 @@ mod tests {
   }
 
   #[test]
-  fn host_auth_messages_are_typed_bounded_and_authenticated() {
-    let (mut client, mut host) = pair();
-    for operation in [
-      HostAuthOperation::RegisterStart,
-      HostAuthOperation::RegisterFinish,
-      HostAuthOperation::LoginStart,
-      HostAuthOperation::LoginFinish,
+  fn retired_authentication_and_discovery_records_are_rejected() {
+    for v in [
+      serde_json::json!({"type":"auth_request","operation":"register_start","payload":{}}),
+      serde_json::json!({"type":"auth_response","payload":{}}),
+      serde_json::json!({"type":"discovery_request"}),
+      serde_json::json!({"type":"discovery_response","group":null}),
     ] {
-      let message = InnerMessage::AuthRequest {
-        operation,
-        payload: serde_json::json!({ "credential": {} }),
-      };
-      assert_eq!(host.decrypt(&client.encrypt(&message).unwrap()).unwrap(), message);
+      assert!(serde_json::from_value::<InnerMessage>(v).is_err());
     }
-    let response = InnerMessage::AuthResponse {
-      payload: serde_json::json!({ "authorized": true, "registered": false }),
-    };
-    assert_eq!(client.decrypt(&host.encrypt(&response).unwrap()).unwrap(), response);
-    assert!(
-      client
-        .encrypt(&InnerMessage::AuthRequest {
-          operation: HostAuthOperation::LoginStart,
-          payload: serde_json::json!([]),
-        })
-        .is_err()
-    );
-    assert!(
-      host
-        .encrypt(&InnerMessage::AuthResponse {
-          payload: serde_json::json!({ "oversized": "x".repeat(MAX_AUTH_PAYLOAD) }),
-        })
-        .is_err()
-    );
-    assert!(
-      serde_json::from_str::<InnerMessage>(r#"{"type":"auth_request","operation":"approve_anything","payload":{}}"#)
-        .is_err()
-    );
   }
-
   #[test]
   fn direct_signaling_is_encrypted_bounded_and_rejects_relay_credentials() {
     let (mut client, mut host) = pair();

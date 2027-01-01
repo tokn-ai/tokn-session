@@ -8,7 +8,6 @@ use crate::{
 enum Expected {
   Header,
   Body,
-  Discovery,
   DirectConfig,
   DirectAnswer,
   Ended,
@@ -25,7 +24,6 @@ impl StreamResponse {
   pub fn new(first: &InnerMessage) -> Result<Self, String> {
     let expected = match first {
       InnerMessage::DeviceRequest { .. } => Expected::Header,
-      InnerMessage::DiscoveryRequest {} => Expected::Discovery,
       InnerMessage::DirectConfigRequest {} => Expected::DirectConfig,
       InnerMessage::DirectOffer { .. } => Expected::DirectAnswer,
       _ => return Err("Invalid encrypted stream request".into()),
@@ -41,7 +39,6 @@ impl StreamResponse {
     self.expected = match (&self.expected, frame) {
       (Expected::Ended, _) => return Err("Encrypted stream already ended".into()),
       (_, InnerMessage::Error { .. })
-      | (Expected::Discovery, InnerMessage::DiscoveryResponse { .. })
       | (Expected::DirectConfig, InnerMessage::DirectConfig { .. })
       | (Expected::DirectAnswer, InnerMessage::DirectAnswer { .. })
       | (Expected::Body, InnerMessage::End {}) => Expected::Ended,
@@ -280,7 +277,7 @@ mod tests {
       path: "/api/v1/health".into(),
     };
     let mut http = StreamResponse::new(&open).unwrap();
-    let mut discovery = StreamResponse::new(&InnerMessage::DiscoveryRequest {}).unwrap();
+    let mut negotiation = StreamResponse::new(&InnerMessage::DirectConfigRequest {}).unwrap();
     let header = InnerMessage::Response {
       status: 200,
       content_type: Some("application/json".into()),
@@ -291,13 +288,13 @@ mod tests {
       assert!(!http.accept(&chunk()).unwrap());
     }
     assert!(http.accept(&chunk()).is_err());
-    assert!(discovery.accept(&header).is_err());
+    assert!(negotiation.accept(&header).is_err());
     assert!(
-      discovery
-        .accept(&InnerMessage::DiscoveryResponse { group: None })
+      negotiation
+        .accept(&InnerMessage::DirectConfig { ice_servers: vec![] })
         .unwrap()
     );
-    assert!(discovery.accept(&InnerMessage::End {}).is_err());
+    assert!(negotiation.accept(&InnerMessage::End {}).is_err());
     http.acknowledge(1).unwrap();
     assert!(!http.accept(&chunk()).unwrap());
     assert!(http.accept(&InnerMessage::End {}).unwrap());

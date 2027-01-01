@@ -14,7 +14,7 @@ use std::{
   time::Duration,
 };
 
-// The relay deliberately selects Notify 8/Kqueue on macOS. Directory discovery uses
+// Individual file watches use Notify 8/Kqueue on macOS. Directory discovery uses
 // its target-local Notify 7 dependency there so `RecommendedWatcher` stays
 // FSEvents and a large recursive Codex history does not consume one descriptor
 // per rollout file. Other platforms retain the workspace's Notify dependency.
@@ -1105,7 +1105,7 @@ mod tests {
     assert_eq!(
       <notify::RecommendedWatcher as notify::Watcher>::kind(),
       notify::WatcherKind::Fsevent,
-      "the viewer smoke test must exercise FSEvents rather than the relay's Kqueue backend"
+      "recursive directory discovery must use FSEvents"
     );
 
     // Exercise the same system temporary volume that a normal macOS process

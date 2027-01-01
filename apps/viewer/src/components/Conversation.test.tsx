@@ -242,6 +242,15 @@ describe("Conversation quick filter", () => {
     expect(screen.getByRole("separator", { name: "Model changed to after/shared" })).toBeVisible();
     expect(screen.getByText("Switched to after/shared")).toHaveAttribute("title", "Previously before/shared");
   });
+  it("tracks the committed history source while control and session stay unchanged", () => {
+    const view = props({ history_source: "storage" });
+    const { rerender } = render(<Conversation {...view} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Session details for / }));
+    expect(screen.getByText("Saved records")).toBeVisible();
+    rerender(<Conversation {...view} history_source="native" />);
+    expect(screen.getByText("Agent connection")).toBeVisible();
+    expect(screen.queryByText("Saved records")).toBeNull();
+  });
   it("keeps session metadata behind a disclosure and closes it when switching sessions", () => {
     const view = props({ session: { ...SESSION, project: "Viewer", cwd: "/work/viewer" } });
     const { rerender } = render(<Conversation {...view} />);

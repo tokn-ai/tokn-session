@@ -95,10 +95,7 @@ impl RuntimeResolver {
         id: profile.profile.profile_id,
         revision: profile.revision,
       },
-      ownership: match profile.profile.mode {
-        RpcRuntimeMode::Managed => Ownership::Managed,
-        RpcRuntimeMode::Attached => Ownership::Attached,
-      },
+      ownership: profile.profile.mode.ownership(),
       reuse_scope: if project_scoped {
         RuntimeReuseScope::Project
       } else {
@@ -166,7 +163,7 @@ fn resolve_directory(provider: Provider, cwd: &Path) -> Result<PathBuf, String> 
   std::fs::canonicalize(cwd).map_err(|_| "The session working directory is unavailable".into())
 }
 
-fn select_profile<'a>(
+pub(super) fn select_profile<'a>(
   snapshot: &'a RpcRuntimeProfilesSnapshot,
   provider: Provider,
   canonical_cwd: &Path,
@@ -189,7 +186,7 @@ fn select_profile<'a>(
   match suitable.as_slice() {
     [] => Ok(None),
     [profile] => Ok(Some(*profile)),
-    _ => Err("Choose a default RPC runtime profile for this provider before sending".into()),
+    _ => Err("Choose a default profile for this provider in Settings under Agent runtimes.".into()),
   }
 }
 

@@ -1,35 +1,33 @@
 # Tokn session source
 
-This crate owns the provider I/O for reading conversations. The index finds
-a session by its header. A `SourceEntry` identifies the provider, canonical
-path and session ID. A `SessionReader` follows that specific selection.
+This crate reads provider data. `catalog::SessionCatalog` discovers headers
+and resolves selectors or related sessions. A `SourceEntry` identifies one
+provider, path and native session ID. Its `SourceReader` owns the physical
+checkpoint and produces normalized records. It has no engine, runtime,
+adapter or Viewer dependency.
 
-| Provider | How the reader checks for changes |
+| Source | Physical read |
 | --- | --- |
-| Codex | Seeks recent turns, follows linked segments, validates earlier positions and resumes at committed row boundaries. Compressed segments can require decompression. |
-| Pi | Tails complete JSONL lines and resets the decoder on replacement. |
-| Qoder, Grok, WorkBuddy and DSH | Checkpoints the transcript and decoder. A mutable turn can replay from its start. A replacement or unsupported storage shape triggers a new scan. |
-| OpenCode and ZCode | Reads a consistent SQLite snapshot, compares row fingerprints and reuses normalization checkpoints. Unchanged bodies stay in the journal. |
+| Existing Codex app-server stream | Reconcile native notifications and turn pages through a read-only `codex::Thread`. |
+| Codex storage | Seek recent turns, follow linked rollout segments and resume at committed row boundaries. |
+| Pi | Tail complete JSONL lines and reset the decoder on replacement. |
+| Qoder, Grok, WorkBuddy and DSH | Checkpoint the transcript and decoder. Replay a mutable turn or rescan replaced storage. |
+| OpenCode and ZCode | Read a consistent SQLite snapshot, compare fingerprints and return changed rows or positions in the previous image. |
 
-Directory watchers inform discovery. Per-session watchers wake subscribed
-readers. Polling recovers missed notifications. A watcher never determines
-what was committed.
+## Adding a live source
 
-## Ownership
+Implement [`NativeHistory` and `NativeCursor`](src/native.rs) over an existing
+adapter read handle. Supply the verified locator and one watch channel per
+stream. Each cursor has its own replay position. Its first poll begins a
+baseline. Later polls can append, replace, or report no change. A failed
+poll discards the decoder. Implement earlier-page reads only when the
+provider supports them. Handles cannot start a process or issue input.
 
-- `reader` stages normalized records and publishes a revision only after the
-  journal accepts the transaction. A reset gives the source a new generation.
-- `journal` stores record payloads in private temporary files. Snapshots share
-  committed prefixes. The files disappear with the last reference.
-- `reader::viewport` selects adjacent pages and any earlier dependencies
-  needed for a complete item. Codex bookmarks refer to offsets on disk.
-  A history read does not move the shared live edge.
-- `window` keeps a committed engine state and the exact source handles needed
-  for inspection. Dropping an old window releases its records.
-- `activity` folds sidebar state without acquiring a conversation subscription.
-  `feed` and `tailer` support the standalone provider feeds.
+`reader` passes physical edits to a staging sink. `projection` supports
+forward-only body scans. Directory and per-session watchers provide wakeups,
+and polling recovers missed notifications. `feed` and `tailer` support
+standalone feeds.
 
-Use `tokn-session-service` for selection, subscriptions, navigation and
-exports. `ReadMode::Window` is for interactive reads. `ReadMode::Report`
-explicitly scans a full source. Large records, provider snapshots, turn
-dependencies and temporary files have separate budgets.
+The [service](../session-service/README.md) selects a source, commits its
+journal and manages generations, history windows and inspection. The
+[engine](../session-engine/README.md) derives items and activity.

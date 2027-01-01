@@ -6,13 +6,21 @@ WorkBuddy and DeepSeek Harness sessions in one inbox. Open a conversation,
 follow the current turn, expand tools and earlier work on demand, or inspect
 the source observations behind a reply.
 
-The [source reader](crates/session-source/README.md) follows provider files
-and databases. The [engine](crates/session-engine/README.md) turns normalized
-records into immutable revisions. The [session service](crates/session-service/README.md)
-shares the same subscriptions and history windows across the Viewer,
-[Rust SDK](crates/sdk/README.md) and [CLI](crates/cli/README.md). Read earlier
+Tokn can join a [shared provider daemon](docs/session-architecture.md).
+Open a conversation started in another client without taking over its
+runtime. The [source](crates/session-source/README.md) reads saved records
+or an existing native stream. The [engine](crates/session-engine/README.md)
+turns observations into immutable revisions. The
+[session service](crates/session-service/README.md) shares history across the
+Viewer, [Rust SDK](crates/sdk/README.md) and [CLI](crates/cli/README.md)
+and handles explicit actions through verified connections. Read earlier
 turns without losing the live edge. Use `show --format jsonl` to export
 individual source observations.
+
+The [pet supervisor](apps/pet/README.md), [terminal companion](apps/terminal-pet/README.md)
+and [Discord publisher](apps/discord-pet/README.md) use the local daemon
+through the same SDK. For a custom consumer, subscribe with the SDK and
+read committed windows by session key. See the [session architecture](docs/session-architecture.md).
 
 This development branch changes the wire formats. Build the Viewer, host and
 SDK from the same checkout. See [performance measurements](docs/viewer-performance.md)
@@ -32,7 +40,6 @@ The package is named `tokn-session-cli`; its executable is `tokn-session`.
 Optional services are installed separately:
 
 ```sh
-cargo install tokn-session-relay --version 0.1.1 --locked
 cargo install tokn-session-hub --version 0.1.1 --locked
 cargo install tokn-viewer-api --version 0.1.1 --locked
 ```
@@ -100,6 +107,10 @@ capabilities, and current viewer integration.
 
 ## Desktop viewer
 
+On Windows, open **Machines → WSL distributions** to browse and control
+sessions in a Linux distribution. See [WSL setup](docs/wsl-connections.md)
+for host installation and connection details.
+
 `apps/viewer` is a Tauri and browser app that presents root sessions from all
 eight providers in one searchable interface. It reuses the Rust session crates
 directly rather than parsing CLI output and safely renders conversational
@@ -123,9 +134,9 @@ implementation status.
 
 ## Remote hosts through a Hub
 
-`tokn-session-hub` connects your hosts through one endpoint. Desktop **Start
-hosting** and CLI `connect` open browser account approval when needed, register
-the machine automatically, and go online. Hosts verify
-authenticator codes locally to pair your devices. The client remembers trusted
-keys and reconnects with end-to-end encryption. See
-[host onboarding](docs/hub-pairing.md) and [Hub administration](docs/hub.md).
+Run `tokn-session-hub serve` to [set up a Hub](docs/hub.md#set-up-the-hub).
+Enroll each [host](docs/hub-enrollment.md) once. Use the owner passkey or
+a single-use viewer code to open all your machines from a trusted device.
+Run `tokn-session hub qr` to [open the Hub on a phone](docs/hub.md#open-the-hub-on-a-phone).
+The Hub, connector and installed client share the default directory
+`~/.tokn/sessions/hub/`. Viewer traffic is [encrypted](docs/hub-e2ee.md).

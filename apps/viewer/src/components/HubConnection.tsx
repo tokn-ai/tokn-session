@@ -1,3 +1,4 @@
+import { PrivateHubAdmin, type TrustedDevice } from "./PrivateHubAdmin";
 import { HubPageLink } from "./HubNavigation";
 import { useEffect, useRef, useState } from "react";
 import { HubClient, HubError, hubErrorMessage, type HubHost, type HubStatus } from "../lib/hub";
@@ -7,12 +8,14 @@ interface HubConnectionProps {
   initial_status: HubStatus;
   bootstrap_token?: string;
   on_configured?: () => void;
+  on_open?: (host_id: string) => void;
 }
 
-export function HubConnection({ initial_status, bootstrap_token, on_configured }: HubConnectionProps) {
+export function HubConnection({ initial_status, bootstrap_token, on_configured, on_open }: HubConnectionProps) {
   const [configured, setConfigured] = useState(initial_status.configured);
   const [session, setSession] = useState<HubClient>();
   const [notice, setNotice] = useState<string>();
+  const [browser_id, setBrowserId] = useState<string>();
 
   function authenticated(next: HubClient, message?: string) {
     session?.close();
@@ -24,20 +27,25 @@ export function HubConnection({ initial_status, bootstrap_token, on_configured }
   function disconnected(message?: string) {
     session?.close();
     setSession(undefined);
+    setBrowserId(undefined);
     setNotice(message);
   }
   return session
-    ? <HubHosts key={session.access_token} session={session} initial_notice={notice} on_authenticated={authenticated} on_disconnected={disconnected} />
-    : <HubLogin configured={configured} bootstrap_token={bootstrap_token} notice={notice} on_authenticated={authenticated} />;
+    ? <HubHosts browser_id={browser_id} on_open={on_open}
+      key={session.access_token} session={session} initial_notice={notice} on_authenticated={authenticated} on_disconnected={disconnected} />
+    : <HubLogin configured={configured} bootstrap_token={bootstrap_token}
+      notice={notice} on_authenticated={authenticated} on_trusted={setBrowserId} />;
 }
 
-function HubLogin({ configured, bootstrap_token, notice, on_authenticated }: {
+function HubLogin({ configured, bootstrap_token, notice, on_authenticated, on_trusted }: {
   configured: boolean;
   bootstrap_token?: string;
   notice?: string;
-  on_authenticated: (session: HubClient) => void;
+  on_authenticated: (session: HubClient, message?: string) => void;
+  on_trusted: (id: string) => void;
 }) {
   const [bootstrap, setBootstrap] = useState(bootstrap_token ?? "");
+  const [trust, setTrust] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const attempt = useRef<HubClient>(undefined);
@@ -52,7 +60,20 @@ function HubLogin({ configured, bootstrap_token, notice, on_authenticated }: {
       const next = await client.authenticate(!configured, configured ? undefined : bootstrap.trim());
       if (client.signal.aborted) { next.close(); return; }
       setBootstrap("");
-      on_authenticated(next);
+      let message: string | undefined;
+      if (trust) {
+        // A full device directory must not lock the owner out of administration.
+        const cancel = () => next.close();
+        client.signal.addEventListener("abort", cancel, { once: true });
+        try {
+          const device = await next.request<{ device_id: string }>("private/owner-browser", "POST", {});
+          if (!client.signal.aborted) on_trusted(device.device_id);
+        } catch (failure) {
+          message = `Signed in to administration. Could not trust this browser. ${hubErrorMessage(failure)}`;
+        } finally { client.signal.removeEventListener("abort", cancel); }
+      }
+      if (client.signal.aborted) { next.close(); return; }
+      on_authenticated(next, message);
     } catch (error) {
       if (!client.signal.aborted) setError(hubErrorMessage(error));
     } finally {
@@ -65,8 +86,8 @@ function HubLogin({ configured, bootstrap_token, notice, on_authenticated }: {
     <form onSubmit={(event) => { event.preventDefault(); void authenticate(); }}>
       <p className="hub-eyebrow">Tokn Hub</p>
       <h1>{configured ? "Hub administration" : "Set up your Hub"}</h1>
-      <p>{configured ? "Sign in with an administrator passkey to manage host routes." : "Create your first administrator passkey to manage this Hub."}</p>
-      <HubPageLink href="/">Open your machines</HubPageLink>
+      <p>{configured ? "Sign in with an administrator passkey to manage this Hub." : "Create your first administrator passkey to manage this Hub."}</p>
+      {configured && <HubPageLink href="/">Open your machines</HubPageLink>}
       {!configured && <>
         <label htmlFor="hub-bootstrap">Setup token</label>
         <input id="hub-bootstrap" type="password" required value={bootstrap} disabled={busy} autoComplete="off"
@@ -75,18 +96,23 @@ function HubLogin({ configured, bootstrap_token, notice, on_authenticated }: {
       </>}
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
+      <label className="hub-trust-browser"><input type="checkbox" checked={trust} disabled={busy}
+        onChange={(event) => setTrust(event.target.checked)} />Trust this browser for machine access for up to 90 days</label>
       <button disabled={busy}>{busy ? "Waiting for passkey…" : configured ? "Sign in with passkey" : "Create passkey"}</button>
-      <p className="machine-hint">Your access token stays in this tab’s memory. Refreshing signs you out.</p>
+      <p className="machine-hint">Refreshing ends administration. Trusted browsers keep machine access until it expires or you remove it.</p>
     </form>
   </main>;
 }
 
-function HubHosts({ session, initial_notice, on_authenticated, on_disconnected }: {
+function HubHosts({ session, browser_id, on_open, initial_notice, on_authenticated, on_disconnected }: {
+  browser_id?: string;
+  on_open?: (host_id: string) => void;
   session: HubClient;
   initial_notice?: string;
   on_authenticated: (session: HubClient, message?: string) => void;
   on_disconnected: (message?: string) => void;
 }) {
+  const [devices, setDevices] = useState<TrustedDevice[]>([]);
   const [hosts, setHosts] = useState<HubHost[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState<string>();
@@ -105,9 +131,13 @@ function HubHosts({ session, initial_notice, on_authenticated, on_disconnected }
 
   function refreshHosts(): Promise<void> {
     if (refresh.current) return refresh.current;
-    refresh.current = session.request<{ hosts: HubHost[] }>("hosts").then((catalog) => {
+    refresh.current = Promise.all([
+      session.request<{ hosts: HubHost[] }>("hosts"),
+      session.request<{ devices: TrustedDevice[] }>("private/devices"),
+    ]).then(([catalog, trusted]) => {
       if (session.signal.aborted) return;
       setHosts(catalog.hosts);
+      if (trusted) setDevices(trusted.devices);
       setLoaded(true);
     }).catch(failure).finally(() => { refresh.current = undefined; });
     return refresh.current;
@@ -154,7 +184,7 @@ function HubHosts({ session, initial_notice, on_authenticated, on_disconnected }
   return <main className="hub-home">
     <div className="hub-content">
       <header className="hub-header">
-        <div><p className="hub-eyebrow">Tokn Hub</p><h1>Hub administration</h1><p>Manage host routes and administrator passkeys.</p></div>
+        <div><p className="hub-eyebrow">Tokn Hub</p><h1>Hub administration</h1><p>Manage machines, trusted devices and administrator passkeys.</p></div>
         <div className="hub-actions">
           <HubPageLink href="/">Open your machines</HubPageLink>
           <button disabled={!!busy} onClick={() => { void action("passkey", async () => {
@@ -168,7 +198,9 @@ function HubHosts({ session, initial_notice, on_authenticated, on_disconnected }
       {error && <p className="hub-error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {!loaded && <p role="status">Loading hosts…</p>}
-      {loaded && hosts.length === 0 && <div className="hub-empty"><h2>No registered machines</h2><p>Register a machine from the hosting computer using a Hub account.</p></div>}
+      {loaded && <PrivateHubAdmin session={session} devices={devices} browser_id={browser_id}
+        busy={!!busy} action={action} refresh={refreshAfterChange} />}
+      {loaded && hosts.length === 0 && <div className="hub-empty"><h2>No registered machines</h2><p>Create a host code to enroll your first machine.</p></div>}
       <ul className="hub-hosts" aria-label="Enrolled hosts">
         {hosts.map((host) => <li key={host.host_id} className="hub-host hub-admin-host">
           <div className="hub-host-details">
@@ -178,6 +210,8 @@ function HubHosts({ session, initial_notice, on_authenticated, on_disconnected }
             <code>{host.host_id}</code>
           </div>
           <div className="hub-actions">
+            {on_open && host.online && devices.some((device) => device.device_id === browser_id) &&
+              <button disabled={!!busy} aria-label={`Open ${host.machine_address}`} onClick={() => on_open(host.host_id)}>Open</button>}
             {revoke_id === host.host_id
               ? <><span>Remove this host’s access?</span><button disabled={!!busy} onClick={() => { void action(`revoke:${host.host_id}`, async () => {
                 await session.request(`hosts/${encodeURIComponent(host.host_id)}`, "DELETE");

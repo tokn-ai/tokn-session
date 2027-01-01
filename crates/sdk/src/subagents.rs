@@ -1,9 +1,7 @@
 use crate::{Error, InteractionError, Session, Uuid};
 use serde::{Deserialize, Serialize};
-use tokn_viewer_core::{
-  service::{CancelSessionSubagentRequest, SessionSubagents},
-  session_supervisor::SessionControlRequest,
-};
+use tokn_session_service::interaction::SessionControlRequest;
+use tokn_viewer_core::service::{CancelSessionSubagentRequest, SessionSubagents};
 
 pub use tokn_interaction_core::{CodexChildStatus, MutationReceiptStatus, Subagent};
 pub use tokn_viewer_core::service::{SessionControlAvailability, SessionControlRuntime, SessionSubagentCapabilities};

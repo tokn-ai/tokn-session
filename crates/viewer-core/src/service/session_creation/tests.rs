@@ -67,7 +67,7 @@ impl ViewerRepository for Repository {
     if provider != self.provider {
       return Ok(Vec::new());
     }
-    tokn_session_client::AgentClient::list_session_headers(provider, Some(self.location.clone()))
+    tokn_session_source::catalog::SessionCatalog::list_session_headers(provider, Some(self.location.clone()))
   }
 
   fn file_session_roots(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
@@ -78,7 +78,7 @@ impl ViewerRepository for Repository {
   }
 
   fn session_header_at_path(&self, provider: ViewerProvider, path: &Path) -> Result<SessionHeader, String> {
-    tokn_session_client::AgentClient::session_header_at_path(provider, Some(self.location.clone()), path)
+    tokn_session_source::catalog::SessionCatalog::session_header_at_path(provider, Some(self.location.clone()), path)
   }
 
   fn session_header_exact(
@@ -374,14 +374,14 @@ impl CodexPeer {
       .count()
   }
 
-  fn notify_turn(&self, method: &str, status: &str) {
+  fn notify_turn(&self, method: &str, status: &str, id: &str) {
     self
       .notifications
       .send(json!({
         "method":method,
         "params":{
           "threadId":"created-codex",
-          "turn":{"id":"test-turn","status":status,"items":[]}
+          "turn":{"id":id,"status":status,"items":[]}
         }
       }))
       .unwrap();
@@ -650,7 +650,9 @@ async fn control_running(service: &ViewerService, session_key: &str, running: bo
         })
         .await
         .unwrap();
-      if status.is_running == Some(running) {
+      // A thread/read can observe active status before turn/started supplies
+      // the native turn ID. Only the second observation authorizes Stop.
+      if status.is_running == Some(running) && (!running || status.cancel_target.is_some()) {
         return status;
       }
       tokio::time::sleep(Duration::from_millis(10)).await;
@@ -737,9 +739,9 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
   assert_eq!(peer.count("turn/start"), 2);
   let thread_reads = peer.count("thread/read");
   let model_reads = peer.count("model/list");
-  peer.notify_turn("turn/started", "inProgress");
+  peer.notify_turn("turn/started", "inProgress", "test-turn");
   let running = control_running(&service, &key, true).await;
-  assert!(running.available && running.can_cancel);
+  assert!(running.available, "{running:?}");
   assert_eq!(std::fs::read_to_string(history).unwrap().lines().count(), 1);
   assert_eq!(
     peer.count("thread/read"),
@@ -751,17 +753,38 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
     model_reads,
     "Stop readiness does not load a model catalog"
   );
-  let cancellation = service
-    .cancel_session_turn(CancelSessionTurnRequest {
-      request_id: uuid::Uuid::new_v4().to_string(),
-      session_key: key.clone(),
-    })
-    .await
-    .unwrap();
+  let stop = |status: &SessionControlStatus| CancelSessionTurnRequest {
+    target: status.cancel_target.clone().unwrap(),
+    request_id: uuid::Uuid::new_v4().to_string(),
+    session_key: key.clone(),
+  };
+  // A second client can start a turn on the same runtime and thread while
+  // the Viewer still displays the previous turn's Stop button.
+  peer.notify_turn("turn/completed", "completed", "test-turn");
+  assert!(control_running(&service, &key, false).await.cancel_target.is_none());
+  peer.notify_turn("turn/started", "inProgress", "other-client");
+  let next = control_running(&service, &key, true).await;
+  assert_eq!(next.instance_id, running.instance_id);
+  assert_ne!(next.cancel_target, running.cancel_target);
+  let stale = service.cancel_session_turn(stop(&running)).await.unwrap();
+  assert_eq!(stale.status, InputDeliveryStatus::NotSent);
+  assert_eq!(peer.count("turn/interrupt"), 0);
+  let request = stop(&next);
+  let cancellation = service.cancel_session_turn(request.clone()).await.unwrap();
   assert_eq!(cancellation.status, InputDeliveryStatus::Accepted);
-  assert_eq!(peer.count("turn/interrupt"), 1);
-  peer.notify_turn("turn/completed", "interrupted");
+  peer.notify_turn("turn/completed", "interrupted", "other-client");
   let idle = control_running(&service, &key, false).await;
+  let replay = service.cancel_session_turn(request).await.unwrap();
+  assert_eq!(replay.status, cancellation.status);
+  assert_eq!(peer.count("turn/interrupt"), 1);
+  assert!(
+    peer
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|rpc| { rpc["method"] == "turn/interrupt" && rpc["params"]["turnId"] == "other-client" })
+  );
   assert_eq!(idle.instance_id, running.instance_id);
   assert_eq!(
     peer.count("thread/resume"),
@@ -1030,8 +1053,8 @@ async fn prepared_grok_recovery_matches_canonical_definitions_without_launching(
 
 #[tokio::test]
 async fn sdk_codex_interactions_use_the_bound_thread_without_exposing_human_commands() {
-  use crate::interactions::{RespondSessionInteractionRequest, SessionInteractionsRequest};
   use tokn_interaction_core::{InteractionKind, InteractionResponse, PermissionDecision, QuestionAnswer};
+  use tokn_session_service::interaction::{RespondSessionInteractionRequest, SessionInteractionsRequest};
 
   let directory = tempfile::tempdir().unwrap();
   let history = directory.path().canonicalize().unwrap();
@@ -1248,6 +1271,8 @@ async fn creation_options_accept_a_local_codex_socket_without_connecting() {
     .find(|choice| choice.provider == LiveProvider::Codex)
     .unwrap();
   assert!(choice.available, "{:?}", choice.reason);
+  let selected = choice.runtimes.iter().find(|item| item.profile_id == profile).unwrap();
+  assert!(selected.available, "{:?}", selected.reason);
   assert_eq!(choice.default_profile_id, Some(profile));
   assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
   service.sessions.shutdown().await;

@@ -2,9 +2,9 @@
 
 use crate::{Error, Session};
 use tokn_interaction_core::InteractionError;
-use tokn_viewer_core::{
-  service::{CompareSessionZCodeSubagentConfigurationRequest, SetSessionZCodeSubagentConfigurationRequest},
-  session_supervisor::SessionControlRequest,
+use tokn_session_service::interaction::SessionControlRequest;
+use tokn_viewer_core::service::{
+  CompareSessionZCodeSubagentConfigurationRequest, SetSessionZCodeSubagentConfigurationRequest,
 };
 
 pub use tokn_viewer_core::service::{

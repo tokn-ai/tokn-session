@@ -58,6 +58,31 @@ it("loads the selected remote machine and preserves write-only credentials on ed
   } } });
 });
 
+it("shares the CLI daemon without sending private process or endpoint overrides", async () => {
+  const send = fixture([]); bind(send); render(<RpcRuntimeSettings {...props} />);
+  await screen.findByText("No agent runtime profiles yet.");
+  fireEvent.click(screen.getByRole("button", { name: "Add profile" }));
+  fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "My CLI" } });
+  fireEvent.change(screen.getByLabelText("Executable"), { target: { value: "/usr/bin/codex" } });
+  fireEvent.change(screen.getByLabelText("Working directory"), { target: { value: "/project" } });
+  fireEvent.change(screen.getByLabelText("Arguments"), { target: { value: '["--config", "private"]' } });
+  fireEvent.change(screen.getByLabelText("Connection"), { target: { value: "codex_daemon" } });
+  for (const label of ["Authentication", "Arguments", "RPC endpoint", "Environment variables"]) {
+    expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+  }
+  fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "open_code" } });
+  expect(screen.getByLabelText("Connection")).toHaveValue("managed");
+  expect(screen.queryByRole("option", { name: "Share the Codex CLI daemon" })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "codex" } });
+  fireEvent.change(screen.getByLabelText("Connection"), { target: { value: "codex_daemon" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+  await screen.findByRole("button", { name: "Connect My CLI" });
+  expect(send).toHaveBeenCalledWith("save_rpc_runtime_profile", { request: { expected_revision: 3, profile: expect.objectContaining({
+    provider: "codex", mode: "codex_daemon", executable: "/usr/bin/codex", working_directory: "/project",
+    endpoint: null, arguments: [], environment: {}, credentials: { type: "none" },
+  }) } });
+});
+
 it("creates and deletes a profile with typed argument/environment parsing", async () => {
   const send = fixture([]); bind(send); render(<RpcRuntimeSettings {...props} />);
   await screen.findByText("No agent runtime profiles yet.");
@@ -99,6 +124,17 @@ it("configures Grok Build as a managed project ACP runtime without retaining end
     }),
   } }));
   expect(send.mock.calls.some(([command]) => command === "start_rpc_runtime")).toBe(false);
+});
+
+it("identifies a discovered CLI daemon and only offers to detach", async () => {
+  const base = fixture([]);
+  const discovered = { ...runtime, name: "Codex CLI daemon", capabilities: { ...runtime.capabilities, native_session_history: true } };
+  bind(vi.fn(async (command, payload) => command === "list_rpc_runtimes"
+    ? { version: 1, runtimes: [discovered] } : base(command, payload)));
+  render(<RpcRuntimeSettings {...props} />);
+  await screen.findByRole("button", { name: "Detach Codex CLI daemon" });
+  expect(screen.getByText(/Codex · Shared CLI daemon/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Stop Codex CLI daemon" })).not.toBeInTheDocument();
 });
 
 it("connects and detaches an exact external instance without offering process stop", async () => {

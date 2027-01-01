@@ -55,13 +55,7 @@ impl<'a> Links<'a> {
   }
 
   fn index(&self) -> Option<IndexRevision> {
-    *self.index.get_or_init(|| {
-      if self.service.relay.external_catalog_covers(self.locator.provider) {
-        None
-      } else {
-        self.service.session_index.revision().ok()
-      }
-    })
+    *self.index.get_or_init(|| self.service.session_index.revision().ok())
   }
 
   fn resolve(&self) -> &(Arc<ActivityTargets>, Option<LinkRevision>) {
@@ -107,7 +101,7 @@ pub(crate) struct UpdatePayloads {
 struct LiveWindow<'a> {
   locator: SessionLocator,
   tail: Arc<SessionWindow>,
-  info: &'a crate::relay::WindowInfo,
+  info: &'a crate::reader::WindowInfo,
   attention_revision: Option<String>,
 }
 
@@ -147,7 +141,7 @@ impl ViewerService {
       }
     }
     self
-      .relay
+      .reader
       .update_view(&request.view_id, request.revision, selected, candidates)
   }
 
@@ -155,7 +149,7 @@ impl ViewerService {
     let Ok(locator) = decode_session_key(key) else {
       return false;
     };
-    self.relay.is_current_display(&locator, &image.source)
+    self.reader.is_current_display(&locator, &image.source)
       && self.attention_revision_for_locator(&locator).as_deref() == attention
       && image
         .targets
@@ -167,9 +161,9 @@ impl ViewerService {
     locator: &SessionLocator,
     loaded: &Arc<SessionWindow>,
   ) -> Result<WindowIdentity, String> {
-    match self.relay.window_info(locator, loaded) {
+    match self.reader.window_info(locator, loaded) {
       Some(info) => Ok(WindowIdentity::new(info.event_offset, Some(&info.generation))),
-      None if self.relay.covers(locator.provider) => Err("Session unloaded; reload its history".into()),
+      None if self.reader.configured() => Err("Session unloaded; reload its history".into()),
       None => Ok(WindowIdentity::default()),
     }
   }
@@ -185,12 +179,12 @@ impl ViewerService {
     let locator = decode_session_key(session_key)?;
     // Pin attention before reading. A concurrent refresh remains unread.
     let attention_revision = self.attention_revision_for_locator(&locator);
-    let loaded = if self.relay.covers(locator.provider) {
-      self.relay.advance(&locator)?
+    let loaded = if self.reader.configured() {
+      self.reader.advance(&locator)?
     } else {
       self.load_verified(&locator)?
     };
-    let info = self.relay.window_info(&locator, &loaded);
+    let info = self.reader.window_info(&locator, &loaded);
     let cursor = WindowInfo::resume(info.as_ref(), cursor)?;
     if let (Some(cursor), Some(info)) = (cursor, &info) {
       return self.read_viewport(
@@ -258,16 +252,10 @@ impl ViewerService {
       cursor,
       previous.and_then(|p| p.reading.as_ref()),
       |seek| {
-        let view = self.relay.viewport(&locator, &tail, info, seek)?;
-        self.relay.remember_window(
-          &locator,
-          &view.display,
-          crate::relay::WindowInfo {
-            event_offset: view.start,
-            has_earlier: view.has_earlier,
-            ..info.clone()
-          },
-        )?;
+        let view = info.viewport(&tail, seek)?;
+        self
+          .reader
+          .remember_window(&locator, &view.display, info.for_viewport(&view))?;
         Ok(view)
       },
     )?;
@@ -313,7 +301,7 @@ impl ViewerService {
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
   ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
-    let mut loaded = SessionWindow::new(super::tests::loaded_session(vec![]).into(), None);
+    let mut loaded = SessionWindow::detached(super::tests::loaded_session(vec![]).into());
     loaded.state.events = events;
     self.project_window(
       RetainedWindow {
@@ -483,7 +471,7 @@ impl ViewerService {
         let event = inspection.detail_event(index, event)?;
         let mut detail = source_event_detail(encode_event_key(index), event, DetailMode::Inspect)?;
         if event.allows_native_detail()
-          && let Some(native) = self.relay.native(&locator, index, &mut inspection)?
+          && let Some(native) = self.reader.native(&locator, index, &mut inspection)?
         {
           detail.native = Some(bounded_detail_value(native, "native")?);
         }
@@ -534,6 +522,7 @@ impl ViewerService {
         events,
         next_cursor: None,
         previous_cursor: has_earlier.then(|| identity.history_cursor(start)),
+        history_source: loaded.history_source,
         history_status: loaded.history_status,
         follow_error: self.page_follow_error(&locator),
         attention_revision,
@@ -699,9 +688,7 @@ impl ProjectItem for WindowIdentity {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::relay::{RelayMode, RelaySettings};
   use std::{io::Write, time::Duration};
-  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   #[test]
   fn image_resource_source_keys_keep_generation_and_absolute_offsets() {
@@ -794,36 +781,15 @@ mod tests {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("all.jsonl");
     std::fs::write(&path, include_str!("../../tests/fixtures/pi/basic_session.jsonl")).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
-    config.include_native = true;
-    config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
-    let mut changes = service.relay.changes.subscribe();
-    service
-      .relay
-      .configure(RelaySettings {
-        mode: RelayMode::External,
-        endpoint,
-        ..Default::default()
-      })
-      .unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-      while !service.relay.has_catalog() {
-        changes.recv().await.unwrap();
-      }
-    })
-    .await
-    .unwrap();
-    let key = encode_session_key(&SessionLocator {
+    let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Pi,
       session_id: "pi-session".into(),
       source_path: path.clone(),
-    })
-    .unwrap();
+    };
+    service.reader.configure_fixture(&locator, true);
+    let key = encode_session_key(&locator).unwrap();
     let request = OpenSessionRequest {
       subscription_id: "all-test".into(),
       session_key: key,
@@ -1030,14 +996,7 @@ mod tests {
       (edit.start, edit.delete_count, edit.insert.len()),
       (records.len(), 0, 1)
     );
-    service
-      .relay
-      .configure(RelaySettings {
-        mode: RelayMode::Automatic,
-        ..Default::default()
-      })
-      .unwrap();
-    server.abort();
+    service.reader.shutdown().await;
   }
 
   #[tokio::test]
@@ -1047,34 +1006,15 @@ mod tests {
     let header = json!({"type":"session", "id":"shared", "timestamp":"2026-01-01", "cwd":"/tmp"});
     let message = json!({"type":"message", "id":"one", "message":{"role":"user", "content":"hello"}});
     std::fs::write(&path, format!("{header}\n{message}\n")).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
-    config.poll_interval = Duration::from_millis(20);
-    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
-    let mut changes = service.relay.changes.subscribe();
-    service
-      .relay
-      .configure(RelaySettings {
-        mode: RelayMode::External,
-        endpoint,
-        ..Default::default()
-      })
-      .unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-      while !service.relay.has_catalog() {
-        changes.recv().await.unwrap();
-      }
-    })
-    .await
-    .unwrap();
     let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Pi,
       session_id: "shared".into(),
       source_path: path.clone(),
     };
+    service.reader.configure_fixture(&locator, false);
+    let mut changes = service.reader.changes.subscribe();
     let key = encode_session_key(&locator).unwrap();
     let shared = service.scoped_to_sessions(&[key.clone()]).unwrap();
     let initial = window(&shared, &key, None).await;
@@ -1145,7 +1085,7 @@ mod tests {
     tokio::time::timeout(Duration::from_secs(4), async {
       loop {
         let change = changes.recv().await.unwrap();
-        if change.session_key.as_deref() == Some(key.as_str()) && service.relay.follow_error(&locator).is_some() {
+        if change.session_key.as_deref() == Some(key.as_str()) && service.reader.follow_error(&locator).is_some() {
           break;
         }
       }
@@ -1186,7 +1126,7 @@ mod tests {
       assert!(!serde_json::to_string(guest).unwrap().contains(path.to_str().unwrap()));
     }
     assert_eq!(retained.events.len(), initial.events.len());
-    server.abort();
+    service.reader.shutdown().await;
   }
 
   #[tokio::test]
@@ -1202,36 +1142,16 @@ mod tests {
         + "\n"
     };
     std::fs::write(&path, format!("{header}{}", (0..8).map(message).collect::<String>())).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
-    config.include_native = true;
-    config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
-    let mut changes = service.relay.changes.subscribe();
-    service
-      .relay
-      .configure(RelaySettings {
-        mode: RelayMode::External,
-        endpoint,
-        include_native: true,
-      })
-      .unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-      while !service.relay.has_catalog() {
-        changes.recv().await.unwrap();
-      }
-    })
-    .await
-    .unwrap();
-    let key = encode_session_key(&SessionLocator {
+    let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Pi,
       session_id: "window".into(),
       source_path: path.clone(),
-    })
-    .unwrap();
+    };
+    service.reader.configure_fixture(&locator, true);
+    let mut changes = service.reader.changes.subscribe();
+    let key = encode_session_key(&locator).unwrap();
     service
       .update_session_view(SessionViewRequest {
         view_id: "window-test".into(),
@@ -1465,14 +1385,7 @@ mod tests {
         .is_err(),
       "source replacement cannot reuse stale detail identities"
     );
-    service
-      .relay
-      .configure(RelaySettings {
-        mode: RelayMode::Automatic,
-        ..RelaySettings::default()
-      })
-      .unwrap();
-    server.abort();
+    service.reader.shutdown().await;
   }
 
   #[test]

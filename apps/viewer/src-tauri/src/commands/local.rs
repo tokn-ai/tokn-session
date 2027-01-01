@@ -41,8 +41,8 @@ viewer_commands! {
   inspect_session_event(request: SessionItemRequest) -> EventDetail;
   get_session_index_progress() -> SessionIndexProgress;
   retry_session_index() -> SessionIndexProgress;
-  get_relay_status() -> RelayStatus;
-  configure_relay(settings: RelaySettings) -> RelayStatus;
+  get_reader_status() -> ReaderStatus;
+  configure_reader(settings: ReaderSettings) -> ReaderStatus;
   get_machine_settings() -> MachineSettingsSnapshot;
   get_tool_inventory() -> ToolInventory;
 
@@ -52,7 +52,6 @@ viewer_commands! {
   list_session_interactions(request: SessionInteractionsRequest) -> SessionInteractions;
   respond_session_interaction(request: RespondSessionInteractionRequest) -> InputReceipt;
   get_session_control(request: SessionControlRequest) -> SessionControlStatus;
-  set_session_control(request: SetSessionControlRequest) -> SessionControlStatus;
   cancel_session_turn(request: CancelSessionTurnRequest) -> InputReceipt;
   get_session_model_status(request: SessionModelStatusRequest) -> SessionModelStatus;
   list_session_models(request: ListSessionModelsRequest) -> ListSessionModelsResponse;

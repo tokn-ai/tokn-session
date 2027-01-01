@@ -1,10 +1,8 @@
 # Apell viewer
 
 iOS and Android use the Tokn Sessions `.apel` applet inside Apell. The standalone
-Tokn mobile Tauri targets and their packaging workflow are removed. Pair the
-applet as a new device; there is no import of the retired application's private
-identity. Desktop remains a native Tauri application, and the browser entry
-retains its existing passkey policy.
+Tokn mobile Tauri targets and their packaging workflow are removed. Approve the applet
+as a viewing device on your Hub.
 
 ## Shared code
 
@@ -15,7 +13,7 @@ viewport size. Desktop uses Tauri; `apps/apell` installs an Apell bridge adapter
 and mounts that same viewer. The applet does not initialize local histories,
 hosting, translation or provider processes.
 
-`hub-client-core` owns shared pairing, Noise, request/response framing and SSE
+`hub-client-core` owns directory validation, Noise, request/response framing and SSE
 validation. Native `hub-remote` uses its existing network and filesystem adapters.
 `crates/apell-client` builds as a Wasmi-compatible Rust guest with host-injected
 cryptographic entropy and no browser/WASI runtime imports. Apell provides generic
@@ -24,30 +22,22 @@ service is added to the Apell host.
 
 Device secrets and trusted machine pins stay in backend-only secure storage.
 Viewer preferences use applet config. The frontend receives public metadata and
-decrypted viewer responses, never the device private key. The applet uses durable
-native-device trust rather than browser document/passkey sessions.
+decrypted viewer responses, never the device private key. The applet uses durable device trust.
 
-## Hub account sign-in
+## Hub access
 
-After connecting to a Hub, choose **Sign in** on Machines. Open the approval
-address in a browser, sign in to the Hub with Apell Account, GitHub or an email
-code as configured by the Hub operator, and approve the matching device code.
-Return to Apell to see the account's machines alongside saved and discovered
-machines. The applet uses the same device flow regardless of the browser
-sign-in method. Each new machine still requires its own authenticator code.
-Existing Hub users can [connect Apell Account](hub.md#sign-in-with-apell-account)
-without changing Hub accounts.
-
-The applet stores a revocable, read-only account credential for each Hub in its
-secure storage. Signing out clears that Hub's account and hides its account
-machine list. Saved machine pairings remain available. On older Hubs, use the
-existing machine pairing and discovery flow until the Hub is upgraded.
+Enter the Hub’s HTTPS origin on **Machines**. Create a viewer code in
+`/admin` using the owner passkey. Give the applet a name and submit the code.
+The applet can open every machine enrolled on this Hub. The backend keeps
+the device credential in secure storage and verifies machine keys on each
+directory refresh. **Forget this device** removes access across machines.
+See [host enrollment](hub-enrollment.md) for setup and permissions.
 
 ## Data and lifecycle
 
 The machine owns session histories, commands and permissions. Each applet
 connection opens one authenticated relay socket. Concurrent opens, health
-checks, discovery, viewer commands and live events reuse that socket. A new
+checks, viewer commands and live events reuse that socket. A new
 listener can replace the old listener without interrupting another request.
 The shared frontend owns the session list, timeline and display caches.
 
@@ -90,7 +80,7 @@ rejects unexpected WASM imports, and uses Apell's package validator/packer.
 The build includes the Tokn Sessions launcher icon. Use the same
 `apps/apell/public/icon.png` when publishing the Store listing.
 Install the file through Apell's **+ → Install from file**, then pair using the
-Hub URL, trusted machine reference and authenticator code. Applet code updates
+Hub URL and a viewer code. Applet code updates
 take effect in a fresh Apell run; restart Apell if that applet already ran.
 
 For nightly installs and updates, choose **Install from GitHub** and enter
@@ -130,6 +120,6 @@ TOKN_APELL_TEST_WASM=target/wasm32-unknown-unknown/release/tokn_session_apell.wa
 `TOKN_APELL_TEST_WASM` accepts an absolute path or a path relative to the workspace
 root, independently of Cargo's per-crate test working directory.
 
-On iOS/Android verify fresh pairing, remembered reconnect, session loading,
+On iOS/Android verify device approval, remembered reconnect, session loading,
 images, input, question replies, view reload, OS resume, network changes and host
 revocation. Reconnect must obtain a fresh baseline without duplicating input.

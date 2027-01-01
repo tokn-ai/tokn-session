@@ -15,7 +15,7 @@ pub use mcp::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 pub(crate) use models::{creation_model_identity, validate_creation_model};
 
 use crate::creation::ProviderCreationOptions;
-use crate::session_ownership::{SessionLease, SessionOwnership};
+use crate::session_ownership::{SESSION_OWNED, SessionLease, SessionOwnership};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +38,15 @@ fn stale_runtime() -> InteractionError {
   )
 }
 
+fn require_managed(handle: Arc<dyn RuntimeHandle>) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+  if handle.adapter().descriptor().ownership != Ownership::Managed {
+    return Err(InteractionError::unsupported(
+      "This operation requires a managed runtime",
+    ));
+  }
+  Ok(handle)
+}
+
 /// Public configuration metadata; executable paths and credentials stay opaque.
 #[derive(Clone, Debug)]
 pub struct ProfileDescriptor {
@@ -56,6 +65,16 @@ pub enum HistoryActivationError {
   ExternalWriter(String),
   /// The provider did not establish that this attempt left the session inactive.
   Unconfirmed(String),
+}
+
+/// Evidence available to a provider before admitting input without a binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriterConflict {
+  /// The provider rejected activation of this exact session due to another writer.
+  Native,
+  /// Another host holds the lease. The provider must independently verify a
+  /// live writer on the selected runtime before admitting any input.
+  SessionLease,
 }
 
 impl HistoryActivationError {
@@ -174,10 +193,12 @@ pub trait RuntimeHandle: Any + Send + Sync {
         .map_err(HistoryActivationError::Unconfirmed)
     })
   }
-  /// Queue through the provider's shared store after a proven writer conflict.
+  /// Queue through the provider's shared store after a writer conflict.
+  /// The handle must verify that this connection can access the local store.
   /// This must never open the thread, retry the write, or claim it was delivered.
   fn queue_after_writer_conflict<'a>(
     &'a self,
+    _conflict: WriterConflict,
     _key: &'a str,
     _native_id: &'a str,
     _request_id: &'a str,
@@ -209,6 +230,11 @@ pub trait RuntimeHost: Send + Sync + 'static {
   type Profile: Clone + Send + Sync + 'static;
   fn resolve_profile(&self, profile_id: &str, revision: u64) -> Result<Self::Profile, String>;
   fn describe(&self, profile: &Self::Profile) -> ProfileDescriptor;
+  /// An attached client of an independently owned server can be discarded
+  /// after transport loss. Other runtimes require explicit cleanup.
+  fn detach_on_disconnect(&self, _profile: &Self::Profile) -> bool {
+    false
+  }
   fn validate_launch_ready(&self, profile: &Self::Profile) -> Result<(), String>;
   /// Reject unsupported creation-time model overrides before opening a runtime.
   fn validate_creation_model(&self, _profile: &Self::Profile, _model: &ModelIdentity) -> Result<(), InteractionError> {
@@ -495,6 +521,7 @@ impl Drop for RuntimeLease {
 struct Record {
   info: RuntimeInfo,
   handle: Arc<dyn RuntimeHandle>,
+  retiring_disconnected_client: bool,
   suspension_epoch: u64,
   partitioned: bool,
   lease: Option<Arc<RuntimeLease>>,
@@ -558,15 +585,14 @@ impl ActionAdmissionError {
 
 struct ActiveAction<H: RuntimeHost> {
   inner: Arc<Inner<H>>,
-  id: String,
-  complete: bool,
+  pending_receipt: Option<String>,
 }
 impl<H: RuntimeHost> Drop for ActiveAction<H> {
   fn drop(&mut self) {
     let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
-    if !self.complete {
+    if let Some(id) = &self.pending_receipt {
       state.receipts.retain_outcome(
-        &self.id,
+        id,
         Err("Runtime action was interrupted; reconcile its state before another attempt".into()),
       );
     }
@@ -806,8 +832,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     tokio::spawn(async move {
       let mut active = ActiveAction {
         inner: manager.0.clone(),
-        id: id.clone(),
-        complete: false,
+        pending_receipt: Some(id.clone()),
       };
       let result = operation.await;
       {
@@ -826,7 +851,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           state.receipts.complete(&id, result.clone());
         }
       }
-      active.complete = true;
+      active.pending_receipt = None;
       result
     })
     .await
@@ -886,21 +911,31 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       return Err("An isolated session requires a managed runtime profile".into());
     }
     let runtime_id = profile_runtime_id(profile_id, revision, partition);
-    {
+    let disconnected = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       if state.profile_cleanup_unconfirmed(profile_id) {
         return Err("Runtime cleanup was not confirmed; this profile remains reserved until host shutdown".into());
       }
       if let Some(record) = state.runtimes.get(&runtime_id) {
-        return if record.info.status == "connected" && record.info.profile_revision == revision {
-          Ok(record.info.clone())
-        } else {
-          Err("Close this runtime instance before applying a new configuration or reconnecting".into())
-        };
+        if record.info.status == "connected" && record.info.profile_revision == revision {
+          return Ok(record.info.clone());
+        }
+        if !record.retiring_disconnected_client {
+          return Err("Close this runtime instance before applying a new configuration or reconnecting".into());
+        }
+        Some(record.info.instance_id.clone())
+      } else {
+        if state.runtimes.len() + state.quarantined.len() >= 32 {
+          return Err("Runtime limit reached; stop an existing runtime".into());
+        }
+        None
       }
-      if state.runtimes.len() + state.quarantined.len() >= 32 {
-        return Err("Runtime limit reached; stop an existing runtime".into());
-      }
+    };
+    // A new explicit action can win the profile gate before the disconnect
+    // task. Finish the same fenced detach here before opening a replacement.
+    if let Some(instance) = disconnected {
+      self.detach_under_profile_gate(&runtime_id, &instance).await?;
+      self.ensure_open()?;
     }
     let lease = self.acquire_profile_lease(profile_id).await?;
     // Another host process may have deleted this profile after the first read but
@@ -1010,6 +1045,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
     };
     let info = runtime_info(descriptor, &profile, "connected", None);
+    let detach_on_disconnect = profile.ownership == Ownership::Attached && self.0.host.detach_on_disconnect(&resolved);
+    let profile_gate = gate.clone();
     let weak = Arc::downgrade(&self.0);
     let instance = info.instance_id.clone();
     let runtime = info.runtime_id.clone();
@@ -1051,7 +1088,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           })
           | Err(broadcast::error::RecvError::Closed) => {
             record.info.status = "disconnected".into();
-            record.info.last_error = Some("RPC connection ended; close this instance before reconnecting".into());
+            record.retiring_disconnected_client = detach_on_disconnect;
+            record.info.last_error = Some(if detach_on_disconnect {
+              "RPC connection ended".into()
+            } else {
+              "RPC connection ended; close this instance before reconnecting".into()
+            });
             state
               .bindings
               .retain(|_, binding| binding.target.runtime_id != runtime || binding.target.instance_id != instance);
@@ -1082,11 +1124,30 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           }
           _ => false,
         };
+        let retire = terminated && detach_on_disconnect && !inner.stopping.load(Ordering::Acquire);
+        if retire {
+          state.active_actions += 1;
+        }
         drop(state);
         let _ = inner.changes.send(());
-        if terminated {
-          return;
+        if !terminated {
+          continue;
         }
+        if retire {
+          // Detach survives dropping the event pump and participates in host
+          // shutdown. Never start a replacement or replay a request here.
+          let active = ActiveAction {
+            inner: inner.clone(),
+            pending_receipt: None,
+          };
+          let manager = Self(inner);
+          tokio::spawn(async move {
+            let _active = active;
+            let _guard = profile_gate.lock().await;
+            let _ = manager.detach_under_profile_gate(&runtime, &instance).await;
+          });
+        }
+        return;
       }
     });
     self
@@ -1100,6 +1161,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         Record {
           info: info.clone(),
           handle,
+          retiring_disconnected_client: false,
           suspension_epoch: 0,
           partitioned: partition.is_some(),
           lease,
@@ -1184,24 +1246,36 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .ok_or("Unknown RPC runtime")?;
     let gate = self.gate(&profile);
     let _guard = gate.lock().await;
+    self
+      .detach_under_profile_gate(&request.runtime_id, &request.expected_instance_id)
+      .await?;
+    Ok(CloseRuntimeResponse {
+      runtime_id: request.runtime_id,
+      instance_id: request.expected_instance_id,
+      closed: true,
+    })
+  }
+
+  async fn detach_under_profile_gate(&self, runtime_id: &str, instance_id: &str) -> Result<(), String> {
     {
       let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       let record = state
         .runtimes
-        .get_mut(&request.runtime_id)
-        .filter(|record| record.info.instance_id == request.expected_instance_id)
+        .get_mut(runtime_id)
+        .filter(|record| record.info.instance_id == instance_id)
         .ok_or("Runtime instance changed; refresh its status")?;
+      if record.info.status == "closing" {
+        return Err("Runtime cleanup was not confirmed; this instance remains reserved until host shutdown".into());
+      }
       record.info.status = "closing".into();
+      record.info.last_error = None;
     }
     self.changed();
-    let result = self
-      .0
-      .interactions
-      .detach(&request.runtime_id, &request.expected_instance_id)
-      .await;
+    let result = self.0.interactions.detach(runtime_id, instance_id).await;
     let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     if let Err(_error) = result {
-      if let Some(record) = state.runtimes.get_mut(&request.runtime_id) {
+      if let Some(record) = state.runtimes.get_mut(runtime_id) {
+        record.retiring_disconnected_client = false;
         record.info.last_error =
           Some("Cleanup was not confirmed; this instance remains reserved until host shutdown".into());
       }
@@ -1209,23 +1283,17 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       self.changed();
       return Err("Runtime cleanup was not confirmed; inspect the host before retrying".into());
     }
-    state.runtimes.remove(&request.runtime_id);
-    state
-      .binding_owners
-      .retain(|_, owner| owner.runtime_id != request.runtime_id);
+    state.runtimes.remove(runtime_id);
+    state.binding_owners.retain(|_, owner| owner.runtime_id != runtime_id);
     state
       .bindings
-      .retain(|_, binding| binding.target.runtime_id != request.runtime_id);
+      .retain(|_, binding| binding.target.runtime_id != runtime_id);
     state
       .suspended_bindings
-      .retain(|_, binding| binding.target.runtime_id != request.runtime_id);
+      .retain(|_, binding| binding.target.runtime_id != runtime_id);
     drop(state);
     self.changed();
-    Ok(CloseRuntimeResponse {
-      runtime_id: request.runtime_id,
-      instance_id: request.expected_instance_id,
-      closed: true,
-    })
+    Ok(())
   }
   /// Run a synchronous host-owned settings operation on the exact verified
   /// managed connection. The profile gate excludes an explicit close or bind.
@@ -1239,20 +1307,49 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   ) -> Result<T, InteractionError> {
     let gate = self.gate(&binding.profile_id);
     let _guard = gate.lock().await;
-    let exact_handle = || {
-      self.connected_managed_session(binding, provider).or_else(|error| {
-        self
-          .recovered_managed_session_handle(binding, provider)
-          .and_then(|recovered| recovered.ok_or(error))
-      })
-    };
-    let handle = exact_handle()?;
+    let handle = self.managed_session_handle(binding, provider)?;
     let result = operation(handle.as_ref());
-    let current = exact_handle()?;
+    let current = self.managed_session_handle(binding, provider)?;
     if !Arc::ptr_eq(&current, &handle) {
       return Err(stale_runtime());
     }
     result
+  }
+
+  /// Inspect a published local history binding without starting or resuming
+  /// anything. The binding comes from the coordinator, never from a caller.
+  pub fn native_history_reader<T>(
+    &self,
+    key: &str,
+    provider: Provider,
+    read: impl FnOnce(&SessionTarget, &dyn RuntimeHandle) -> Option<T>,
+  ) -> Option<T> {
+    let binding = self.binding(key)?;
+    if !binding.capabilities.native_session_history {
+      return None;
+    }
+    let handle = self.active_session_handle(&binding, provider).ok()?;
+    read(&binding.target, handle.as_ref())
+  }
+
+  fn managed_session_handle(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    require_managed(self.active_session_handle(binding, provider)?)
+  }
+
+  fn active_session_handle(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    self.connected_session(binding, provider).or_else(|error| {
+      self
+        .recovered_session_handle(binding, provider)
+        .and_then(|recovered| recovered.ok_or(error))
+    })
   }
 
   fn connected_managed_session(
@@ -1260,32 +1357,23 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     binding: &SessionBinding,
     provider: Provider,
   ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    require_managed(self.connected_session(binding, provider)?)
+  }
+
+  fn connected_session(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
     self.check_binding(binding, Some(provider))?;
-    let native_id = binding.target.session_id.as_deref().ok_or_else(stale_runtime)?;
     let target = RuntimeTarget {
       runtime_id: binding.target.runtime_id.clone(),
       expected_instance_id: binding.target.instance_id.clone(),
       provider,
     };
     let handle = self.connected_runtime_handle(&target)?;
-    let snapshot = self
-      .0
-      .interactions
-      .snapshot(&target.runtime_id)
-      .filter(|snapshot| target.matches(&snapshot.descriptor))
-      .ok_or_else(stale_runtime)?;
-    if snapshot.descriptor.ownership != Ownership::Managed
-      || !snapshot.connected
-      || snapshot.recovery_required
-      || snapshot.reattach_required
-      || !snapshot
-        .states
-        .iter()
-        .any(|state| state.session_id.as_deref() == Some(native_id))
-    {
-      return Err(InteractionError::unavailable(
-        "The session has no verified managed activation",
-      ));
+    if !self.0.interactions.has_active_session(&binding.target, provider) {
+      return Err(InteractionError::unavailable("The session has no verified activation"));
     }
     self.check_binding(binding, Some(provider))?;
     Ok(handle)
@@ -1315,6 +1403,24 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .bindings
       .get(key)
       .cloned()
+  }
+
+  /// Candidates for passive subscriptions. Resolve each key against its
+  /// current binding before reading anything from an adapter.
+  pub fn native_history_keys(&self, provider: Provider) -> Vec<String> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    state
+      .bindings
+      .values()
+      .filter(|binding| {
+        state.runtimes.get(&binding.target.runtime_id).is_some_and(|record| {
+          record.info.provider == provider
+            && record.info.capabilities.native_session_history
+            && record.info.instance_id == binding.target.instance_id
+        })
+      })
+      .map(|binding| binding.session_key.clone())
+      .collect()
   }
 
   /// Whether this key still belongs to a runtime whose event delivery needs recovery.
@@ -1531,9 +1637,34 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let lease = if needs_lease {
       let ownership = self.0.session_ownership.as_ref().map_err(Clone::clone)?.clone();
       let id = native_id.clone();
-      let lease = tokio::task::spawn_blocking(move || ownership.acquire(provider, &id))
+      let lease = tokio::task::spawn_blocking(move || ownership.try_acquire(provider, &id))
         .await
         .map_err(|_| "Could not acquire session ownership")??;
+      let Some(lease) = lease else {
+        // A peer still controls this session. An explicit Send can ask the
+        // provider to queue it, without resuming or installing a binding.
+        let input = queue.ok_or(SESSION_OWNED)?;
+        self.ensure_open()?;
+        if !self
+          .0
+          .state
+          .lock()
+          .unwrap_or_else(|error| error.into_inner())
+          .owns_connected_handle(&info, &handle)
+        {
+          return Err("Runtime lost its live connection before queue admission".into());
+        }
+        let result = handle
+          .queue_after_writer_conflict(
+            WriterConflict::SessionLease,
+            &key,
+            &native_id,
+            &input.request_id,
+            &input.text,
+          )
+          .await;
+        return Ok(SessionInputActivation::Queued(result));
+      };
       Some(lease)
     } else {
       None
@@ -1553,18 +1684,15 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .map_err(|error| error.message)?
     };
     if let Err(error) = handle.bind_history(&key, &native_id).await {
+      // An exact writer rejection is evidence for this Send, even when an
+      // earlier inconclusive activation reserved the lease. Only a lease
+      // acquired by this attempt can be released below.
       let queued = match queue {
-        Some(input)
-          if installed_owner
-            && info.ownership == Ownership::Managed
-            && matches!(error, HistoryActivationError::ExternalWriter(_)) =>
-        {
-          Some(
-            handle
-              .queue_after_writer_conflict(&key, &native_id, &input.request_id, &input.text)
-              .await,
-          )
-        }
+        Some(input) if matches!(error, HistoryActivationError::ExternalWriter(_)) => Some(
+          handle
+            .queue_after_writer_conflict(WriterConflict::Native, &key, &native_id, &input.request_id, &input.text)
+            .await,
+        ),
         _ => None,
       };
       if installed_owner

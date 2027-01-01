@@ -11,8 +11,8 @@ mod incremental_tests;
 impl Projector for ViewerService {
   fn prepare(&self, key: &str, opening: bool) -> Result<(), String> {
     let locator = self.validated_session(key, opening)?;
-    if self.relay.covers(locator.provider) {
-      self.relay.load(&locator)?;
+    if self.reader.configured() {
+      self.reader.load(&locator)?;
     }
     Ok(())
   }
@@ -42,36 +42,36 @@ impl Projector for ViewerService {
 }
 
 impl ViewerService {
-  fn delivery(&self) -> SessionDelivery<'_> {
-    SessionDelivery {
-      updates: &self.updates,
-      session_scope: self.session_scope.clone(),
-      source: self,
-    }
+  pub(crate) fn session_service(
+    &self,
+  ) -> tokn_session_service::SessionService<crate::service::SessionHost<'_>, tokn_session_service::Publication<'_>> {
+    tokn_session_service::SessionService::new(self.session_scope.clone())
+      .with_publication(self, &self.updates)
+      .with_interactions(crate::service::SessionHost(self))
   }
 
   pub(crate) fn valid_subscription_id(&self, id: &str) -> bool {
-    self.delivery().valid_subscription_id(id)
+    self.session_service().valid_subscription_id(id)
   }
 
   pub fn open_session(&self, request: OpenSessionRequest) -> Result<SessionUpdate, String> {
-    self.delivery().open_session(request)
+    self.session_service().open_session(request)
   }
   pub fn release_session(&self, request: SessionReleaseRequest) -> Result<SessionReleaseResponse, String> {
-    self.delivery().release_session(request)
+    self.session_service().release_session(request)
   }
   pub fn renew_session_subscriptions(&self, ids: &[String]) -> Result<SessionSubscriptionRenewal, String> {
-    self.delivery().renew_session_subscriptions(ids)
+    self.session_service().renew_session_subscriptions(ids)
   }
   pub(crate) fn invalidate_session_subscriptions(&self, key: Option<&str>) -> Vec<SessionReleaseRequest> {
-    self.delivery().invalidate_session_subscriptions(key)
+    self.session_service().invalidate_session_subscriptions(key)
   }
   pub(crate) fn publish_session_updates(&self, key: Option<&str>) -> Vec<SessionUpdate> {
-    self.delivery().publish_session_updates(key)
+    self.session_service().publish_session_updates(key)
   }
   #[cfg(test)]
   pub(crate) fn all_displays_current(&self, key: &str) -> bool {
-    self.delivery().all_displays_current(key)
+    self.session_service().all_displays_current(key)
   }
 }
 /// An All response already owns the bounded JSON bodies. Serialize the
@@ -189,11 +189,11 @@ mod tests {
         store.seed(id, key, guest, dormant);
       }
     }
-    let change = |session_key| crate::relay::RelayChange {
+    let change = |session_key| crate::reader::HistoryChange {
       session_key,
       reset: true,
     };
-    crate::runtime::publish_relay_change(service.clone(), &events, change(Some("replaced".into()))).await;
+    crate::runtime::publish_history_change(service.clone(), &events, change(Some("replaced".into()))).await;
     let guest = received.try_recv().unwrap();
     assert_eq!(guest.event, "session-subscription-invalidated");
     assert_eq!(
@@ -201,15 +201,15 @@ mod tests {
       json!({"subscription_id":"guest","session_key":"replaced"})
     );
     let owner = received.try_recv().unwrap();
-    assert_eq!(owner.event, "relay-changed");
+    assert_eq!(owner.event, "history-changed");
     assert_eq!(*owner.payload, json!({"session_key":"replaced","reset":true}));
     assert!(received.try_recv().is_err());
     {
       let store = service.updates.lock().unwrap();
       assert_eq!(store.ids(), (vec!["other"], vec!["other-away"]));
     }
-    crate::runtime::publish_relay_change(service.clone(), &events, change(None)).await;
-    assert_eq!(received.try_recv().unwrap().event, "relay-changed");
+    crate::runtime::publish_history_change(service.clone(), &events, change(None)).await;
+    assert_eq!(received.try_recv().unwrap().event, "history-changed");
     assert!(received.try_recv().is_err());
     let store = service.updates.lock().unwrap();
     assert_eq!(store.ids(), (Vec::new(), Vec::new()));

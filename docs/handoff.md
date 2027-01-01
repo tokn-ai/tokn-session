@@ -4,29 +4,30 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Viewer and session engine
 
-Build the host and clients together. Snapshot protocol 4, Viewer protocol 7
-and SDK protocol 39 use generation-scoped reading windows. The old row
-page and expanding follow commands have been removed.
+Tokn is a [peer client of shared provider daemons](session-architecture.md).
+Build matching clients and hosts. Viewer protocol 10 and SDK protocol 42 use
+`history-changed` and `reader-status`. The embedded reader reports `storage`
+or `native`. The local [snapshot protocol](session-snapshots.md) remains at 4.
 
-1. [Source](../crates/session-source/README.md) owns directory and session
-   watchers, provider checkpoints, temporary journals and bounded page seeks.
+1. [Source](../crates/session-source/README.md) owns `SessionCatalog`, physical
+   reads, normalization, provider checkpoints and watches. A `NativeHistory`
+   handle is passive and scoped to one verified locator and stream.
 2. [Engine](../crates/session-engine/README.md) commits `NormalizedRecord`
-   transactions into immutable `SessionState` revisions. `AgentEvent` remains
-   the individual observation for inspection and export.
-3. [Service](../crates/session-service/README.md) owns selection, window
-   navigation, revision checks, subscription leases and publishing.
-4. `viewer-core` runs the index scheduler, provides timeline projections
-   and handles resources, input and runtime state. The React
-   [replica](../apps/viewer/src/lib/sessionReplica.ts) applies complete
-   revisions. Expanded work resolves its members from the same item map.
-5. The [SDK](../crates/sdk/README.md) uses `Session::read_window` and
-   `Session::follow`. A Steps feed can expand activity groups and fetch
-   display details or inspect source records individually.
-   The CLI uses `LocalSession::follow` for interactive
-   reading and `LocalSession::report` for complete output. `AgentClient`
-   selects headers without materializing conversation bodies. For an
-   isolated cross-client test run `cargo test -p tokn-session-cli --test session_feed`.
-   Set `TOKN_TEST_DESKTOP` to the packaged executable to run its daemon instead.
+   edits to immutable `SessionState` revisions. It derives items, prompt
+   dependencies, activity, question state and transient output without I/O.
+3. [Service](../crates/session-service/README.md) owns generation-scoped
+   journals, windows, inspection, follows and publication. `SessionService`
+   accepts a projector and an interaction host independently. Explicit input,
+   control and callback operations use the verified binding and broker.
+   Admission receipts never add observations.
+4. `viewer-core` supplies presentation, index scheduling, access policy and
+   runtime drivers. The interaction coordinator manages bindings and
+   process lifetime. Provider adapters own native connections.
+5. The [SDK](../crates/sdk/README.md) exposes `Session::read_window` and
+   `Session::follow` alongside actions on the same key. The CLI embeds
+   `LocalSession::follow` or `LocalSession::report`. Run
+   `cargo test -p tokn-session-cli --test session_feed` for a cross-client
+   check. Set `TOKN_TEST_DESKTOP` to test the packaged daemon.
 
 The shared live follower continues while clients read older turns. Only
 retained windows pin records. Use [the local reader probe](viewer-session-updates.md#local-opening-diagnostics)
@@ -34,6 +35,25 @@ for read-only host timings and [the Viewer profiler](viewer-performance.md#profi
 for UI measurements. Keep source-specific costs visible. SQLite still scans
 row fingerprints on changes. Long executions, dependent tools, inherited
 histories and compressed sources can require extra decoding or disk space.
+
+For a verified local Codex binding, the embedded Viewer, SDK, sidebar
+activity and terminal read app-server notifications. A bounded adapter
+buffer covers output before publication. Resume, missed events and older
+pages use private `thread/turns/list` requests with full items. Those pages
+cannot reproduce transient deltas that have left the buffer. A change of
+owner replaces the reader generation. On Unix, Automatic and shared CLI
+profiles also observe active peer threads through the existing local socket.
+The observer verifies the peer, Codex home, path and rollout ID. Lifecycle
+events and a one-second active turn revision check refresh native pages.
+**Following** grants no control or private deltas. Other daemons, external
+endpoints and offline reads use saved rollouts. Terminal reads never start
+a host or resume a thread. The offline SDK fixture
+`managed_history::sdk_follows_native_codex_history_across_ownership_changes`
+covers streaming, CLI export, close, reattachment and paging.
+On Unix, `bun scripts/test-codex-daemon.ts` checks the shared daemon with
+a real CLI, local plugin, MCP server, reviewer role and loopback model.
+It covers passive discovery before and after startup, control handoff,
+return to storage on disconnect and retry of a queued follow-up.
 
 ## Current Status
 
@@ -80,77 +100,25 @@ prompt navigation, tool output, inspection, keyboard retries and live appends
 at desktop and phone widths and saves screenshots. See the
 [viewer workflow](../apps/viewer/README.md#using-the-viewer).
 
-Hubs require account ownership for all machines. Accounts have Hub-specific
-usernames and stable UUIDs. Email codes, GitHub OAuth and Apell Account OIDC use
-the same renewable 90-day browser session. Providers share the browser flow;
-Apell Account verifies the issuer, signed ID token, nonce and UserInfo subject.
-On Apell sign-in, a verified email matching a Hub account offers a confirmation
-to link to that account and sign in. Providers can also be connected in the Hub
-profile. Provider tokens do not persist. CLI and viewer device
-approval remains explicit for every sign-in method. Issue and revoke scoped
-automation keys in **Hub account**.
-Desktop **Start hosting** and CLI `connect` automatically sign in through browser
-approval and claim `username:machine` when an account assignment is missing.
-The shared Rust account client keeps credentials private and reuses valid saved
-logins. Registration proves the host key; `register` remains an explicit script
-command. Rename works from the app or CLI, retaining the UUID, keys, and pairings
-while retiring the old address. Machines inherit account discovery and reconnect
-using the host key. Previously unclaimed encrypted hosts reuse their identities
-during automatic registration.
-See [Hub accounts](hub.md#hub-accounts-and-cli-login).
+[Session Hub](hub.md) has one passkey owner. `tokn-session-hub serve`
+uses `~/.tokn/sessions/hub/state.sqlite`. The CLI, connector and local
+client share this directory by default. `tokn-session hub qr` invokes
+`tokn-session-hub qr` and shows only the public origin from server, connector
+or client state. Use `--hub` for ambiguous origins.
 
-Browser account sign-in and direct viewer connection share a responsive,
-theme-aware `AuthLayout`. Account email/code/username steps move keyboard focus
-to the active field and announce resends. Email verification uses six digit boxes
-with automatic advance, keyboard navigation, full-code paste and autofill support.
-Loading and connection failures use the same layout; authentication and explicit
-CLI approval remain separate from presentation.
-Machines is the browser home page. Its top-right account control offers **Sign in**
-when signed out, or a username menu with **Profile**, **Settings** and **Sign out**.
-Profile, Machines and Hub administration share one browser document and support
-Back and Forward. The browser keeps one live machine and its viewer data while
-browsing other pages. **Resume** returns to it. Signing out, switching accounts,
-or leaving the document clears the in-memory machine workspace. Sign-out also
-clears the account roster and invalidates pending refreshes. The signed-in
-account page shows profile, CLI access and key metadata by default.
-CLI approval, key creation and revocation use native floating dialogs; CLI links
-open their review dialog after sign-in but never approve automatically. Dialogs
-restore focus, clear drafts/secrets on dismissal and stay open during mutations.
-CLI device codes use eight character boxes grouped four-and-four, sharing email
-code entry's keyboard and paste behavior while retaining the native code format.
+Machines uses the owner passkey or a single-use viewer code for device
+access. Administration is separate at `/admin` and trusts the current
+browser by default. A host code from administration or `host-code` enrolls
+one connector. Trusted devices receive the current roster and pin each host
+key. Browser, desktop and Apell refresh connector presence every 15 seconds
+while visible and on focus. Browser navigation preserves the connected
+machine and checks its pin before restoring the view. See
+`crates/hub/src/server/tests/private.rs`.
 
-The Hub username is the namespace for an account's machine addresses and its
-discovery group. Pairing one host provides the encrypted group reference, and
-authenticated opens refresh it for previously paired devices. Discovery and per-host
-authorization remain independent. See [discovery groups](hub-pairing.md#discovery-groups).
-The shared gallery combines Hub account machines with saved and discovered
-machines in the browser, Apell and desktop. Apell and desktop viewers share the
-device approval UI and read-only account grant. Apell keeps its credential in
-guest secure storage; desktop keeps it in its private client configuration,
-separately from credentials used to register and host machines.
-Each Hub host UUID appears once. Cards lead with the display name and show the
-assigned address, connector status and pairing action. The gear on a paired card
-opens a dialog with its saved reference, passkey setup where supported, and Forget.
-Opening a paired card uses the saved host key.
-A plus tile opens the **Add machine** dialog. Closing it cancels pending pairing
-and clears its code.
-Discovery shows one entry per username while keeping independently learned
-discovery references separate. The Hub explicitly marks references absent from
-account discovery as retired; browser, desktop, and Apell remove only that exact
-cached reference while preserving machine pins. Empty current groups and network
-failures retain references. Opening a saved machine learns its current group.
-**Set up discovery** stays collapsed below the gallery.
-Group results cache independently across host-list refreshes; removed
-groups and Hub changes cancel requests and exclude stale results. Unknown groups
-never trigger directory requests.
-Initial Hub connections use a focused progress panel. Address entry appears when
-needed or after cancellation; failures offer retry or an editable address.
-All gallery cards use batched Hub connector presence, including saved UUID-only
-machines outside discovery groups. Checks refresh every 15 seconds while visible
-and on focus; failures show **Status unavailable**, never an inferred offline
-state. Browser, desktop and Apell share the bounded presence contract. The Hub
-and connector exchange package versions during the WebSocket upgrade. The
-gallery displays the live connector version when the Hub reports one.
+Shared accounts, per-machine pairing, host passkeys and legacy storage
+discovery are retired. Use fresh state for a shared installation. Upgrade
+connectors, server and Viewer together. The [host enrollment guide](hub-enrollment.md)
+covers permissions and reconnects.
 Browser and guest WASM builds share compiler path remapping so local builds can
 be packaged without embedding workstation source paths.
 
@@ -160,9 +128,7 @@ and applet bridge; desktop retains local history, hosting, creation and native
 services. Phone layout depends on viewport size, not runtime identity. The
 standalone Android/iOS Tauri entry, generated project/configuration and mobile
 release workflow are removed; mobile delivery uses the `.apel` applet.
-Apell shares the Machines page, account menu, profile summary and machine cards
-with the browser. Its account credential and durable machine trust are separate.
-Account sign-in requires a Hub with viewer-device approval support.
+Apell shares the Machines page and keeps its device credential in secure storage.
 See [the Apell applet](viewer-apell.md) for guest/host boundaries and verification.
 Cargo and CI use the merged Apell service revision; the Wasmi test resolves
 relative guest paths from the workspace root rather than its crate directory.
@@ -233,11 +199,15 @@ provider bindings are shared across both strategies. OpenCode V2 local SQLite hi
 V1, while only V2 (or receipt-proven new empty sessions) can use RPC control.
 See [projects and creation](viewer-projects.md) for configuration and recovery.
 
-Live conversation input, model inspection, callback answers, and cancellation
-now route through one Rust `SessionSupervisor`. Codex defaults to app-server
-RPC with explicit per-thread Desktop selection; first Send verifies history and
-binds/resumes through host-selected runtime configuration. Inspection does not
-activate sessions and transport failures never cause fallback or prompt replay.
+The session service verifies explicit actions. The host's session supervisor
+resolves the Codex app-server from runtime settings. First Send verifies
+history and can bind or resume the thread. Inspection leaves the runtime idle
+and a failed acknowledgement never triggers a replay.
+Unix automatic discovery uses the CLI's shared daemon. Saved profiles keep
+their configured mode. `codex_daemon` uses CLI tools, plugins and subagents,
+and detaches on close. Private managed profiles retain stdio, isolated launch
+settings and optional Tokn tools. Bound history requires
+`native_session_history`. Passive observation has no interaction binding.
 `codex-adapter` shares executable discovery between the Viewer and CLI
 create/append, including the ChatGPT-bundled CLI on macOS. Discovered launchers
 keep their invoked name for shim dispatch. CLI `create` preserves piped input
@@ -247,13 +217,11 @@ definitive missing-thread response. Paginated history needs its original Codex
 home. A confirmed activation rejection releases a new session lease, so a user
 can correct the profile and retry. Archived and missing histories have separate
 error messages. Attached runtimes receive only the native ID. On Unix hosts,
-an attached Codex profile can create and resume local threads through an
-explicit `unix:///absolute/path.sock` endpoint. It uses filesystem permissions
-and shares a live app-server with the stock CLI. See
-[Codex ownership](codex-ownership.md) for the checks and the remaining
-Desktop connection gap.
-Cross-process provider/native-ID leases coordinate RPC, owned Pi, and explicit
-Desktop control independently of runtime profile leases. Pi retains its existing
+an attached Codex profile can create and resume threads on a shared
+app-server at `unix:///absolute/path.sock`. The host must be able to read
+the thread's local history. See [Codex ownership](codex-ownership.md).
+Cross-process provider/native-ID leases coordinate configured runtimes and
+owned Pi independently of runtime profile leases. Pi retains its existing
 driver; arbitrary Pi history adoption and remote-only RPC history remain
 follow-ups. See the
 [shared session supervisor](shared-session-supervisor.md) for routing, storage,
@@ -261,7 +229,7 @@ capability limits, and ownership.
 
 Shared live orchestration now lives in `interaction-core`: managed-session
 receipts/resume/restart/idle policy, message/control admission, native ownership,
-route transitions, and configured runtime lifecycle/bind recovery. The core
+session gates, and configured runtime lifecycle/bind recovery. The core
 accepts host/factory traits and does not import viewers or provider crates.
 `pi-adapter::managed::PiSessionDriver` owns Pi model-on-send, native dialogs,
 stream/error interpretation and workflow deadlines; `pi-adapter::bridge` owns
@@ -497,11 +465,17 @@ Pinning its native key opens a bounded live window on the same stream.
 revision checks and gap recovery. The observer reports stale state once per
 disconnect and opens a fresh view of the pinned session on a verified
 replacement daemon. Observation never starts a daemon or restores a runtime.
-If locally managed Codex refuses to resume the exact thread because an
-existing writer owns it, plain-text Send can enqueue through the selected
-server's verified native history. The writer sharing the Codex queue
-consumes the message using its live thread settings. The daemon records queue
-admission and keeps uncertain replies fenced against replay.
+If Tokn loses its control connection to the shared Codex CLI daemon, the
+coordinator detaches that exact client and releases its leases after
+confirmed cleanup. A fresh Send or Attach can reconnect. Passive reads
+and receipt lookups leave control disconnected. No prompt is replayed.
+Plain-text Send can use the native Codex queue after an exact writer
+rejection, even if an earlier inconclusive activation retained the
+session lease for recovery. If another Tokn process holds the lease, Send skips
+resume and can queue only when the shared CLI daemon confirms the same
+saved thread and rollout are loaded. The writer retains control and uses
+its own settings. Tokn records queue admission and prevents replay of
+uncertain requests.
 When OpenCode refuses initial tool denials or ZCode cannot verify its initial
 session configuration before native creation, the daemon releases the lease
 acquired by that attempt. Earlier owners and requests with an uncertain
@@ -525,7 +499,7 @@ with external networking disabled.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
 fences, cross-process profile leases, cancellation-safe receipts, and awaited
-shutdown. Encrypted remote management requires paired control plus a separate
+shutdown. Encrypted remote management requires a current device grant, agent control plus a separate
 host-owned opt-in, disabled by default. Host-verified session bindings recover
 native state and reserve ownership before the shared conversation controls use
 them. Per-session leases prevent a different profile from taking over the same
@@ -615,7 +589,7 @@ See the [adapter](../crates/qoder-adapter/README.md) and
 Grok Build uses a separate history reader and managed ACP adapter. The reader
 uses `summary.json` for discovery and `updates.jsonl` for the timeline under
 `$GROK_HOME/sessions` (default `~/.grok/sessions`). Both dependencies are
-tracked by the Viewer and Relay. The host verifies the exact native project
+tracked by the Viewer and session service. The host verifies the exact native project
 and session path before live resume. The adapter requires negotiated
 `session/resume`, which avoids Grok's code restoration path. Grok metadata
 is decoded by `grok-protocol::acp`. CLI create and append
@@ -681,8 +655,7 @@ callback question/command/file replies are available through the Rust adapter.
 Strict idle-only start, automatic follow-up queue, atomic model-on-send, and
 permanent generic approval grants reject honestly. Question DTOs retain secret
 input and selected-option notes. The distinct `request_user_input_async` tool's
-assistant-item metadata has no server callback and cannot be answered through
-RPC; Desktop control remains an explicit alternative. The Codex fixture records
+assistant-item metadata has no server callback and is read-only in Tokn. The Codex fixture records
 executable version and digest separately from inspected source provenance; inference uses only a
 local Responses server. See the [adapter](../crates/codex-adapter/README.md).
 
@@ -695,12 +668,10 @@ drafts until Send: idle sends validate and apply them; running sends ignore them
 steer with the active model, and reset the draft choice. Model intent and message
 share admission/receipts; only actual idle selection may update Pi defaults.
 Image staging does not change models, and delivery checks the effective model.
-Codex RPC model reads use an already bound app-server; an unbound session keeps
-recorded context without activation. Explicit Desktop model reads discover the
-local owner and retain recorded context when the bounded lookup is unavailable.
-ZCode binds model choices per input through native V4; the other generic RPC
-adapters retain read-only selection. Desktop supplies no verifiable catalog
-through follower IPC. Unsupported pickers show a reason. Shares and viewing grants never
+Codex model reads use an already bound app-server. An unbound session keeps
+recorded context without activation. ZCode binds model choices per input through
+native V4. The other generic RPC adapters retain read-only selection.
+Unsupported pickers show a reason. Shares and viewing grants never
 expose live catalogs or model mutation. See [session models](viewer-models.md).
 
 Finished final reply cards display the recorded model ID. The model tooltip
@@ -713,8 +684,9 @@ Explicit Qoder `end_turn` messages can appear as final replies. See
 Recorded images from Codex, Pi, OpenCode, and ZCode now render through lazy
 thumbnail/full resources, including image-only messages. The composer and local
 New session dialog support picking, paste, drag/drop, and image-only sending.
-Codex/Pi transports use host-validated uploads, model capabilities, and retained
-assets; image bytes stay outside timeline updates and shares remain read-only.
+Codex and Pi receive host-validated image bytes. Uploaded files can be
+released with the draft. Image bytes stay outside timeline updates and
+shares remain read-only.
 Expanded tool cards also display Codex generation/MCP/structured image outputs,
 Pi tool images, and OpenCode/ZCode tool attachments. Assembled tool images keep
 their owning source event for lazy reads; output replacement clears old image
@@ -727,11 +699,8 @@ Native storage defaults share `~/.tokn/sessions` through the storage crate:
 the index stays in place, Hub state moves under `hub`, the desktop client keeps
 its separate identity in `hub/desktop-client`, and native viewer preferences,
 machine bookmarks, and reader settings live under `viewer`. Desktop hydration
-precedes workspace startup and browser storage remains origin-local. Legacy
-Hub bundles require explicit offline migration; complete bundle relocation and
-compatibility aliases preserve identity and ownership locks. Existing external
-hosting remains inspectable/stoppable while migration is pending. See
-[native storage](native-storage.md) for migration and override behavior.
+precedes workspace startup and browser storage remains origin-local. See
+[native storage](native-storage.md) for the current layout and overrides.
 
 Settings opens from Machines or the viewer status bar without unmounting the
 conversation or its subscriptions. A bounded versioned viewer-preference store
@@ -743,7 +712,7 @@ locations resolved without parsing histories. Tauri permits the existing local
 reader Apply and hosting dialog; HTTP/Hub connections remain read-only and
 session shares cannot inspect machine-wide configuration. Dirty reader drafts
 survive live status refreshes; delayed requests stay bound to their original
-machine. Hosting/pairing secrets load only through the existing explicit setup.
+machine. The hosting dialog clears enrollment codes on submit or dismissal.
 See [settings ownership](viewer-settings.md) for persistence and capabilities.
 
 The local desktop can register existing project folders and start daemon-owned
@@ -755,8 +724,7 @@ known development build that combined both schemas. New conversations open only 
 real native history is verified and indexed. Pi-owned sessions support message input,
 Stop, automatic resume on Send, optional explicit Resume, and bounded native
 extension dialogs; private receipts and process leases preserve ownership across
-restarts. HTTP, Hub, session shares,
-and External reader mode do not expose project/session creation or management.
+restarts. Session shares do not expose project/session creation or management.
 Pi assistant failures produce visible error events and preserve native diagnostic
 records. Managed turn errors remain separate from process status, so an idle
 process can accept input after a provider failure. Managed Pi also honors
@@ -772,13 +740,13 @@ Non-Git folders remain independent projects; explicit worktrees can still share
 a repository. Migration 12 tracks alias provenance and repairs legacy ancestor
 mappings while preserving registered identities, launch folders, and ownership.
 
-Settings → Viewer services inventories this desktop viewer's reader/Relay,
+Settings → Viewer services inventories this desktop viewer's session reader,
 hosting, active Hub connections, and known background services,
 independently of the selected machine. Inspection does not start runtimes or
 create identities. Restart controls follow backend ownership/capabilities and
 target the exact displayed instance, with bounded cancellation-safe UUID
-receipts. External services remain read-only. Native Automatic reader mode runs
-inside the viewer. Restart acknowledgments use dismissible five-second
+receipts. External services remain read-only. The session reader runs
+inside the host. Restart acknowledgments use dismissible five-second
 notifications that survive closing Settings; progress and errors stay in the row.
 See [runtime management](viewer-runtimes.md).
 Native Quit needs separate follow-up: a desktop preview hung with the main
@@ -799,7 +767,7 @@ Rich histories always use current normalization; unchanged cached Codex sidebar
 activity is not proactively recomputed. See [event IR](event-ir.md).
 
 Errors carry an optional native record for direct Inspector access, including
-when full Relay native snapshots are disabled. Legacy serialized errors still
+when full native snapshots are disabled. Legacy serialized errors still
 decode; Rust `ErrorEvent` literals require the new `native` field. Pi envelopes
 omit redacted thinking and hidden ZCode errors remain hidden. Inspector requests
 and caches stay separate from display details even after live subscriptions stop.
@@ -935,20 +903,13 @@ bounded previews flag truncation. User reply frames pair each question with its
 quoted answer, recovering missing prompts by recorded IDs. They share the user
 message frame but use a dedicated Recorded answers heading, stronger question
 text, and inset answer quotes.
-Pending Codex async questions now offer one option or an always-visible single-line
-written answer below the options, with an explicit Submit action. Focusing or typing
-selects the written answer; switching to an option preserves the text draft.
-Host-authoritative status/submission commands validate
-catalog ownership, async item IDs, unanswered state, choices, and envelope limits.
-Delivery steers the owning Desktop turn through the observed version-1 IPC
-method; no fallback starts a new turn. In-memory per-question claims cover
-pending/accepted/uncertain delivery and clear only for definite non-delivery or
-resolved source state. Desktop, HTTP, and encrypted Hub clients share commands
-and control gates. Session shares remain read-only.
-Viewer-scoped drafts survive card closure/session switching within 128 recent
-requests, without browser persistence. Acceptance waits for recorded live replies;
-uncertain delivery never retries automatically. Blocking questions and historical
-requests remain read-only. Blocking answers need live server-request discovery.
+Question cards become actionable only for a matching pending live callback.
+The client must echo the exact runtime, instance and interaction IDs. The
+service verifies ownership, question IDs and answers again before delivery.
+Viewer-scoped drafts survive card closure and session changes within 128 recent
+requests. They stay in memory and are scoped to the callback. Uncertain
+delivery never retries automatically. Recorded-only questions and session
+shares remain read-only.
 Sidebar badges and session notices show **Input required** for explicit blocking
 requests and **Question available** for async/unknown blocking requests. They
 remain visible after read acknowledgement; exact question-ID replies resolve
@@ -1003,8 +964,6 @@ tokn-session resume --source codex <session-id>
 tokn-session create --source opencode --executor "tokn-gateway proxy opencode --npx --" "create a todo app"
 tokn-session append --source opencode --executor "tokn-gateway proxy opencode --npx --" --session <session-id> "next turn"
 tokn-session append --source opencode --executor "tokn-gateway proxy opencode --npx --" --continue "next turn"
-tokn-session-relay zeromq
-tokn-session-relay stdout
 cd apps/discord-pet && bun run login
 cd apps/discord-pet && bun run start
 cd apps/pet && bun run start
@@ -1021,9 +980,9 @@ ZCode, and DSH; WorkBuddy is deliberately deferred. See [event semantics](event-
 for source evidence and provider-specific state/measurement differences.
 The viewer projects correlated observations into one expandable card outside
 work trajectories, with a stable first-record key, readable summary, scoped
-token measurements, and optional Relay-native contributor detail. Compaction
+token measurements, and optional native contributor detail. Compaction
 does not complete a turn or count as unread conversation; terminal-pet ignores
-it for activity/focus. Existing Relay follow/cache updates carry the event,
+it for activity/focus. History updates carry the event,
 including when native is off. Earlier transcript content remains visible.
 Codex checkpoint/completion correlation survives its validated snapshot metadata
 and accounting, with session/turn guards; both native contributors remain inspectable.
@@ -1039,91 +998,19 @@ HTTPS/WebSocket termination and a loopback systemd service for the Hub and
 browser UI. Keep host identities, rendered configurations and operational
 records outside the repository. Persistent state stays outside versioned releases.
 
-Desktop **Machines → This machine → Host this computer** now owns optional
-hosting for the app lifetime. Machines opens a floating hosting dialog; local
-and remote session connection panels show its status and quick on/off switch
-for this computer. One desktop provider retains status across navigation;
-dialog dismissal clears pairing secrets and restores keyboard focus. The panels
-keep configuration on Machines and report externally owned connectors with a
-disabled switch. The floating dialog reports the installed macOS API and connector
-independently, including an orphaned API that still owns the indexer. Verified
-external stop unloads the connector before the API for this login. Remove background
-hosting confirms removal, unloads both, and removes their verified LaunchAgent files
-so they do not start at login; saved identity, pairing trust, and binaries remain.
-Unknown services stay manual. Definition, loaded arguments, and the complete launcher
-shape are verified before either service changes; partial failures publish current status. Status checks inspect ownership locks and the saved Hub for
-older connectors; the Hub’s explicit 502 “Host is offline” response is offline,
-while unrelated gateway failures remain unavailable. Visible
-clients refresh status every 15 seconds and on focus. It reuses `~/.tokn/sessions/hub` trust, offers Hub/name and
-remote-input settings, Start/Stop, status events, and an on-demand pairing
-reference/QR/URI/current-code display. Secrets stay in the local command response
-and are cleared from display when hidden. The Desktop connector uses an
-ephemeral loopback listener on the daemon's Viewer API with a separate hosted
-credential and keeps its endpoint in memory. App exit stops hosting and leaves
-the local daemon running.
-Shared `host_setup` prepares CLI/app profiles; connector ownership locks prevent
-updated processes from competing. The app also probes the saved Hub's secure
-route for older online connectors before modifying configuration, and refuses
-silent takeover. Saved-host startup requires that check to succeed. Hosting
-starts explicitly on each app launch. See [desktop hosting](hub-pairing.md#host-from-the-desktop-app).
+Desktop **Host this computer** shares the CLI’s connector profile and
+ownership lock. The app checks for a running connector before hosting. The
+macOS dialog can stop and remove verified background services. Closing the
+app stops its connector and leaves the local daemon running. The CLI’s
+`connect --daemon` rebinds the hosted endpoint after daemon replacement.
 
-Remote app/browser clients use the Hub for discovery, pairing and encrypted
-WebRTC negotiation, then prefer direct connections with encrypted Hub relay
-fallback. `hub-transport` supplies a bounded record interface for future native
-tunnels. Web, remote desktop, the local viewer proxy and Apell share concurrent
-viewer requests and live events on one authenticated channel per active
-physical path. Device grants are checked for every request. Discovery and
-direct negotiation reuse the relay channel. Switching to a direct channel
-authenticates its pinned host once. Direct peers survive Hub reconnects, and
-event streams can resume without resubmitting commands. No public STUN service is enabled by default;
-host `--stun-server` settings persist and reach authenticated clients. The panel
-shows Direct/Relayed separately from encryption. See [transports](hub-transports.md).
-Hub serves the browser UI and forwards encrypted records when needed; endpoints run the shared Rust pairing/Noise
-implementation (`hub-client-core`, compiled to WASM for browsers).
-`connect --hub …` saves UUID/keys/config, displays a local TOTP setup QR, and
-prints a machine reference `UUID@host_public_key`. Open the Hub URL or choose
-Hub in the app, then enter the machine and authenticator code. The host verifies
-pairing with HMAC-SHA-256. App pairing grants persistent access using owner-only
-native key files. Browser TOTP pairing only grants five-minute passkey enrollment;
-passkey sign-in grants at most eight hours to a fresh in-memory tab key. New tabs,
-reloads, and reopened windows require sign-in; live-tab network reconnects retain
-authorization. IndexedDB v2 holds metadata/pins only and deletes legacy secrets.
-Pagehide clears active content and keys; BFCache restoration reloads. Host state
-v2 distinguishes native, browser enrollment, and browser session grants. Version-one
-host state fails closed and its SHA-1 upgrade command is removed. Owner-signed
-invitations, owner-key generation, grant/revoke CLI commands, and plaintext Hub
-tunnels are removed. Supported access uses account-owned hosts, pairing v2,
-SHA-256 authenticators, and host-verified device/passkey authorization.
-The authenticator CLI also shows its saved machine reference and current TOTP
-with seconds remaining in trusted-terminal output, plus the full setup URI and
-explicit manual settings/mismatch guidance; exports stay Base32-only.
-Reference lookup reads existing keys without generating replacements.
-Enrolled host-owned passkeys authorize tab keys on their original Noise
-channel; a new device needs the full machine reference to pin the host first.
-Native passkey prompts use the Hub browser origin and a one-shot loopback form
-callback carrying only the credential. Hub administration lives at `/admin`.
-Account registration assigns permanent `username:host` addresses.
-Exact public lookup returns routing metadata, never a Noise key;
-UUID/key pins remain authoritative. Addresses survive revocation as reservations
-and cannot move between hosts. Machines separates saved-machine reconnects
-from code/passkey onboarding; its panel shows the machine, Hub, and encryption state.
-Legacy saved UUID pins remain valid. First-device passkey access still requires a
-trusted `UUID@key` or `username:host@key` reference.
-Browser code delivery trusts Hub; a malicious code publisher can read decrypted
-content even though the relay cannot decrypt traffic. The optional installed
-`client` helper uses current pairing and encrypted access.
-Switching cancels requests and streams; host-local
-revocation is rechecked every second. Agent input requires saved host
-`--allow-control`; `--allow-control=false` disables it. Seed import/export supports
-user-managed synchronization; replay and five-attempt/five-minute limits persist
-per host. Same-seed hosts share enrollment trust, not asymmetric identities.
-SPAKE2/HKDF/HMAC pairing is experimental and unaudited; normal traffic uses Noise
-IK. Hub registrations have bounded capacity/rate and persistent UUID tombstones.
-Hub machine access uses host-verified pairing. See [onboarding](hub-pairing.md)
-and [Hub administration](hub.md). Remote connections
-require HTTPS termination; the host API stays on loopback. Browser builds need
-the `wasm32-unknown-unknown` Rust target and pinned `wasm-bindgen-cli` 0.2.126;
-`pnpm build` generates bindings before bundling them.
+The connector accepts grants only for its saved `host-enrollment.json`
+receipt. It checks device access on every stream and clears grants if the
+Hub disconnects. Browser and desktop negotiate direct WebRTC on the
+encrypted relay. Each physical carrier authenticates the pinned host and
+multiplexes requests and events. Device revocation cuts off both carriers.
+See [encrypted access](hub-e2ee.md) and [transports](hub-transports.md).
+
 The Hub viewer-route allowlist includes session open and release, scoped event streams,
 resource details, inspection and lease renewal. Encrypted tunnel tests cover forwarding request bodies.
 
@@ -1131,8 +1018,8 @@ resource details, inspection and lease renewal. Encrypted tunnel tests cover for
 
 Desktop Local sends Tauri commands to the per-user daemon, which owns `viewer-core` and streams events back.
 The desktop app starts in Machines on a new installation, with This machine and
-remembered remote machines. It reopens the last successful Local or Hub selection;
-opening a different Hub only browses its saved machines. Navigation preferences
+remembered remote machines. It reopens the last successful Local, Hub, SSH or WSL selection.
+Opening a different Hub shows its current machine directory. Navigation preferences
 store Hub origins and UUIDs, while device identities remain in their existing
 trust stores. Local initialization is lazy, retryable, and independent of Hub
 access; failed or canceled opens keep the last successful selection. Viewer
@@ -1140,6 +1027,15 @@ requests, pagination and events capture their machine transport so delayed work 
 Hub mode uses `hub-remote` through async Tauri commands/events; browser Hub mode
 uses WebRTC with encrypted WebSocket fallback. Both select one machine and share the same
 viewer command interface, host-scoped caches, cancellation, and live updates.
+Windows Desktop **Machines → WSL distributions** discovers installed distributions
+and reuses the Linux user's registered Viewer endpoint. A cold open runs
+`tokn-session daemon start` in WSL. The shared loopback client checks each
+socket before sending credentials. Only a successful live subscription updates the
+startup selection. See [WSL connections](wsl-connections.md) and run
+`scripts/test-wsl-viewer.sh` inside WSL for a native round trip. Tauri embeds
+the Common Controls v6 manifest in the Windows app. For MinGW Desktop library
+tests, place Tauri's `windows-app-manifest.xml` beside the test executable as
+`<test>.exe.manifest` along with the matching `WebView2Loader.dll`.
 On Unix, Desktop **Machines** and `tokn-session runtime --ssh <alias>` can
 connect through OpenSSH. A remote bootstrap starts or reuses a user-owned
 viewer service. A running daemon publishes the same supervisor's inventory
@@ -1167,12 +1063,10 @@ the discovered catalog before history can be read. Browser tokens stay in memory
 switching machines aborts old requests and clears the UI. SSE reconnects trigger
 catalog/timeline refreshes. Desktop does not consume HTTP for local viewing.
 
-The embedded session service reads local provider data. External mode
-connects to `tokn-viewer-api snapshot` and uses its advertised providers.
-The indexer handles the other providers. Standalone stdout and ZeroMQ
-feeds are independent of the Viewer.
+The embedded session service reads the host's indexed sources. The
+loopback snapshot endpoint serves independent local tools.
 
-Unchanged Relay status is not rebroadcast. Browser reconnects refresh progress/status
+Unchanged reader status is not rebroadcast. Browser reconnects refresh progress/status
 and catalog/timeline, establishing a fresh progress baseline after restarts. Session
 windows expose `follow_error` while retaining last-good cards during follower retries.
 
@@ -1201,7 +1095,7 @@ reuse one JSONL normalizer per session. Appends decode new complete lines;
 replacement/truncation starts an atomic generation. OpenCode/ZCode reconcile raw
 DB/WAL snapshots and reuse unchanged records/checkpoints. Unrelated changes are
 silent; suffix appends preserve generations, while edits/deletions/reordering
-reset them. See [snapshot protocol](relay.md#local-snapshotfollow-service).
+reset them. See [snapshot protocol](session-snapshots.md).
 
 Codex paginated rollouts can reference earlier physical files through
 `session_meta.history_base`, including after a native revert. CLI and viewer
@@ -1234,7 +1128,7 @@ histories now retain a normalizer and active byte cursor, returning only new
 complete rows on append. Replacement, truncation, same-size edits, and changed
 history guards rebuild atomically. Local cache hits stat resolved dependency
 paths instead of rediscovering history. Plain rollouts retain incremental
-decoding; standalone Relay feeds remain per-file. The native append-only
+decoding. The native append-only
 assumption and measured limits are in [viewer performance](viewer-performance.md).
 
 Embedded sources use durable index queries for lists, search, trees,
@@ -1272,10 +1166,9 @@ credits; failed/cancelled writes roll back. These replace the old per-history
 128 MiB journal gate. Catalog and retained client-window payloads remain bounded
 at 128 MiB, independently of the journal and source; wire records remain 8 MiB.
 
-Reader settings choose `automatic` or `external` and an optional native
-inspection policy. Changing the source retires the old snapshots.
-A transient failure preserves the last committed window. The viewer
-does not own an external service's lifetime.
+Reader settings control native inspection only. The local desktop persists
+`include_native` in `~/.tokn/sessions/viewer/reader.json`. A transient failure
+preserves the last committed window.
 
 Live updates refresh loaded timeline/trajectory items even when scrolled up,
 retaining the reading position; New activity jumps to latest. Reading positions
@@ -1301,309 +1194,39 @@ slot keeps its disclosure choice while its child data is replaced. Fresh child
 pages preserve the previously loaded count instead of reverting to 40 rows;
 old selection/detail identities are invalidated at that commit. Failed resets
 retain the view and retry as replacements. Native remains optional and bounded in
-Inspector. Automatic now uses durable indexed unread tracking; External unread
-tracking remains process-local. The snapshot service can patch compatible
-OpenCode and ZCode rows in place and preserve generation-scoped keys.
+Inspector. Unread tracking uses the durable index. The snapshot service
+can patch compatible OpenCode and ZCode rows in place and preserve
+generation-scoped keys.
 
-`tokn-session-relay` follows Codex, Pi, OpenCode, ZCode, Qoder, Grok Build,
-WorkBuddy, and DSH. It requires an output subcommand:
+## Pets
 
-```sh
-tokn-session-relay zeromq --bind tcp://127.0.0.1:5556
-tokn-session-relay stdout --format summary
-```
+The [supervisor](../apps/pet/README.md), [terminal](../apps/terminal-pet/README.md)
+and [Discord worker](../apps/discord-pet/README.md) use the private
+`apps/pet/client` Rust executable through `apps/shared/session.ts`.
+The SDK connects to or starts the local Tokn daemon. It subscribes before
+listing running sessions and sessions needing input. It uses session
+notifications, history invalidations and committed windows for live activity.
+A reconnect starts a silent baseline. The supervisor applies rules and
+per-worker queue limits. The terminal pins a session key when editing begins.
+Only explicit input checks capability and submits a UUID-bound message.
+Lost acknowledgements trigger a receipt lookup. Discord only posts visible
+root prompts and final replies. Repository filters use recorded Codex
+metadata, never a folder-name guess.
 
-All output modes and the automatic viewer child share provider-owned root
-resolution, including environment overrides. Use `--codex-dir`, `--pi-dir`,
-`--opencode-dir`, `--zcode-dir`, `--qoder-dir`, `--grok-dir`,
-`--workbuddy-dir`, or `--dsh-dir` for explicit
-roots. Codex includes active/archive roots by default. Existing sessions seed
-without replay; `--poll-interval`, `--replay=<count>`, `--replay-all`, and
-`--native` remain shared feed options.
-
-ZCode reuses the OpenCode SQLite cache with distinct provider identity.
-WorkBuddy and DSH expose grouped source snapshots; changed files currently
-reload and normalize, while unchanged revisions are cached. WorkBuddy also
-tracks catalog DB/WAL changes. DSH supports plain/concatenated Zstandard logs,
-preserves packed native rows, filters inherited subagent events, and resets
-follow generations when assembled output revises earlier chunks or usage.
-Complete JSONL lines are required; malformed rows/compressed frames never
-commit partial snapshots. The source/decoded DSH and serialized snapshot
-limits are 128 MiB. Incremental WorkBuddy/DSH decoding is a remaining
-performance opportunity. Shared pet activity deduplication covers their
-mutable records as well as OpenCode/ZCode.
-
-Native filesystem watching is registered between the initial file snapshot and
-the EOF-seeding pass, so appends during startup remain visible. The periodic
-scan is a 30-second fallback for missed notifications and roots created after
-startup in standalone Relay feeds.
-Watcher notifications retain and coalesce their affected paths, so
-normal updates inspect only changed files instead of rescanning every session.
-The callback inbox bounds unique paths and coalesces bursts before scanning;
-overflow requests a full recovery scan. Discovery skips nested directory
-symlinks to avoid loops, while configured symlinked roots still work.
-OpenCode/ZCode are watched non-recursively at its data directory plus the database and
-SQLite WAL file; its transient SHM index is deliberately excluded because
-readers can update it and feed their own watcher notifications back into the
-relay. Unrelated logs, snapshots, and auth files do not trigger database work.
-macOS uses the kqueue backend because FSEvents can omit these session-file
-writes. Native watcher creation, registration, or runtime failure retires the
-backend and reports one warning while Relay continues at its configured polling
-interval (30 seconds by default for the standalone feed).
-This includes macOS descriptor exhaustion on large recursive session trees.
-Partial registrations are released before session discovery; failed backends
-are not repeatedly recreated. The viewer's independent FSEvents index watcher
-and provider-local recovery continue to refresh its snapshots.
-Newly discovered or replaced files emit all normalized events beginning at the
-third-most-recent message by default. `--replay=<count>` changes that window,
-while `--replay-all` emits every complete record. These replay options only
-apply to files discovered or replaced after startup.
-
-`stdout` supports `--format pretty|summary|json` and defaults to `summary`.
-Human-readable formats include the event timestamp, Codex Desktop project name
-when available, abbreviated session id, and message id/parent when available.
-Pretty output also prints the full session context before the first event
-observed for each session. `--color` adds ANSI color to human output. JSON
-remains colorless `SourceRecord` JSONL even when `--color` is present. JSON
-flushes after each record, human output after each event; diagnostics stay on stderr.
-
-`zeromq` binds `tcp://127.0.0.1:5556` by default. Each publication is a two-frame
-ZeroMQ message:
-
-1. `codex.<session_id>`, `pi.<session_id>`, or `opencode.<session_id>` topic
-2. serialized `SourceRecord` JSON
-
-`SourceRecord` wraps zero or more ordered `AgentEvent`s in `events`, with a
-source-scoped `record_id`, `operation`, optional sibling `native` (opt-in),
-source path, topic, and `SessionContext`. This replaces the single `event`
-wire field; all bundled pets migrate together via `apps/shared/relay.ts`.
-JSONL lines stay atomic; OpenCode messages plus parts are replacement snapshots
-keyed by message ID, with removals for deleted messages in observed sessions.
-See [Relay records](relay.md) for the contract and snapshot/resync limitations.
-Context includes session id, optional parent/title, cwd and
-start time, optional agent path/nickname/role, plus a project object. That
-object carries the distinct `project_name`, `folder_name`, and
-`repository_name` fields as well as the existing folder path, repository URL,
-branch, commit, and compatibility `name`. For Codex sessions, `project_name`
-comes from Codex Desktop's optional `.codex-global-state.json`: direct thread
-assignment wins, then parent-thread assignment, then the longest matching
-workspace root. Relay reloads this catalog when the file changes. Missing or
-malformed Desktop metadata does not stop Relay.
-`folder_name` comes from the cwd basename and `repository_name` from the Git
-remote. Agent metadata comes only from the first session header, including its
-thread-spawn source when needed. Missing paths remain null for root and
-subagent sessions; the relay does not derive `/root`. Title is never invented
-when the provider file does not contain one.
-
-Pretty session context shows `agent_path` only when it is present and not
-`/root`. Summary lines include the same paths as `agent=<path>`. JSON preserves
-the recorded value unchanged, including null or an explicit `/root`.
-
-The relay publishes all normalized events, including reasoning, tool calls,
-errors, lifecycle events, and unknown provider-native shapes. It buffers partial
-JSONL records, discovers newly created files, handles truncation/replacement,
-and combines native filesystem notifications with a periodic rescan. OpenCode
-session summaries are cached, so a database notification reloads only new or
-changed sessions on the normal path; if no summaries change, it reloads current
-sessions once to catch in-place message/part edits. A simultaneous summary
-change in another session can mask such an edit until a later fallback scan.
-New sessions use the replay window, while changed message records
-republish their whole normalized batch. JSONL updates decode each appended
-complete line once. The viewer uses the snapshot service above when configured;
-the publication modes retain their existing best-effort behavior.
-Recoverable scan failures are reported per file or provider without dropping
-successful records from that pass; failed OpenCode sessions remain eligible for
-retry. OpenCode/ZCode catalog refresh counts messages with one grouped query
-instead of a query per session. Managed hints omit transcript/native bodies,
-including source records larger than the pipe's 8 MiB frame limit.
-Watcher paths now accumulate in a bounded inbox; overflow requests a complete
-recovery scan. See [Relay I/O measurements](relay-performance.md) for the
-first baseline comparison and benchmark driver. A later
-[I/O reduction pass](relay-io-reduction.md) reuses one SQLite connection
-for an OpenCode/ZCode catalog and its selected sessions, removing repeated
-database opens and page reads, including during the all-session fallback for
-timestamp-free part edits. Full record loads reuse messages for counts and
-untitled previews. JSONL scans now use one metadata lookup per tracked file.
-Codex/Pi directory notifications avoid a second metadata probe for discovered
-rollouts, and startup reuses each header file handle to check only the final
-byte of newline-terminated files before following at EOF. Stateful Codex feeds
-silently restore the original prefix once on the first append, retaining
-pre-start question/tool/compaction correlation and current cwd. Idle startup
-stays cheap; the first active append pays for that prefix read, and later
-appends remain incremental. Mutable pet activity matching compares event
-occurrence counts rather than array slots, so shifted context events do not
-replay unchanged replies. Metadata errors
-retain file state for retry.
-The database is opened read-only with WAL visibility and an immutable fallback;
-the relay never runs provider migrations.
-
-The shared feed runs in `tokn-session-source` as `SourceFeed`. `FeedConfig`
-controls provider roots, native inclusion, new-file replay, and the periodic recovery interval.
-Library consumers call `next_update().await`; notification and scan failures
-that can be retried are returned as warnings alongside `TailUpdate.records`.
-
-## Discord Pet
-
-`apps/discord-pet` is a Bun/TypeScript application that consumes Relay JSONL
-and mirrors root Codex and Pi conversations into Discord. By default it runs
-an incremental workspace Relay build and spawns
-`tokn-session-relay stdout --format json`; `--stdin` consumes an existing
-pipeline instead. It reads `~/.tokn/pet/discord.yaml`, validates the bot and
-configured guild/channel through Discord's REST API, and creates one public
-thread per root session. It publishes root user messages and final assistant
-messages only. Commentary, reasoning, tools, and child sessions are ignored.
-
-The YAML contains `bot_token`, `guild_id`, and `channel_id`. Thread mappings are
-persisted beside it, so later turns continue in the same thread after a process
-restart. The default config uses `discord-state.json`; named configs derive
-distinct state filenames. Discord embeds are split against the platform's
-UTF-16 length accounting, mentions are disabled, transient requests and rate
-limits are retried, and the token is never logged. The bot needs no privileged
-intents.
-
-`bun run login` from `apps/discord-pet` is the preferred configuration path. It
-first walks through Guild Install and waits for the bot to appear in the server,
-then prints where to obtain the bot token and Discord IDs. It hides token input,
-asks before replacing an existing file, validates that the authenticated bot
-can access the channel and that the channel belongs to the configured guild,
-then writes the YAML with owner-only permissions. The validated identity is
-also recorded as optional `bot_username`; configs created before that field
-remain valid. `--config` overrides the destination.
-
-Existing files start at their snapshotted EOF. Newly discovered files use the
-relay's three-message replay window so the first prompt is not missed. See
-`apps/discord-pet/README.md` for setup and permissions.
-
-## Pet Supervisor
-
-`apps/pet` is the high-level Bun supervisor. It owns one Relay stream, evaluates
-declarative fan-out rules, and delivers matching `RelayEvent`s to bounded,
-serial queues for in-process async worker objects. Downstream workers are not
-subprocesses. The initial worker types are terminal and Discord; multiple named
-Discord workers may each reference a different credential/channel YAML and use
-independent persistent thread maps.
-
-The checked-in `pet.example.yaml` sends the complete Relay stream to terminal
-so its state inference retains tool, reasoning, error, and lifecycle context.
-It sends root user messages and final assistant messages to `discord_volty`
-only when `SessionContext.project.repository_name` matches the case-insensitive
-glob `volty*`. Rules fan out, AND fields inside one `when`, OR values inside
-arrays, deduplicate targets, and drop events with no match.
-
-Workers expose `start`, `handle`, and `stop`. A failure handling one event is
-reported without poisoning later queue work. The default per-worker capacity is
-256; full queues backpressure Relay consumption rather than dropping events.
-Terminal `q`/Escape aborts the shared source and shuts every worker down.
-
-## Terminal Pet
-
-`apps/terminal-pet` is a Bun/TypeScript prototype that consumes Relay JSONL and
-shows one graphical terminal companion beside a multi-session roster. It runs
-an incremental workspace Relay build, then spawns
-`tokn-session-relay stdout --format json`, or accepts an existing stream with
-`--stdin`.
-
-The reducer keeps a session graph keyed by Relay topic. Root tasks are rendered
-as project-labelled families, with active and recent subagents nested beneath
-them by `parent_session_id`. Provisional child rows appear as soon as a parent
-reports `agent_activity.started` and reconcile when the child's own Relay topic
-arrives. Child urgency bubbles into the root summary while automatic focus
-stays on the actionable child. `interacted` is only an annotation;
-`interrupted` becomes a recent Interrupted outcome rather than falsely showing
-Blocked. Stable agent activity is deduplicated by provider and event id, and
-provider occurrence times prevent replayed old activity from looking current.
-
-Within each family, state still uses
-`needs_input > blocked > ready > running > idle`, followed by idle sessions
-that were inferred Ready or Interrupted in the last five minutes. Up/Down or
-`j`/`k` selects another session by topic, `a` restores automatic focus, and
-`Enter` opens a composer for the focused session. A second `Enter` submits the
-message and `Escape` cancels it. Pi input records the observed Relay path,
-resolves the live bridge descriptor, and submits an `auto` request to the
-owning Pi process's Unix socket. Idle input starts immediately and busy input
-enters Pi's follow-up queue. Root Codex input first uses the Desktop IPC owner.
-A missing/refused IPC endpoint or explicit `no-client-found` response falls
-back to one `codex exec resume` turn with the prompt on stdin; ambiguous IPC
-failures never fall back. The CLI route restores the latest model and reasoning
-effort from the rollout, and `TOKN_CODEX_BIN` overrides executable discovery.
-Codex subagents and unobserved sessions remain read-only. `c` acknowledges
-the selected notification. Responsive text rows keep concurrent
-and recent sessions visible; roster rows use the state glyph plus a compact
-provider badge instead of repeating the state label. The renderer uses overflow
-windows around a manual selection so it cannot disappear off-screen. Root
-labels prefer `project_name`, then folder name, repository name, and the legacy
-inferred name. Child labels prefer agent nickname, then agent path. Wide
-terminals show the art and roster side by side, while narrow terminals become
-roster-only.
-
-States currently derive from normalized messages, reasoning, tool calls,
-errors, goals, and preserved input-request events. Codex task start/complete
-and abort records now normalize into turn lifecycle, but the reducer still uses
-leases and a short ready debounce instead of claiming authoritative runtime
-status. The recent-Ready roster is explicitly an observed-run heuristic, not an
-authoritative completion log. It includes only work seen while the pet is
-running because Relay seeds existing session files from their snapshotted EOF.
-Codex commentary messages count as progress rather than completion now that the
-normalized message delivery is preserved.
-
-Provider input bridges live under the top-level `extensions/` directory. The
-Pi bridge is an opt-in extension that starts a process-instance Unix socket for
-interactive sessions and publishes a session-scoped descriptor in a private
-runtime directory. Requests are bound to both the Pi session and live process
-generation. Idle input starts immediately; busy input defaults to Pi's
-follow-up queue, with explicit steering available. Request IDs are deduplicated
-within the bridge process. Admission only means Pi's live runtime accepted the
-input; Relay observing the resulting user message remains the authoritative
-confirmation. Terminal-pet consumes this descriptor and shares the bridge wire
-contract from `extensions/pi/lib/`; it does not fall back to a second Pi
-process when the bridge is unavailable.
-
-`extensions/codex/` now contains an isolated experiment for Codex App's private
-length-prefixed JSON IPC router. The client requires an explicit IPC endpoint:
-a Unix socket on macOS/Unix or a local Windows named pipe. Platform discovery
-maps `$CODEX_HOME/ipc/ipc.sock` on Unix and `\\.\pipe\codex-ipc` on Windows.
-The client sends the observed version-2 `thread-follower-start-turn` request
-(Desktop build 26.901.41123), using the rollout thread id as `conversationId`
-and `turnStart.request.threadId`. The version-1 `turnStartParams` shape no longer
-matches that build. Requests allow the router's ten-second owner-discovery
-window to complete. An isolated fake desktop
-router exercises client initialization, owner discovery, forwarding, and the
-successful response path over the native transport on Linux, macOS, and Windows
-CI. Fake-router error responses are tested on Unix only because Bun 1.3.13 does
-not flush those server-side named-pipe responses on Windows. Its
-lab owner can forward accepted input to a standalone `codex app-server` under a
-temporary `CODEX_HOME`; the local smoke passes with `deepseek-v4-flash` at
-`http://localhost:4141/v1`. These are protocol and transport regression tests,
-not general compatibility guarantees for future Codex App builds. Real IPC
-delivery has been observed in persisted rollouts; that alone does not validate
-Desktop rendering, which also requires `text_elements` on text inputs.
-Model and effort overrides require a version-1
-`thread-follower-update-thread-settings` request before start-turn; inline
-start-turn fields are silently replaced by the owning window's current settings.
-The update is retained for subsequent turns. Terminal Pet uses the client for
-root Codex session input and falls back to non-interactive CLI resume only when
-the endpoint is unavailable or no App window owns the session. The desktop IPC
-contract is private and must remain a fail-closed
-compatibility transport rather than being treated as a supported app-server
-API.
-
-Rendering uses Kitty graphics where available, the Kitty local-file protocol
-in iTerm2 3.6+, and a truecolor ANSI half-block fallback. Wide mode includes a
-focused-session detail panel with the current activity kind/detail, age, and
-working directory when available; narrow modes preserve the compact roster.
-`bun run dev` cycles through states for art iteration; `bun run check` runs
-strict TypeScript and Bun tests. The checked-in Hachiware frames are explicitly
-prototype-only fan art and must be replaced before publishing or distributing
-the project.
+Install the Bun workspace with `cd apps && bun install --frozen-lockfile`.
+The Viewer uses its own pnpm workspace. Run `bun run check` in each pet
+app and `bun run test:daemon` from `apps/pet`
+on Unix. The daemon smoke uses synthetic history, a temporary home and a
+fake Discord destination. No provider login is required.
 
 ## Desktop Session Viewer
 
 The viewer switches to a native modal session drawer at 860px, preserving the
 mounted sidebar across resizing, containing keyboard focus, and focusing search
 on open. Provider filters wrap and include a reset action. Both desktop and browser reserve
-remaining height for the timeline. Relay controls live in the bottom status bar
+remaining height for the timeline. Reader controls live in the bottom status bar
 and open a floating Connection panel; index status is also a clickable panel
-trigger. Browser, Hub and paired-host connections use the same bottom placement,
+trigger. Browser, Hub and installed client connections use the same bottom placement,
 with host switching and sign-out actions in their Connection panel. Panels dismiss
 on Escape, outside click, or keyboard focus leaving.
 Session rows show a title, distinct preview, provider and recency rather than
@@ -1620,19 +1243,16 @@ conversation, and keeps reasoning, tools, metadata, errors, and unknown events
 inspectable. A failure in one provider is
 reported without preventing the other providers from loading.
 
-The conversation footer sends multiline messages through native Rust live-input
-transports in `viewer-core`, shared by Tauri and authenticated HTTP commands.
-The Desktop route for root Codex tasks uses the owning client through legacy
-local IPC. Text inputs include `text_elements: []`, which the Desktop renderer
-requires to render the optimistic turn.
-Some Desktop launches lack this endpoint. A socket file can also exist without
-accepting connections. The viewer reports the missing and refusing endpoint
-conditions separately. When the composer and connection selector report the same
-condition, **Retry connection** rechecks both.
+The conversation footer sends messages through the session service on the
+selected host. Codex shows **History**, **Connected**, **Running** or
+**Unavailable** from passive host status. Configure the runtime in Settings.
+First Send can bind a session through the Codex app-server. Stop requires the
+current host-issued target. Viewer, SDK and Hub have no per-thread transport
+preference or switch command. Staged images can be released once the runtime
+has the bytes.
 Existing Pi sessions use their exact live session's opt-in input bridge;
 locally created viewer-owned Pi sessions use their managed RPC process. Both
-start idle turns or queue busy follow-ups. Other providers, Codex subagents, and External snapshot
-mode are unavailable. Catalog membership and a fresh source header validate
+start idle turns or queue busy follow-ups. Catalog membership and a fresh source header validate
 every target. Availability checks do not submit input. Drafts stay in memory
 per session; Cmd/Ctrl+Enter sends. Admission clears the draft, while uncertain
 delivery retains it and requires explicit editing before another send; the
@@ -1789,12 +1409,8 @@ Processes sharing an index must use the same provider-root configuration; use
 separate `--index-path` values for different source sets. Detailed active-provider
 progress and errors currently belong to the owner; followers expose shared
 ownership and durable queue counts, not the owner's live progress snapshot.
-External mode releases the native lease and continues querying its chosen server.
-
-Relay records are bounded advisory indexer hints: Codex/Pi target changed paths;
-other providers request provider-local discovery. A lagged Relay hint receiver drops
-its historical backlog instead of escalating it to a global catalog; native file
-watchers and periodic recovery cover missed feed events.
+The indexer uses provider file watchers, targeted discovery and periodic
+recovery. The selected history reader has its own independent wakeup.
 
 The viewer also keeps a process-local operational snapshot for its one index
 scheduler. It contains only a monotonic string revision, provider identities
@@ -2007,7 +1623,7 @@ subtype-specific unknown events.
   also work. Compressed files support concatenated frames. Invalid JSON,
   corrupt/truncated frames, invalid packed runs, and unsupported format versions
   are reported, never repaired. Current `.segments/sessions.sqlite` traces use
-  the database path plus exact native session ID; Client/Viewer/Relay also track
+  the database path plus exact native session ID; the client and reader also track
   its WAL. CLI create/append remain unavailable; Viewer input uses Gateway.
 - Codex reads JSONL and `.jsonl.zst` from `sessions` and `archived_sessions` below a valid,
   non-empty `$CODEX_HOME`, falling back to the platform home directory's
@@ -2198,8 +1814,7 @@ Codex `event_msg.thread_settings_applied` maps to
 `session_settings_applied`. The normalized event exposes a compact settings
 snapshot and retains the provider-native snapshot for JSON consumers. Human
 rendering intentionally omits permission internals and embedded developer
-instructions. The relay updates `SessionContext.cwd` when these settings change
-without replacing the session's original project metadata.
+instructions.
 
 Codex `event_msg.sub_agent_activity` maps to `agent_activity`. Its
 `agent_thread_id` and `agent_path` identify the target of the activity, so the
@@ -2208,7 +1823,7 @@ optional and is not inferred from the containing rollout because child files
 can include copied parent history. Human output therefore says `interaction
 with /root` unless an actor is independently known. The first Codex
 `session_meta` owns the rollout; later copied session headers do not replace
-the normalizer or relay session identity.
+the normalizer or session identity.
 
 Reusable display formatting lives in `crates/render`. It uses `core` and the session engine. The CLI uses it for linear output and the interactive browser uses its `EventDisplay` rows for collapsed summaries and expanded detail.
 
@@ -2345,20 +1960,17 @@ OpenCode has the first live-output normalizer: `OpenCodeLiveNormalizer` parses `
 ## Known Gaps
 
 - No `attach` command yet.
-- WorkBuddy supports historical reads and Relay watching. WorkBuddy and DSH
+- WorkBuddy supports historical reads and passive watching. WorkBuddy and DSH
   have no CLI create/append. DSH Viewer input uses native Gateway, retaining
   explicit legacy ApiProxy attachment.
 - Codex and Pi have normalization fixtures. OpenCode now has wire-format
   fixtures plus adapter/source regression tests; full SQLite-backed CLI golden
   tests are still missing.
-- Relay's ZeroMQ `PUB/SUB` mode intentionally has no persistence or
-  delivery acknowledgement; subscribers that are disconnected can miss events.
-- The terminal pet cannot distinguish every runtime state authoritatively until
-  provider task lifecycle and interaction events are represented in `AgentEvent`.
+- Pet activity is best-effort. A reconnect starts a new baseline. A previously
+  unseen session with no reliable record or creation timestamps can only
+  report undated appends once the client observes a boundary.
 - Arbitrary Pi history adoption still requires a compatible live bridge or
-  viewer-owned Pi runtime. Without Relay, selected timelines refresh from the
-  durable index and historical source reads. Relay snapshot/follow supports
-  all historical providers. Relay unread tracking is not persisted yet.
+  viewer-owned Pi runtime.
 - Viewer session-file relocation is deliberately conservative. Repeated or
   overlapping moves can make the retired source ambiguous, in which case the
   later path is treated as a new row instead of transferring prior attention.
@@ -2379,8 +1991,7 @@ cargo run -p tokn-session-cli -- list --source zcode --limit 1
 cargo run -p tokn-session-cli -- list --source workbuddy --session-dir crates/workbuddy/fixtures --limit 1
 cargo run -p tokn-session-cli -- show --source workbuddy --session-dir crates/workbuddy/fixtures wb-shell-command
 cargo run -p tokn-session-cli -- show --source opencode <session-id> --format pretty
-cargo run -p tokn-session-relay -- stdout
-cargo run -p tokn-session-relay -- zeromq
+cd apps/pet && bun run test:daemon
 cd apps/discord-pet && bun run check
 cd apps/discord-pet && bun run start -- --help
 cd apps/discord-pet && bun run login -- --help

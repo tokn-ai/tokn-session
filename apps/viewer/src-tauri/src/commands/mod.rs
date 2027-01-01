@@ -2,8 +2,6 @@
 pub(crate) mod host;
 pub(crate) mod hub;
 #[cfg(desktop)]
-pub(crate) mod hub_account;
-#[cfg(desktop)]
 pub(crate) mod local;
 pub(crate) mod preferences;
 #[cfg(desktop)]

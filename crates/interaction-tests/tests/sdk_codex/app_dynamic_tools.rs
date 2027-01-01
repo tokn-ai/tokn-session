@@ -273,7 +273,9 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   let interrupted = wait_for_app_turn(&session, &model, 6, &INTERRUPT).await?;
   drop(events);
   let mut events = ready_events(&client).await?;
-  let cancel = session.cancel_turn(Uuid::new_v4()).await?;
+  let cancel = session
+    .cancel_turn(Uuid::new_v4(), &session.control_status().await?)
+    .await?;
   assert_eq!(cancel.status, InputDeliveryStatus::Accepted, "{}", cancel.message);
   wait_for_tool_hint(&mut events, &key, &sibling_key, "interrupted call retirement").await?;
   tokio::time::timeout(Duration::from_secs(25), async {

@@ -1,7 +1,7 @@
 # Viewer API
 
-Tokn Desktop and CLI can bootstrap the remote API over SSH.
-See [SSH connections](ssh-connections.md).
+Windows Desktop can open the registered API in a [WSL distribution](wsl-connections.md).
+Unix Desktop and CLI can bootstrap the remote API over [SSH](ssh-connections.md).
 
 For one endpoint spanning multiple hosts, use the [Session Hub](hub.md).
 Each host retains this API on loopback and connects outward to the Hub.
@@ -17,7 +17,7 @@ binary can serve a browser frontend and the Viewer API independently.
 Desktop → Tauri           → local listener ─────┐
 CLI runtime commands      → local listener ─────┼→ daemon-owned Viewer API
 Desktop's Hub connector   → hosted listener ────┘
-SSH → registered hosted endpoint → daemon or standalone Viewer API
+SSH or WSL → registered hosted endpoint → daemon or standalone Viewer API
 Browser → standalone hosted listener → standalone Viewer API
 ```
 
@@ -26,9 +26,8 @@ listeners, each configured by the host with a `ViewerAccess` policy, its own
 credentials, and its own request and stream limits. Local access rejects
 requests with an `Origin` header, exposes private daemon commands, and streams
 NDJSON on `GET /api/v1/events` or a scoped `POST /api/v1/events`. Hosted access serves browser and remote clients
-with SSE and the hosted authorization policy, including scoped sharing. The
-standalone server and registered SSH endpoint use the same builder with hosted
-access.
+with SSE and the hosted authorization policy, including scoped sharing. Both
+the standalone server and the private endpoint for SSH and WSL use hosted access.
 
 The [session service](../crates/session-service/README.md) resolves indexed
 selections and manages subscriptions, revisions, scopes and navigation.
@@ -126,16 +125,17 @@ Options:
 - `--allow-origin http://localhost:1437`: allowed frontend origin.
 - `--index-path <file>`: defaults to `~/.tokn/sessions/index.sqlite`. Hosts sharing
   this file share one indexer; use a separate path for different provider roots.
-- `--native`: include provider-native Inspector records in automatic mode.
+- `--native`: include provider-native Inspector records.
 - `TOKN_VIEWER_TOKEN`: access token (also accepted through `--token`).
 
-Provider roots use the existing environment overrides in [relay.md](relay.md).
+Provider roots use the existing environment overrides in [snapshot configuration](session-snapshots.md).
 Choose **Change machine** to close requests/subscriptions and clear the viewer
 before connecting elsewhere. Only one machine is selected at a time. The
-browser does not change the server's Relay configuration.
+browser does not change the server's reader configuration.
 
-The message composer uses the API host's shared Rust session supervisor. Codex
-defaults to RPC with explicit Desktop selection; Pi retains its owned/bridge
+The message composer sends explicit actions through the
+[session service](session-architecture.md) and the host's session supervisor. Codex
+uses the configured app-server. Pi retains its owned/bridge
 driver, and configured OpenCode V2/DSH runtimes use their native adapters.
 First Send activates and binds existing work; opening history does not. The
 same API token authorizes both history access and message submission.
@@ -144,9 +144,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports Viewer protocol `7`. Clients check it
+Hosted `GET /api/v1/health` reports Viewer protocol `10`. Clients check it
 before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
-`39` on both listeners. Deploy matching builds of the host and clients.
+`42` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared service and Viewer models. Supported commands:
@@ -158,10 +158,10 @@ Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 - `subscribe_background_updates`, `renew_background_subscriptions`
 - `acknowledge_session_attention`
 - `update_session_view`
-- `get_session_index_progress`, `retry_session_index`, `get_relay_status`
+- `get_session_index_progress`, `retry_session_index`, `get_reader_status`
 - `get_session_input_status`, `submit_session_input`
 - `prepare_session_input_receipt`, `lookup_session_input_receipt`
-- `get_session_control`, `set_session_control`, `cancel_session_turn`
+- `get_session_control`, `cancel_session_turn`
 - `get_session_question_status`, `submit_session_question_answers`
 
 Session keys are admitted against the server's index before any
@@ -303,6 +303,13 @@ receipts. The standalone server keeps its recent receipts in memory.
 Disconnecting leaves admitted delivery in progress. An unknown result should
 be checked before another send.
 
+On the private daemon listener, `get_session_context` takes an opaque
+session key in `request`. The host verifies the provider, native ID and
+source path against the catalog and returns identity, parent, working folder
+and optional project labels. It never opens a runtime. Hosted and shared
+clients cannot use this command. Local `configure_reader` changes native
+inspection on the host. `get_reader_status` reports phase and settings.
+
 On the private daemon listener, `GET /api/v1/events` delivers local NDJSON.
 The SDK opens `POST /api/v1/events` with `{"subscription_prefix":"<id>"}`
 before requesting a session. This stream includes general notifications and
@@ -321,9 +328,12 @@ ID for this viewer connection. Each timeline or sidebar subscription uses
 `session-updated`, `session-list-updated` and `background-session-updated` events. When a timeline
 changes source generation during publication, `session-subscriptions-lost`
 names the subscription to reopen. An explicit reader reset sends the owner a
-`relay-changed` event and shared viewers a targeted `session-subscriptions-lost`.
-Owner streams also receive `session-notification`, `relay-status`,
-`session-index-changed`, and `session-index-progress`. Owners can use
+`history-changed` event and shared viewers a targeted `session-subscriptions-lost`.
+Owner streams also receive `session-notification`, `reader-status`,
+`session-index-changed`, and `session-index-progress`. A notification includes
+`updated_at_ms` when available. `removed: true` retires the key. A
+`history-changed` event with `reset: false` invalidates the named history.
+A reset with a null key covers all tracked histories. Owners can use
 `GET /api/v1/events` to monitor general events alone.
 
 Streams begin with `ready` and use 15-second SSE comments to keep idle
@@ -335,11 +345,11 @@ visible stale-data warning until recovery. The browser shows its
 connection state and preserves last-received data during temporary outages.
 Ctrl-C closes event streams and stops background readers.
 
-External mode uses the loopback snapshot/follow service in `tokn-session-service`.
+For local tools, `tokn-session-service` also offers a separate loopback endpoint.
 Start it with `tokn-viewer-api snapshot --bind <loopback-address> [--native]`.
 Protocol `4` carries ordered record edits and a commit. Embedded readers use
 the same transactions over bounded in-process channels. See the
-[snapshot protocol](relay.md#local-snapshotfollow-service).
+[snapshot protocol](session-snapshots.md).
 
 Session summaries include `is_running`, `has_running_descendant`,
 `unread_final_count`, and `unread_descendant_count`. These are additive to the
@@ -360,20 +370,38 @@ the original session working directory. Clients should group by `project_key`,
 falling back to `cwd` for older servers. Clients keep Recent display positions
 in memory. Cursors belong to the filters and ranking used to select the page.
 
-### Async question answers
+### History and control
 
-`get_session_question_status` accepts `session_key` and `question_request_id`,
-returning `available`, `message`, `question_ids`, and `max_length`.
-`submit_session_question_answers` additionally accepts a UUID `request_id` and
-an `answers` array. Each item contains `question_id` and exactly one of
-`option_index` or `text`. Prompts and option labels come from host-verified
-source records, never client text. Its response uses the existing input delivery
-statuses: `accepted`, `not_sent`, `pending`, or `unknown`.
+An open window reports `history_source` as `storage` or `native`.
+A Codex peer can have `native` history with `connected: false` and no
+`cancel_target`. Always check the control response before offering Stop.
+`get_session_input_status` describes message delivery. `get_session_control`
+reports `available` (readiness), `connected` (a verified live session) and
+optional `is_running` (known turn activity). The `read_only` flag distinguishes
+viewing grants and unsupported histories from a recoverable failure.
+Send can resume an available, unbound history. Both reads are passive.
+Runtime configuration belongs to the selected host.
 
-Only pending Codex async questions can be answered. The host sends the canonical
-question-reply envelope through active-turn steering. Other providers, historical
-or resolved questions, blocking requests, and session shares stay read-only.
-All remote submission paths require host and grant control permission. A status
-request from a viewing-only connection reports unavailable. Duplicate question
-submissions are guarded in memory while recorded source state catches up;
-clients must not retry uncertain delivery automatically.
+When the host supplies `cancel_target`, echo it as `target` with the same
+`session_key` and a new UUID `request_id` in `cancel_session_turn`. A `bound`
+target carries the runtime and instance IDs plus the execution ID when
+supported. A `managed` worker target carries its instance ID. An outdated
+target cannot stop a replacement.
+
+### Question answers
+
+`get_session_question_status` accepts `session_key` and `question_request_id`.
+It returns availability, the pending question IDs, size limits and, for a
+live RPC callback, a `target` containing `runtime_id`, `instance_id` and
+`interaction_id`. Pass that target unchanged to
+`submit_session_question_answers` along with both keys, a UUID `request_id`
+and an `answers` array. Include every question in a native batch once.
+An answer carries `question_id` and an allowed `option_index` or `text`.
+A selected option may include text only when the provider allows a note.
+
+The live target is required for submission. A recorded question without a
+matching pending callback is read-only. Replacing a runtime or resolving
+the callback invalidates a previously issued target. Viewing
+grants and session shares cannot submit responses. A delivery result is
+`accepted`, `not_sent`, `pending` or `unknown`. Avoid automatic retries after
+an uncertain response.

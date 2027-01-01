@@ -9,7 +9,7 @@ import {
 import { DiscordClient } from "./discord";
 import { login } from "./login";
 import { DiscordPet } from "./pet";
-import { followRelay } from "./relay";
+import { PetClient, withShutdown } from "@tokn/pet-client";
 
 try {
   const command = parseArgs(process.argv.slice(2));
@@ -42,8 +42,9 @@ async function run(command: RunCommand): Promise<void> {
     config.channel_id,
     statePath(command.config)
   );
-  process.stderr.write(`Discord pet authenticated as @${username}; following Relay events.\n`);
-  await followRelay(command, (event) => pet.process(event));
+  process.stderr.write(`Discord pet authenticated as @${username}; following daemon sessions.\n`);
+  const sessions = new PetClient(command);
+  await withShutdown(({ signal }) => sessions.follow((event) => pet.process(event), { signal }));
 }
 
 function errorMessage(error: unknown): string {

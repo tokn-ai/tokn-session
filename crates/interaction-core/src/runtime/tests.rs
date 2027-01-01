@@ -1049,6 +1049,8 @@ async fn exact_binding_recovery_preserves_a_native_app_call_and_leaves_sibling_p
 #[tokio::test]
 async fn coordinator_overflow_fences_normal_operations_and_recovers_only_exact_resident_bindings() {
   let (mut runtime, shared) = fixture();
+  // A managed child always requires an explicit close, even if the host opts in.
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
   Arc::get_mut(&mut runtime.0).unwrap().host.profile.ownership = Ownership::Managed;
   let (coordinator_events, receiver) = broadcast::channel(4);
   *shared.coordinator_events.lock().unwrap() = Some(receiver);
@@ -1326,7 +1328,11 @@ async fn zcode_suspended_recovery_requires_confirmed_activation_and_restores_onl
   assert!(runtime.pending_app_tool_calls(selected).await.is_err());
   assert!(
     runtime
-      .execute_binding(selected, uuid::Uuid::new_v4().to_string(), Command::CancelTurn)
+      .execute_binding(
+        selected,
+        uuid::Uuid::new_v4().to_string(),
+        Command::CancelTurn { execution_id: None }
+      )
       .await
       .is_err()
   );
@@ -1405,7 +1411,7 @@ async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
   );
   assert!(matches!(
     runtime
-      .execute_binding(&binding, request_id(), Command::CancelTurn)
+      .execute_binding(&binding, request_id(), Command::CancelTurn { execution_id: None })
       .await
       .unwrap(),
     Reply::Acknowledged
@@ -1496,6 +1502,7 @@ struct FakeHost {
 
 struct FakeHostState {
   coordinator_events: Mutex<Option<broadcast::Receiver<RuntimeEvent>>>,
+  detach_on_disconnect: AtomicBool,
   opens: AtomicUsize,
   selections: AtomicUsize,
   profile_override: Mutex<Option<ProfileDescriptor>>,
@@ -1513,6 +1520,10 @@ struct FakeHostState {
 
 impl RuntimeHost for FakeHost {
   type Profile = ProfileDescriptor;
+
+  fn detach_on_disconnect(&self, _: &Self::Profile) -> bool {
+    self.shared.detach_on_disconnect.load(Ordering::SeqCst)
+  }
 
   fn verify_session_input<'a>(
     &'a self,
@@ -1688,6 +1699,7 @@ impl FakeHost {
       codex_mcp_error: Mutex::new(None),
       fail_models: AtomicBool::new(false),
       fail_close: AtomicBool::new(self.shared.fail_close.load(Ordering::SeqCst)),
+      close_wait: Mutex::new(None),
       refuse_create: AtomicBool::new(false),
       create_refusal_wait: Mutex::new(None),
       uncertain_create: AtomicBool::new(false),
@@ -1829,6 +1841,7 @@ struct FakeAdapter {
   codex_mcp_error: Mutex<Option<InteractionError>>,
   fail_models: AtomicBool,
   fail_close: AtomicBool,
+  close_wait: Mutex<Option<oneshot::Receiver<()>>>,
   refuse_create: AtomicBool,
   create_refusal_wait: Mutex<Option<oneshot::Receiver<()>>>,
   uncertain_create: AtomicBool,
@@ -2006,6 +2019,10 @@ impl InteractionAdapter for FakeAdapter {
   fn close(&self) -> AdapterFuture<'_, Result<(), InteractionError>> {
     Box::pin(async {
       self.closes.fetch_add(1, Ordering::SeqCst);
+      let wait = self.close_wait.lock().unwrap().take();
+      if let Some(wait) = wait {
+        let _ = wait.await;
+      }
       if self.fail_close.load(Ordering::SeqCst) {
         return Err(InteractionError::unavailable("Cleanup not confirmed"));
       }
@@ -2017,6 +2034,7 @@ impl InteractionAdapter for FakeAdapter {
 fn fixture() -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
   let shared = Arc::new(FakeHostState {
     coordinator_events: Mutex::new(None),
+    detach_on_disconnect: AtomicBool::new(false),
     opens: AtomicUsize::new(0),
     selections: AtomicUsize::new(0),
     profile_override: Mutex::new(None),
@@ -2637,6 +2655,238 @@ async fn cancelled_start_is_owned_until_shutdown_finishes_its_cleanup() {
   assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
 }
 
+async fn attach_fixture(runtime: &RuntimeCoordinator<FakeHost>, id: &str) -> Result<SessionBinding, String> {
+  runtime
+    .ensure_session(
+      &uuid::Uuid::new_v4().to_string(),
+      &format!("key-{id}"),
+      Provider::Codex,
+      id,
+      &std::env::temp_dir(),
+    )
+    .await
+}
+
+fn disconnect_fixture(adapter: &FakeAdapter) {
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: adapter.descriptor.runtime_id.clone(),
+      instance_id: adapter.descriptor.instance_id.clone(),
+      session_id: None,
+      sequence: 1,
+      kind: RuntimeEventKind::Disconnected {
+        reason: "scripted".into(),
+      },
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnected_shared_client_releases_all_its_bindings_without_starting_a_replacement() {
+  let (runtime, shared) = fixture();
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
+  let first = attach_fixture(&runtime, "first").await.unwrap();
+  let sibling = attach_fixture(&runtime, "second").await.unwrap();
+  assert_eq!(first.target.instance_id, sibling.target.instance_id);
+  let old = shared.adapter.lock().unwrap().clone().unwrap();
+  disconnect_fixture(&old);
+  wait_until(|| runtime.inventory().runtimes.is_empty()).await;
+  assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+  assert!(runtime.0.interactions.snapshot(&first.target.runtime_id).is_none());
+  for id in ["first", "second"] {
+    assert!(runtime.native_bindings(Provider::Codex, id).unwrap().is_empty());
+    assert!(
+      runtime
+        .0
+        .session_ownership
+        .as_ref()
+        .unwrap()
+        .acquire(Provider::Codex, id)
+        .is_ok()
+    );
+  }
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  let next = attach_fixture(&runtime, "first").await.unwrap();
+  assert_eq!(first.target.runtime_id, next.target.runtime_id);
+  assert_ne!(first.target.instance_id, next.target.instance_id);
+  assert_eq!(
+    runtime.check_binding(&first, None).unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert!(runtime.binding(&sibling.session_key).is_none());
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 2);
+  assert_eq!(
+    shared
+      .adapter
+      .lock()
+      .unwrap()
+      .as_ref()
+      .unwrap()
+      .resumes
+      .load(Ordering::SeqCst),
+    1
+  );
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_client_preserves_suspended_ownership_until_the_event_stream_closes() {
+  let (runtime, shared) = fixture();
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
+  let (events, receiver) = broadcast::channel(1);
+  *shared.coordinator_events.lock().unwrap() = Some(receiver);
+  let binding = attach_fixture(&runtime, "one").await.unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  for sequence in 1..=2 {
+    events
+      .send(RuntimeEvent {
+        runtime_id: binding.target.runtime_id.clone(),
+        instance_id: binding.target.instance_id.clone(),
+        session_id: None,
+        sequence,
+        kind: RuntimeEventKind::Native(serde_json::Value::Null),
+      })
+      .unwrap();
+  }
+  wait_until(|| runtime.inventory().runtimes[0].status == "recovery_required").await;
+  assert!(runtime.native_bindings(Provider::Codex, "one").is_err());
+  assert_eq!(adapter.closes.load(Ordering::SeqCst), 0);
+  drop(events);
+  wait_until(|| runtime.inventory().runtimes.is_empty()).await;
+  assert!(runtime.native_bindings(Provider::Codex, "one").unwrap().is_empty());
+  assert_eq!(adapter.closes.load(Ordering::SeqCst), 1);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn fresh_actions_wait_for_the_disconnected_client_to_release_ownership() {
+  let (runtime, shared) = fixture();
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
+  let first = attach_fixture(&runtime, "one").await.unwrap();
+  let old = shared.adapter.lock().unwrap().clone().unwrap();
+  let (release, wait) = oneshot::channel();
+  *old.close_wait.lock().unwrap() = Some(wait);
+  disconnect_fixture(&old);
+  wait_until(|| old.closes.load(Ordering::SeqCst) == 1).await;
+  assert!(runtime.binding(&first.session_key).is_none());
+  assert!(
+    runtime
+      .0
+      .session_ownership
+      .as_ref()
+      .unwrap()
+      .acquire(Provider::Codex, "one")
+      .is_err()
+  );
+
+  let retry = attach_fixture(&runtime, "one");
+  tokio::pin!(retry);
+  tokio::select! {
+    biased;
+    result = &mut retry => panic!("raced with cleanup: {result:?}"),
+    _ = tokio::task::yield_now() => {}
+  }
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  release.send(()).unwrap();
+  let (a, b) = tokio::join!(retry, attach_fixture(&runtime, "one"));
+  let next = a.unwrap();
+  assert_eq!(next.target, b.unwrap().target);
+  assert_ne!(first.target.instance_id, next.target.instance_id);
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 2);
+  assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_start_can_finish_pending_detach_and_the_late_cleanup_cannot_close_its_replacement() {
+  let (runtime, shared) = fixture();
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
+  let first = attach_fixture(&runtime, "one").await.unwrap();
+  let old = shared.adapter.lock().unwrap().clone().unwrap();
+  // Queue an explicit action ahead of the disconnect task on the same gate.
+  let profile = &runtime.0.host.profile;
+  let gate = runtime.gate(&profile.profile_id);
+  let held = gate.lock().await;
+  let start = runtime.start_inner(&profile.profile_id, profile.revision, None, None);
+  tokio::pin!(start);
+  tokio::select! {
+    biased;
+    result = &mut start => panic!("start bypassed the profile gate: {result:?}"),
+    _ = tokio::task::yield_now() => {}
+  }
+  disconnect_fixture(&old);
+  wait_until(|| runtime.binding(&first.session_key).is_none()).await;
+  drop(held);
+  let next = start.await.unwrap();
+  wait_until(|| runtime.0.state.lock().unwrap().active_actions == 0).await;
+  assert_ne!(first.target.instance_id, next.instance_id);
+  assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    runtime.connected_provider(&next.runtime_id, &next.instance_id),
+    Some(Provider::Codex)
+  );
+  assert_eq!(
+    attach_fixture(&runtime, "one").await.unwrap().target.instance_id,
+    next.instance_id
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 2);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_automatic_detach_instead_of_closing_the_adapter_twice() {
+  let (runtime, shared) = fixture();
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
+  attach_fixture(&runtime, "one").await.unwrap();
+  let old = shared.adapter.lock().unwrap().clone().unwrap();
+  let (release, wait) = oneshot::channel();
+  *old.close_wait.lock().unwrap() = Some(wait);
+  disconnect_fixture(&old);
+  wait_until(|| old.closes.load(Ordering::SeqCst) == 1).await;
+  let shutdown = runtime.shutdown();
+  tokio::pin!(shutdown);
+  tokio::select! {
+    biased;
+    _ = &mut shutdown => panic!("shutdown skipped automatic detach"),
+    _ = tokio::task::yield_now() => {}
+  }
+  release.send(()).unwrap();
+  shutdown.await;
+  assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+  assert!(runtime.inventory().runtimes.is_empty());
+}
+
+#[tokio::test]
+async fn failed_auto_detach_retains_the_reservation_until_shutdown() {
+  let (runtime, shared) = fixture();
+  shared.detach_on_disconnect.store(true, Ordering::SeqCst);
+  shared.fail_close.store(true, Ordering::SeqCst);
+  attach_fixture(&runtime, "one").await.unwrap();
+  let old = shared.adapter.lock().unwrap().clone().unwrap();
+  disconnect_fixture(&old);
+  wait_until(|| runtime.0.state.lock().unwrap().active_actions == 0 && old.closes.load(Ordering::SeqCst) == 1).await;
+  assert!(
+    attach_fixture(&runtime, "one")
+      .await
+      .unwrap_err()
+      .contains("Cleanup was not confirmed")
+  );
+  assert!(runtime.start(start_request(&runtime.0.host.profile)).await.is_err());
+  assert!(
+    runtime
+      .0
+      .session_ownership
+      .as_ref()
+      .unwrap()
+      .acquire(Provider::Codex, "one")
+      .is_err()
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+  runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn disconnected_native_owner_requires_its_exact_runtime_close() {
   let (runtime, shared) = fixture();
@@ -2661,21 +2911,16 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
     runtime.native_bindings(Provider::Codex, "native-id").unwrap()[0].target,
     binding.target
   );
-  adapter
-    .events
-    .send(RuntimeEvent {
-      runtime_id: binding.target.runtime_id.clone(),
-      instance_id: binding.target.instance_id.clone(),
-      session_id: None,
-      sequence: 1,
-      kind: RuntimeEventKind::Disconnected {
-        reason: "scripted".into(),
-      },
-    })
-    .unwrap();
+  disconnect_fixture(&adapter);
   wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
   assert!(runtime.binding("opaque-key").is_none());
   assert!(runtime.native_bindings(Provider::Codex, "native-id").is_err());
+  assert!(
+    attach_fixture(&runtime, "native-id")
+      .await
+      .unwrap_err()
+      .contains("RPC connection ended")
+  );
   assert!(
     runtime
       .0

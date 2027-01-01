@@ -23,7 +23,9 @@ On a Unix host, set an attached Codex profile's endpoint to
 `unix:///absolute/path.sock` to use a shared `codex app-server --listen unix://PATH`.
 The path is resolved on the selected host. Clear any saved bearer credentials
 for this profile. The server and each client need access to the same socket
-through its filesystem permissions.
+through its filesystem permissions. This profile supports creating and
+resuming threads with locally readable history. See
+[sharing a live Codex thread](codex-ownership.md) for the setup and tests.
 
 Native storage defaults to `~/.tokn/sessions/viewer/rpc-runtimes.json`, beside
 the configured viewer index, with private permissions, bounded size, atomic
@@ -38,7 +40,7 @@ Automatic resolution prefers a suitable saved default or sole suitable profile.
 An explicit profile must match its revision/provider and launch requirements;
 invalid or ambiguous saved configuration does not silently fall back. OpenCode
 and ZCode, Qoder, and Grok Build profiles must match the native session or draft project folder. If no suitable
-profile exists, the host can discover managed local runtimes without saving a
+profile exists, the host can discover local runtimes without saving a
 profile:
 
 | Provider | Executable override | PATH command |
@@ -65,6 +67,44 @@ resolution. The bounded transient inventory is not a saved-profile registry.
 When macOS launches the app without a shell `PATH` containing `codex`,
 automatic discovery can use the Codex CLI in the system or user's
 Applications folder inside ChatGPT.
+
+## Codex CLI daemon
+
+On Unix, Automatic uses the shared CLI daemon when it discovers Codex.
+To select a specific CLI, choose **Share the Codex CLI daemon** and enter
+its absolute executable path and working directory. Existing profiles keep
+their selected mode. Other platforms retain private automatic launch.
+
+```text
+   codex CLI ---------+
+                      |  Unix socket       Codex tools, plugins,
+   Tokn host ---------+-- WebSocket -----> CLI daemon + MCP + subagents
+       |                                      |
+       +-- bound thread <---- events + turns -+
+       +-- peer thread <----- status + pages -+
+       +-- offline or another daemon <---- local rollouts
+```
+
+For observation, the Tokn daemon checks the existing socket in
+`$CODEX_HOME/app-server-control` and verifies the peer and local history.
+With Automatic or the shared CLI profile, active threads started by another
+client show **Following**. Codex can delay unfinished text until an item
+appears in a turn page. A private or external profile disables this observer.
+
+For an explicit action, Tokn invokes `codex app-server daemon start` to start or reuse the daemon
+and reads its reported socket. With the same Codex home and a CLI using
+the default daemon, plain `codex` connects to that server. Use
+`codex resume <thread-id>` to open the same conversation. Detaching Tokn
+leaves the CLI daemon running. A historical read never starts or resumes it.
+
+Codex supplies tools, MCP servers, plugins, subagent roles and policies from
+its own configuration. Tokn passes the project and optional model selection.
+To use Tokn tool callbacks, custom launch arguments, environment overrides
+or private thread settings, choose **Launch a private process**. This also
+works for older CLIs without daemon support. A connection failure never
+switches modes or retries the prompt.
+
+## Private Codex command review
 
 For a daemon-managed Codex app-server, a managed `prompt-user` rule can open
 a native command review dialog in the focused local Desktop window. The dialog
@@ -138,8 +178,14 @@ metadata, and registers it with the shared Rust `InteractionService`. One runtim
 per profile gets a fresh instance ID and an exclusive cross-process profile lease. Saved edits apply on
 the next connection. Stop targets that exact instance and awaits owned child
 cleanup; Detach closes transport while leaving an external server running.
-Delete requires the runtime to be closed. Disconnects and event gaps require
-explicit close/reconnect rather than silent replacement or prompt replay.
+Delete requires the runtime to be closed.
+
+When Tokn loses its control connection to the shared Codex CLI daemon, it
+automatically detaches that client. Other clients and the server keep running.
+A fresh Send or Attach waits for cleanup and can open a new connection.
+Reading history and looking up receipts never reopen control or replay input.
+Other runtime modes still require explicit cleanup after a disconnect.
+An event gap on a connected runtime suspends its bindings for explicit recovery.
 
 Start/close admissions survive caller cancellation and use bounded UUID
 receipts. Repeating an ID cannot repeat an uncertain action. Public failures
@@ -155,14 +201,13 @@ confirms the same profile revision and no runtime, a separate New attempt action
 can request a fresh admission. Active or quarantined instances exclude it.
 
 Desktop commands and full-token direct HTTP administration expose the same
-profile and lifecycle APIs. Encrypted Hub clients additionally require all of:
-active paired Native/BrowserSession trust, agent control, and the separate
-host-owned **Remote runtime management** opt-in (off by default). The local
-desktop switch and `tokn-session-hub runtime-management --enable|--disable`
-manage that opt-in; remote clients cannot enable it themselves. This permission
-allows configuring executables and their environment on the host. Shares,
-enrollment clients, and legacy grants cannot manage runtimes. See
-[Hub pairing](hub-pairing.md) for connector compatibility and permission storage.
+profile and lifecycle APIs. Encrypted Hub clients also require a current
+device grant, agent control and the host-owned **Remote runtime management**
+opt-in (off by default). Use the desktop switch or
+`tokn-session-hub runtime-management --enable|--disable` on the host.
+Remote clients cannot grant themselves this permission, which allows
+configuring executables and their environment. See
+[host enrollment](hub-enrollment.md) for permission storage.
 
 `rpc-runtimes-changed` and `rpc-session-workers-changed` carry empty
 invalidations. The visible settings page reloads bounded public inventory.
@@ -186,8 +231,9 @@ per-user daemon. Either client can start it on demand. Use `start` or
 a CLI command keeps the daemon, its runtime instances and pending interactions
 available to the next client.
 
-Run `tokn-session daemon` to serve in the foreground. Use `tokn-session daemon
-stop` for an orderly shutdown that reaps managed processes, detaches external
+Run `tokn-session daemon start` to start or reuse the background host, or
+`tokn-session daemon` to serve in the foreground. Use `tokn-session daemon stop`
+for an orderly shutdown that reaps managed processes, detaches external
 connections, and removes the discovery record. A restart assigns new live
 instance IDs.
 
@@ -195,27 +241,39 @@ The daemon acquires the runtime owner lock before opening the service and
 publishes a private loopback endpoint under `viewer/daemon-control.json`.
 Clients verify a fresh challenge from the registered endpoint before sending
 its bearer. A separate loopback listener and credential serve the existing
-Hub connector under its configured remote permissions. When upgrading from
-an older Desktop that still owns the registry, exit that version before
-starting the daemon.
+Hub connector under its configured remote permissions. Unix hosts also
+register a private Viewer endpoint for SSH and [Windows Desktop over WSL](wsl-connections.md).
+When upgrading from an older Desktop that still owns the registry, exit that
+version before starting the daemon.
 
 ## Current integration boundary
 
 Host-verified session bindings now serve the shared conversation controls.
 Bindings verify catalog identity/provider, fence the runtime instance, recover
-state/pending interactions, and reserve native ownership even after uncertain
-resume or lost transport. A separate provider/native-ID cross-process lease
-prevents another profile, owned Pi driver, or explicit Desktop route from
-claiming that same session. Codex subagents remain controlled through their
-parent. OpenCode V1 history cannot bind to a V2 runtime.
+state/pending interactions, and reserve native ownership through uncertain
+resume or transport loss until cleanup is confirmed. A cross-process lease
+keyed by provider and native ID prevents another profile or owned Pi driver
+from claiming that same session.
+Codex subagents remain controlled through their parent. OpenCode V1 history cannot bind to a V2 runtime.
 
 First Send can start/connect the selected runtime and resume/bind an existing
-session. Codex defaults to RPC; Desktop control must be explicitly selected.
-If a locally managed Codex app-server confirms another writer owns the exact
-thread, a plain-text Send can use Codex's native queue. The app-server verifies
-the same history before enqueuing, and the writer sharing that Codex queue can
-pick up the message when ready. It uses the writer's thread settings. Viewer
-reports queue admission and retains an uncertain reply for receipt lookup.
+session. The host resolves the Codex app-server from its runtime configuration.
+On Unix, automatic discovery uses the shared CLI daemon.
+
+Plain-text Send can use Codex's native queue in two cases.
+
+- The CLI daemon or a private app-server rejects resume because another
+  writer owns the exact thread. Tokn preserves any lease retained for
+  recovery after an earlier attempt.
+- Another Tokn process holds the session lease. Send skips resume and
+  requires the shared CLI daemon to report the saved thread as idle or
+  active. A storage error blocks Send.
+
+Both paths verify the thread ID and rollout. The writer uses its own
+settings. Viewer confirms queue admission and retains uncertain replies
+for receipt lookup without retrying. Attach, images and model overrides
+still require control of the session.
+
 Bound metadata and live callback answers use the common service. Runtime
 failures do not automatically select another transport or replay a prompt.
 Opening historical work remains view-only. Local desktop projects can create

@@ -39,7 +39,7 @@ async fn shared_supervisor_can_cancel_a_prompt_waiting_for_extension_input() {
   use crate::{
     input::InputTarget,
     model::SubmitSessionInputRequest,
-    session_supervisor::{SessionSupervisor, SessionTransport, VerifiedSession},
+    session_supervisor::{SessionSupervisor, VerifiedSession},
     workspace::ManagedSessionStatus,
   };
   use std::os::unix::fs::PermissionsExt;
@@ -143,11 +143,7 @@ for line in sys.stdin:
   };
   let delivery = sessions.clone();
   let delivery_target = target();
-  let submission = tokio::spawn(async move {
-    delivery
-      .submit(delivery_target, request, Vec::new(), SessionTransport::Rpc)
-      .await
-  });
+  let submission = tokio::spawn(async move { delivery.submit(delivery_target, request, Vec::new()).await });
   tokio::time::timeout(Duration::from_secs(8), async {
     loop {
       if manager.get(&identity).unwrap().unwrap().pending_dialog.is_some() {
@@ -160,7 +156,13 @@ for line in sys.stdin:
   .unwrap();
   tokio::time::timeout(
     Duration::from_secs(2),
-    sessions.cancel(&target(), uuid::Uuid::new_v4().to_string()),
+    sessions.cancel(
+      &target(),
+      tokn_session_service::interaction::CancelRoute::Managed {
+        instance_id: manager.active_instance(&key).unwrap(),
+      },
+      uuid::Uuid::new_v4().to_string(),
+    ),
   )
   .await
   .expect("Stop must not wait behind the prompt needing extension input")

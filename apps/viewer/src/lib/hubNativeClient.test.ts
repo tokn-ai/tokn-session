@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { NativeHubClient, nativeHubAuthenticate, nativeHubPair, nativeHubDiscover } from "./hubNativeClient";
+import { NativeHubClient, nativeHubPrivate } from "./hubNativeClient";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 const host = { host_id: "550e8400-e29b-41d4-a716-446655440000", host_public_key: "H".repeat(43) };
@@ -13,7 +13,6 @@ beforeEach(() => {
   vi.mocked(listen).mockImplementation(async (name, handler) => { handlers.set(name, handler as (event: { payload: unknown }) => void); return () => { handlers.delete(name); }; });
   vi.mocked(invoke).mockImplementation(async (name) => {
     if (name === "hub_client_open") return descriptor;
-    if (name === "hub_client_auth_start") return { auth_id: "auth-one", options: { publicKey: { challenge: "challenge" } } };
     return undefined;
   });
 });
@@ -62,30 +61,19 @@ it("closes native connections and removes listeners when pump startup fails", as
   await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("hub_client_close", { connection_id: descriptor.connection_id }));
   await expect(client.invoke("list_sessions")).rejects.toThrow("disconnected");
 });
-it("cancels the same pending native passkey channel when browser credential work is aborted", async () => {
-  const controller = new AbortController();
-  const get = vi.fn().mockImplementation((_options, signal: AbortSignal) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")))));
-  const authentication = nativeHubAuthenticate("https://hub.example", host, false, controller.signal, { create: vi.fn(), get });
-  const rejected = expect(authentication).rejects.toThrow("aborted");
-  await vi.waitFor(() => expect(get).toHaveBeenCalled());
-  controller.abort(); await rejected;
-  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("hub_client_auth_cancel", { auth_id: "auth-one" }));
-  expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "hub_client_auth_finish")).toBe(false);
-});
-it("sends a verified machine pin to native pairing before persistence", async () => {
-  await nativeHubPair("https://hub.example", host.host_id, "123456", host.host_public_key);
-  expect(invoke).toHaveBeenCalledWith("hub_client_pair", { hub_url: "https://hub.example", host_id: host.host_id, code: "123456", expected_host_public_key: host.host_public_key });
-});
-it("uses the native discovery contract with a saved group reference", async () => {
-  const group = { namespace: "personal", secret_digest: "A".repeat(43) };
-  await nativeHubDiscover("https://hub.example", group);
-  expect(invoke).toHaveBeenCalledWith("hub_client_discover", { hub_url: "https://hub.example", ...group });
-});
 it("keeps readable display metadata out of cryptographic IPC arguments", async () => {
-  const named = { ...host, machine_address: "alice:macbook", name: "MacBook" };
+  const named = { ...host, machine_address: "private:macbook", name: "MacBook" };
   const client = await NativeHubClient.connect("https://hub.example", named);
   expect(invoke).toHaveBeenCalledWith("hub_client_open", { hub_url: "https://hub.example", host_id: host.host_id, host_public_key: host.host_public_key });
-  await nativeHubAuthenticate("https://hub.example", named, false, new AbortController().signal, { create: vi.fn(), get: vi.fn().mockResolvedValue({ credential: true }) });
-  expect(invoke).toHaveBeenCalledWith("hub_client_auth_start", { hub_url: "https://hub.example", host_id: host.host_id, host_public_key: host.host_public_key, register: false });
   client.close();
+});
+
+
+it("approves and forgets a device at the Hub without a host selector", async () => {
+  const hub_url = "https://hub.example";
+  const action = { name: "Viewer", code: "one-time-code" };
+  await nativeHubPrivate(hub_url, action);
+  expect(invoke).toHaveBeenCalledWith("hub_client_private", { hub_url, ...action });
+  await nativeHubPrivate(hub_url, { forget: true });
+  expect(invoke).toHaveBeenCalledWith("hub_client_private", { hub_url, forget: true });
 });

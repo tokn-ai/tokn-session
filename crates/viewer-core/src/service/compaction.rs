@@ -32,10 +32,8 @@ pub(super) fn card(event: &AgentEvent) -> Option<CompactionCardSummary> {
 mod tests {
   use super::super::tests::{key_for, loaded_session, service_with_session};
   use super::*;
-  use crate::relay::{RelayMode, RelaySettings};
   use std::{io::Write, time::Duration};
   use tokn_session_core::{CompactionEvent, CompactionState, CompactionTokenScope, LifecycleEvent, LifecycleScope};
-  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   #[test]
   fn one_stable_card_aggregates_details_without_finishing_the_active_turn() {
@@ -122,36 +120,16 @@ mod tests {
       let root = tempfile::tempdir().unwrap();
       let source_path = root.path().join("compaction.jsonl");
       std::fs::write(&source_path, checkpoint.join("\n") + "\n").unwrap();
-      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-      let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-      let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
-      config.include_native = include_native;
-      config.poll_interval = Duration::from_millis(20);
-      let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
       let service = ViewerService::new(Arc::new(NativeRepository::default()));
-      let mut changes = service.relay.changes.subscribe();
-      service
-        .relay
-        .configure(RelaySettings {
-          mode: RelayMode::External,
-          endpoint,
-          include_native,
-        })
-        .unwrap();
-      tokio::time::timeout(Duration::from_secs(4), async {
-        while !service.relay.has_catalog() {
-          changes.recv().await.unwrap();
-        }
-      })
-      .await
-      .unwrap();
-      let session_key = encode_session_key(&SessionLocator {
+      let locator = SessionLocator {
         version: 1,
         provider: ViewerProvider::Codex,
         session_id: "fixture".into(),
         source_path: source_path.clone(),
-      })
-      .unwrap();
+      };
+      service.reader.configure_fixture(&locator, include_native);
+      let mut changes = service.reader.changes.subscribe();
+      let session_key = encode_session_key(&locator).unwrap();
       let (initial, _, initial_payloads) = retained_projection(&service, &session_key).await;
       let initial_card = initial
         .events
@@ -250,8 +228,7 @@ mod tests {
       {
         assert_eq!(event.native.is_some(), include_native);
       }
-      service.relay.shutdown().await;
-      server.abort();
+      service.reader.shutdown().await;
     }
   }
 }

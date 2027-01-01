@@ -2,7 +2,7 @@
 use super::*;
 use axum::body::Body;
 use serde::de::DeserializeOwned;
-use tokn_viewer_core::{relay::RelaySettings, relay_settings};
+use tokn_viewer_core::{reader::ReaderSettings, reader_settings};
 
 pub(super) async fn hosted_endpoint(State(state): State<ApiState>) -> Result<Json<HostedEndpoint>, ApiError> {
   match state.access.as_ref() {
@@ -89,6 +89,8 @@ pub(super) async fn command(state: &ApiState, command: &str, payload: &Value) ->
     };
   }
   Some(match command {
+    "get_session_context" => call!(session_context),
+    "read_managed_codex_history" => call!(read_managed_codex_history),
     "get_session_creation_options" => call!(get_session_creation_options),
     "set_opencode_runtime_extensions" => call!(set_opencode_runtime_extensions),
     "compare_opencode_runtime_extensions" => call!(compare_opencode_runtime_extensions),
@@ -227,11 +229,11 @@ pub(super) async fn command(state: &ApiState, command: &str, payload: &Value) ->
         ))
       })
     }
-    "configure_relay" => {
+    "configure_reader" => {
       let service = state.service.clone();
       let settings = request!("settings");
       // Keep the disk write and live configuration under one lock even if the caller exits.
-      tokio::spawn(async move { configure_relay(&service, settings).await })
+      tokio::spawn(async move { configure_reader(&service, settings).await })
         .await
         .unwrap_or_else(|_| {
           Err(error(
@@ -244,12 +246,12 @@ pub(super) async fn command(state: &ApiState, command: &str, payload: &Value) ->
   })
 }
 
-async fn configure_relay(service: &ViewerService, settings: RelaySettings) -> Result<Value, ApiError> {
-  let _guard = service.relay.configure_lock.lock().await;
+async fn configure_reader(service: &ViewerService, settings: ReaderSettings) -> Result<Value, ApiError> {
+  let _guard = service.reader.configure_lock.lock().await;
   let saved = settings.clone();
   tokio::task::spawn_blocking(move || {
-    relay_settings::save(
-      &relay_settings::native_path(&tokn_session_storage::SessionPaths::discover()?)?,
+    reader_settings::save(
+      &reader_settings::native_path(&tokn_session_storage::SessionPaths::discover()?),
       &saved,
     )
   })
@@ -261,7 +263,6 @@ async fn configure_relay(service: &ViewerService, settings: RelaySettings) -> Re
     )
   })?
   .map_err(invalid)?;
-  service.relay.configure(settings).map_err(invalid)?;
-  let _ = service.request_session_index_retry();
-  encode(service.relay.status())
+  service.reader.configure(settings).map_err(invalid)?;
+  encode(service.reader.status())
 }

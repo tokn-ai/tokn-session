@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke, type CommandInvoker } from "./transport";
-import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadSessionDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
+import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadSessionDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, cancelSessionTurn } from "./tauri";
 import type { OpenSessionRequest, SessionUpdate } from "./types";
 
 vi.mock("./transport", () => ({ invoke: vi.fn(), listen: vi.fn(), isDesktop: () => false }));
@@ -20,22 +20,21 @@ it("keeps draft model discovery and creation proof on the captured machine witho
   expect(invoke).not.toHaveBeenCalled();
 });
 
-it("keeps session transport selection and cancellation on the captured machine without fallback", async () => {
+it("keeps session capability reads and cancellation on the captured machine without fallback", async () => {
   const { send, calls } = machineInvoker();
   calls.mockResolvedValue({});
   const target = { session_key: "one" };
-  const selection = { ...target, request_id: "choice", transport: "desktop" as const };
-  const cancel = { ...target, request_id: "stop" };
+  const cancel = { ...target, request_id: "stop", target: {
+    type: "bound" as const, runtime_id: "agent", instance_id: "connection", execution_id: "turn",
+  } };
   await getSessionControl(target, send);
-  await setSessionControl(selection, send);
   await cancelSessionTurn(cancel, send);
   expect(calls.mock.calls).toEqual([
     ["get_session_control", { request: target }],
-    ["set_session_control", { request: selection }],
     ["cancel_session_turn", { request: cancel }],
   ]);
   calls.mockRejectedValueOnce(new Error("Remote unavailable"));
-  await expect(setSessionControl(selection, send)).rejects.toThrow("Remote unavailable");
+  await expect(cancelSessionTurn(cancel, send)).rejects.toThrow("Remote unavailable");
   expect(invoke).not.toHaveBeenCalled();
 });
 
@@ -61,7 +60,7 @@ it("routes model reads and mutation through the captured session machine without
 });
 const request: OpenSessionRequest = { subscription_id: "modern", session_key: "one", level: "steps", scope: { history: "latest_turn", group_keys: [] } };
 const update: SessionUpdate = { ...request, generation: "source", revision: "1", snapshot: true, base_revision: null, base_state_hash: null, state_hash: "1".repeat(64),
-  items: [], groups: [], removed_items: [], item_order: [], semantic_order: [], event_order: [], state: { total_events: 0, previous_cursor: null, next_cursor: null, history_status: "complete" } };
+  items: [], groups: [], removed_items: [], item_order: [], semantic_order: [], event_order: [], state: { total_events: 0, previous_cursor: null, next_cursor: null, history_source: "storage", history_status: "complete" } };
 
 it("opens cold and retained projections in one request each on their captured machine", async () => {
   const { send, calls } = machineInvoker();

@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from "react";
-import { validSshAlias } from "../lib/sshNativeClient";
+import { validSshAlias } from "../lib/machineViewer";
 import { TerminalIcon } from "./Icons";
-import "./SshMachines.css";
+import "./NativeMachines.css";
 
 interface SshMachinesProps {
   aliases: string[];
@@ -19,7 +19,7 @@ export function SshMachines({ aliases, error, retry_alias, on_open, on_forget }:
   const destination = alias.trim();
   const valid = validSshAlias(destination);
 
-  return <section className="ssh-machines" aria-labelledby={`${id}-title`}>
+  return <section className="native-machines" aria-labelledby={`${id}-title`}>
     <header>
       <div><TerminalIcon /><h2 id={`${id}-title`}>SSH machines</h2></div>
       <button ref={add} type="button" aria-expanded={adding} aria-controls={adding ? `${id}-form` : undefined}
@@ -28,7 +28,7 @@ export function SshMachines({ aliases, error, retry_alias, on_open, on_forget }:
       </button>
     </header>
     {error && <p className="hub-error" role="alert">{error}</p>}
-    {adding && <form id={`${id}-form`} className="ssh-machines__form" onSubmit={(event) => {
+    {adding && <form id={`${id}-form`} className="native-machines__form" onSubmit={(event) => {
       event.preventDefault();
       if (valid) on_open(destination);
     }}>
@@ -44,7 +44,7 @@ export function SshMachines({ aliases, error, retry_alias, on_open, on_forget }:
       <p id={`${id}-hint`}>{destination && !valid ? "Enter an SSH alias or user@host."
         : "Tokn sets up the remote service after SSH sign-in."}</p>
     </form>}
-    {aliases.length > 0 && <ul className="ssh-machines__list">
+    {aliases.length > 0 && <ul className="native-machines__list">
       {aliases.map((saved) => <li key={saved}>
         <span>{saved}</span>
         <div>

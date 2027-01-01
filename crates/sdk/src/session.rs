@@ -12,10 +12,9 @@ use tokn_interaction_core::{
 };
 use tokn_opencode_protocol::rpc::SessionToolDenials;
 use tokn_session_daemon::{DaemonEvent, DaemonEvents};
+use tokn_session_service::interaction::{CancelSessionTurnRequest, SessionControlRequest, SessionInputStatusRequest};
 use tokn_viewer_core::{
   images::ImageTarget,
-  model::SessionInputStatusRequest,
-  session_supervisor::{CancelSessionTurnRequest, SessionControlRequest},
   workspace::{
     CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, ListSessionCreationModelsRequest,
     SessionCreationError, SessionCreationModelSelection, SessionCreationModels, validate_codex_dynamic_tools,
@@ -28,12 +27,9 @@ pub use tokn_interaction_core::{
     ListSessionModelsResponse as SessionModels, MessageModelSelection, ModelInputMode, SessionModelStatus,
   },
 };
-pub use tokn_viewer_core::{
-  background::BackgroundAssistantMessage as AssistantMessagePreview,
-  live_output::{SessionLiveOutput, SessionLiveOutputKind, SessionLiveOutputPart},
-  model::SessionInputStatus,
-  session_supervisor::{SessionControlStatus, SessionTransport},
-};
+pub use tokn_session_service::interaction::{SessionControlStatus, SessionInputStatus, TurnTarget};
+pub use tokn_session_service::live_output::{SessionLiveOutput, SessionLiveOutputKind, SessionLiveOutputPart};
+pub use tokn_viewer_core::background::BackgroundAssistantMessage as AssistantMessagePreview;
 
 /// A launch prepared for a particular project and runtime. Persist it before
 /// sending if the application needs to retry the exact request after a crash.
@@ -789,15 +785,27 @@ impl Session {
     checked_input(message.request_id, receipt)
   }
 
-  /// Request cancellation of the provider's active turn.
-  pub async fn cancel_turn(&self, request_id: Uuid) -> Result<InputReceipt, Error> {
+  /// Stop the turn identified by a previously observed control status.
+  /// Keep the same observation and request ID when checking a retry.
+  pub async fn cancel_turn(&self, request_id: Uuid, observed: &SessionControlStatus) -> Result<InputReceipt, Error> {
+    let session_key = self.session_key().await?;
+    if session_key != observed.session_key {
+      return Err(Error::InvalidRequest(
+        "The observed turn belongs to another session.".into(),
+      ));
+    }
+    let target = observed
+      .cancel_target
+      .clone()
+      .ok_or_else(|| Error::InvalidRequest("This observation has no interruptible turn.".into()))?;
     let receipt = self
       .client
       .request(
         "cancel_session_turn",
         CancelSessionTurnRequest {
           request_id: request_id.to_string(),
-          session_key: self.session_key().await?,
+          session_key,
+          target,
         },
       )
       .await?;
@@ -875,6 +883,10 @@ pub enum Event {
   ManagedSessionChanged(SessionSnapshot),
   SessionNotification(SessionNotification),
   SessionUpdated(Box<crate::SessionDelta>),
+  /// An already observed session committed a new window or a follow error.
+  HistoryChanged {
+    session_key: String,
+  },
   HistoryReset {
     session_key: Option<String>,
   },
@@ -900,6 +912,7 @@ impl Event {
       Self::ManagedSessionChanged(snapshot) => snapshot.session_key.as_deref(),
       Self::SessionNotification(notification) => Some(&notification.session_key),
       Self::SessionUpdated(update) => Some(&update.session_key),
+      Self::HistoryChanged { session_key } => Some(session_key),
       Self::HistoryReset { session_key }
       | Self::LiveOutputChanged { session_key }
       | Self::InteractionsChanged { session_key }
@@ -914,6 +927,9 @@ impl Event {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SessionNotification {
   pub session_key: String,
+  pub updated_at_ms: Option<i64>,
+  #[serde(default)]
+  pub removed: bool,
   pub is_running: bool,
   pub latest_assistant_message: Option<AssistantMessagePreview>,
   pub message_revision: Option<String>,
@@ -950,7 +966,7 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
     "session-updated" => Event::SessionUpdated(
       serde_json::from_value(event.payload).map_err(|_| Error::InvalidResponse("Invalid session update.".into()))?,
     ),
-    "relay-changed" => {
+    "history-changed" => {
       #[derive(Deserialize)]
       struct Change {
         session_key: Option<String>,
@@ -958,11 +974,14 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
       }
       let change: Change =
         serde_json::from_value(event.payload).map_err(|_| Error::InvalidResponse("Invalid history reset.".into()))?;
-      if !change.reset {
+      if change.reset {
+        Event::HistoryReset {
+          session_key: change.session_key,
+        }
+      } else if let Some(session_key) = change.session_key {
+        Event::HistoryChanged { session_key }
+      } else {
         return Ok(None);
-      }
-      Event::HistoryReset {
-        session_key: change.session_key,
       }
     }
     "session-live-output-changed" => {
@@ -1552,8 +1571,8 @@ mod tests {
   #[test]
   fn control_lookup_preserves_live_output_and_checks_the_key() {
     let control: SessionControlStatus = serde_json::from_value(json!({
-      "session_key": "opaque", "provider": "grok", "transport": "rpc",
-      "can_select": false, "can_cancel": true, "is_running": true,
+      "session_key": "opaque", "provider": "grok", "read_only": false, "connected": true,
+      "cancel_target": {"type":"bound","runtime_id":"runtime","instance_id":"instance"}, "is_running": true,
       "live_output": {"prompt_id": "prompt", "truncated": false, "parts": [{"kind": "text", "text": "Working"}]},
       "available": true, "message": "Connected", "runtime_id": "runtime", "instance_id": "instance"
     }))
@@ -1563,7 +1582,7 @@ mod tests {
       Err(Error::InvalidResponse(_))
     ));
     let control = checked_control("opaque", control).unwrap();
-    assert!(control.can_cancel);
+    assert!(control.cancel_target.is_some());
     assert_eq!(control.instance_id.as_deref(), Some("instance"));
     assert_eq!(control.live_output.unwrap().parts[0].text, "Working");
   }
@@ -1592,17 +1611,16 @@ mod tests {
       decode_event(raw("session-notification", json!({"is_running": false}))),
       Err(Error::InvalidResponse(_))
     ));
-    assert!(
-      decode_event(raw("relay-changed", json!({"session_key":"opaque", "reset":false})))
-        .unwrap()
-        .is_none()
-    );
     assert!(matches!(
-      decode_event(raw("relay-changed", json!({"session_key":null,"reset":true}))).unwrap(),
+      decode_event(raw("history-changed", json!({"session_key":"opaque", "reset":false}))).unwrap(),
+      Some(Event::HistoryChanged { session_key }) if session_key == "opaque"
+    ));
+    assert!(matches!(
+      decode_event(raw("history-changed", json!({"session_key":null,"reset":true}))).unwrap(),
       Some(Event::HistoryReset { session_key: None })
     ));
     for (event, payload) in [
-      ("relay-changed", json!({"session_key":"opaque","reset":true})),
+      ("history-changed", json!({"session_key":"opaque","reset":true})),
       ("session-live-output-changed", json!({"session_key":"opaque"})),
     ] {
       assert_eq!(
@@ -1610,7 +1628,7 @@ mod tests {
         Some("opaque")
       );
     }
-    for name in ["session-updated", "session-live-output-changed", "relay-changed"] {
+    for name in ["session-updated", "session-live-output-changed", "history-changed"] {
       assert!(matches!(
         decode_event(raw(name, json!({}))),
         Err(Error::InvalidResponse(_))

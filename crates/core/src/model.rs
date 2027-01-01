@@ -7,6 +7,21 @@ pub struct ModelIdentity {
   pub model_id: String,
 }
 
+impl ModelIdentity {
+  /// Apply the same bounds to both historical context and response metadata.
+  pub fn recorded(provider: Option<&str>, id: Option<&str>) -> Option<Self> {
+    fn valid(value: &str) -> bool {
+      !value.is_empty() && value.len() <= 512 && value.trim() == value && !value.chars().any(char::is_control)
+    }
+
+    let id = id.filter(|value| valid(value))?;
+    Some(Self {
+      model_provider: provider.filter(|value| valid(value)).map(str::to_owned),
+      model_id: id.into(),
+    })
+  }
+}
+
 /// What the provider actually recorded, rather than an assertion that every
 /// observation represents a user changing the selected model.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,18 +69,8 @@ impl ResponseMetadata {
   }
 
   pub fn recorded_model(provider: Option<&str>, id: Option<&str>, origin: ModelOrigin) -> Option<ModelObservation> {
-    fn valid(value: &str) -> bool {
-      !value.is_empty() && value.len() <= 512 && value.trim() == value && !value.chars().any(char::is_control)
-    }
-
-    let id = id.filter(|value| valid(value))?;
-    matches!(origin, ModelOrigin::Request | ModelOrigin::Response).then(|| ModelObservation {
-      model: ModelIdentity {
-        model_provider: provider.filter(|value| valid(value)).map(str::to_owned),
-        model_id: id.into(),
-      },
-      origin,
-    })
+    let model = ModelIdentity::recorded(provider, id)?;
+    matches!(origin, ModelOrigin::Request | ModelOrigin::Response).then_some(ModelObservation { model, origin })
   }
 }
 

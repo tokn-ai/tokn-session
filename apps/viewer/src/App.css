@@ -3451,7 +3451,7 @@ button:disabled {
   }
 }
 /* Status panels float over the timeline without changing its layout. */
-.relay-connection {
+.connection-menu {
   flex: 0 1 auto;
   min-width: 0;
   max-width: min(420px, 45vw);
@@ -3490,7 +3490,7 @@ button:disabled {
 
 @media (max-width: 860px) {
   .status-bar { gap: 6px; padding-inline: 6px; }
-  .relay-connection { max-width: 42vw; }
+  .connection-menu { max-width: 42vw; }
   .status-bar__connection, .status-bar__index, .status-bar__updates, .status-bar__settings { min-height: 40px; }
   .session-composer textarea { min-height: 64px; padding-right: 18px; }
   .session-composer__send { width: 40px; height: 40px; }
@@ -3538,9 +3538,8 @@ button:disabled {
 .hub-presence::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); margin-right: 5px; vertical-align: 1px; }
 .hub-presence.is-online::before { background: var(--codex); }
 .hub-secondary, .hub-muted { color: var(--text-muted); }
-.hub-pairing { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--border); }
-.hub-pairing > h2, .hub-empty h2 { font-size: 18px; margin-top: 0; }
-.hub-pairing > p, .hub-empty p { font-size: 14px; line-height: 1.6; color: var(--text-soft); }
+.hub-empty h2 { font-size: 18px; margin-top: 0; }
+.hub-empty p { font-size: 14px; line-height: 1.6; color: var(--text-soft); }
 .hub-error, .hub-login [role="alert"] { color: var(--danger); }
 .hub-empty { padding: 28px 0; }
 @media (max-width: 640px) {

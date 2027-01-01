@@ -8,7 +8,7 @@ use tokn_session_service::{
   server::serve_listener,
   subscription::{SessionSnapshot, SessionSubscription, load_catalog},
 };
-use tokn_session_source::{FeedConfig, ProviderRoot};
+use tokn_session_source::{ProviderRoot, SourceConfig};
 
 const HEADER: &str = "{\"type\":\"session\",\"id\":\"pi-session\",\"timestamp\":\"2026-01-01\",\"cwd\":\"/tmp\"}\n";
 const MESSAGE: &str = "{\"type\":\"message\",\"id\":\"one\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
@@ -26,7 +26,7 @@ impl Drop for Server {
 async fn server(root: &Path, provider: Provider, native: bool) -> Server {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-  let mut config = FeedConfig::new(vec![ProviderRoot::new(provider, root.into())]);
+  let mut config = SourceConfig::new(vec![ProviderRoot::new(provider, root.into())]);
   config.include_native = native;
   config.poll_interval = Duration::from_millis(20);
   Server {
@@ -316,7 +316,7 @@ async fn catalog_discovery_survives_invalid_bodies_and_follow_rejects_them() {
       .next_snapshot()
       .await
       .unwrap_err()
-      .contains("Unknown Relay session")
+      .contains("Unknown snapshot session")
   );
 }
 
@@ -521,9 +521,9 @@ fn endpoint_requires_numeric_loopback_tcp() {
 }
 
 #[tokio::test]
-async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
-  use tokn_session_client::{AgentClient, Source};
-  use tokn_session_source::{NewFileReplay, SessionTailer};
+async fn workbuddy_and_dsh_catalog_follow_preserves_history() {
+  use tokn_session_core::Provider as Source;
+  use tokn_session_source::catalog::SessionCatalog;
   for (provider, source, fixture, id) in [
     (
       Provider::WorkBuddy,
@@ -534,7 +534,7 @@ async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
     (Provider::Dsh, Source::Dsh, "tests/fixtures/dsh", "dsh-fixture"),
   ] {
     let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(fixture);
-    let header = AgentClient::list_session_headers(source, Some(fixtures.clone()))
+    let header = SessionCatalog::list_session_headers(source, Some(fixtures.clone()))
       .unwrap()
       .into_iter()
       .find(|h| h.id == id)
@@ -547,10 +547,6 @@ async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
     if provider == Provider::WorkBuddy {
       std::fs::copy(fixtures.join("workbuddy.db"), root.path().join("workbuddy.db")).unwrap();
     }
-    let roots = vec![ProviderRoot::new(provider, root.path().into())];
-    let (mut tailer, seeded) = SessionTailer::initialize_with_native(roots, NewFileReplay::All, true).unwrap();
-    assert!(seeded.records.is_empty());
-    assert!(seeded.warnings.is_empty());
     for native in [false, true] {
       let service = server(root.path(), provider, native).await;
       let catalog = load_catalog(&service.endpoint).await.unwrap();
@@ -577,17 +573,11 @@ async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
         serde_json::to_value(&initial.loaded.events).unwrap(),
         serde_json::to_value(&events).unwrap()
       );
-      append(&path, "{\"type\":\"future-relay-event\",\"value\":123}\n");
+      append(&path, "{\"type\":\"future-session-event\",\"value\":123}\n");
       let changed = snapshot(&mut client).await;
       assert_eq!(initial.generation, changed.generation);
       assert_eq!(initial.loaded.events.len() + 1, changed.loaded.events.len());
       assert_eq!(changed.loaded.events.records().last().unwrap().native.is_some(), native);
-      let update = tailer.scan_paths([path.clone()].into()).unwrap();
-      assert!(update.warnings.is_empty());
-      assert_eq!(update.records.len(), 1);
-      assert_eq!(update.records[0].session.provider, provider);
-      assert!(update.records[0].record.native.is_some());
-      assert!(tailer.scan().unwrap().records.is_empty());
     }
   }
 }
@@ -598,7 +588,7 @@ async fn embedded_snapshots_recover_history_and_wake_on_live_feed_hints() {
   let root = TempDir::new().unwrap();
   let path = root.path().join("session.jsonl");
   std::fs::write(&path, format!("{HEADER}{MESSAGE}")).unwrap();
-  let mut config = FeedConfig::new(vec![
+  let mut config = SourceConfig::new(vec![
     ProviderRoot::new(Provider::Pi, root.path().into()),
     ProviderRoot::new(Provider::OpenCode, root.path().join("not-installed.db")),
     ProviderRoot::new(Provider::ZCode, root.path().join("not-installed-zcode.db")),
@@ -606,7 +596,7 @@ async fn embedded_snapshots_recover_history_and_wake_on_live_feed_hints() {
   config.include_native = true;
   // A hint, not the polling fallback, must deliver this update.
   config.poll_interval = Duration::from_secs(60);
-  let service = tokn_session_service::server::Service::new(config).unwrap();
+  let service = tokn_session_service::server::HistoryServer::new(config).unwrap();
   let connection = Connection::Embedded(service.clone());
   let catalog = load_catalog_from(&connection).await.unwrap();
   assert!(catalog.warnings.is_empty());
@@ -645,7 +635,7 @@ async fn embedded_catalog_discovers_codex_active_and_archive_roots_without_body_
     roots.push(ProviderRoot::new(Provider::Codex, path));
   }
   // Explicit unrelated roots deliberately do not borrow the current home's titles.
-  let service = tokn_session_service::server::Service::new(FeedConfig::new(roots)).unwrap();
+  let service = tokn_session_service::server::HistoryServer::new(SourceConfig::new(roots)).unwrap();
   let catalog = load_catalog_from(&Connection::Embedded(service)).await.unwrap();
   assert_eq!(catalog.entries.len(), 2);
   assert!(catalog.entries.iter().any(|entry| entry.header.id == "active-title"));
@@ -655,7 +645,7 @@ async fn embedded_catalog_discovers_codex_active_and_archive_roots_without_body_
 #[tokio::test]
 async fn sqlite_assistant_edits_keep_identity_for_local_and_socket_readers() {
   use tokn_session_service::{
-    server::Service,
+    server::HistoryServer,
     subscription::{Connection, load_catalog_from},
   };
   for provider in [Provider::OpenCode, Provider::ZCode] {
@@ -675,10 +665,10 @@ async fn sqlite_assistant_edits_keep_identity_for_local_and_socket_readers() {
         insert into part values ('part_2','msg_2','ses_1',2,'{"type":"text","text":"first"}');
       "#).unwrap();
       let network = server(&path, provider, native).await;
-      let mut config = FeedConfig::new(vec![ProviderRoot::new(provider, path)]);
+      let mut config = SourceConfig::new(vec![ProviderRoot::new(provider, path)]);
       config.include_native = native;
       config.poll_interval = Duration::from_millis(20);
-      let local = Service::new(config).unwrap();
+      let local = HistoryServer::new(config).unwrap();
       let mut readers = Vec::new();
       for connection in [
         Connection::Tcp(network.endpoint.clone()),

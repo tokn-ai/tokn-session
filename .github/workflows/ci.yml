@@ -56,6 +56,9 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-targets
 
+      - name: Check session crate boundaries
+        run: bash scripts/check-session-boundaries.sh
+
       - name: Test workspace
         run: cargo test --workspace
 
@@ -69,6 +72,17 @@ jobs:
 
       - name: Build CLI
         run: cargo build -p tokn-session-cli
+
+      - name: Install Bun for the daemon integration test
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+
+      - name: Test pet workers against an isolated daemon
+        working-directory: apps/pet
+        run: |
+          bun install --frozen-lockfile
+          bun run test:daemon
 
   viewer:
     name: Session viewer
@@ -177,23 +191,21 @@ jobs:
         with:
           bun-version: 1.3.13
 
+      - name: Install pet workspace
+        working-directory: apps
+        run: bun install --frozen-lockfile
+
       - name: Check Discord pet
         working-directory: apps/discord-pet
-        run: |
-          bun install --frozen-lockfile
-          bun run check
+        run: bun run check
 
       - name: Check terminal pet
         working-directory: apps/terminal-pet
-        run: |
-          bun install --frozen-lockfile
-          bun run check
+        run: bun run check
 
       - name: Check pet supervisor
         working-directory: apps/pet
-        run: |
-          bun install --frozen-lockfile
-          bun run check
+        run: bun run check
 
   codex-ipc:
     name: Codex IPC (${{ matrix.os }})

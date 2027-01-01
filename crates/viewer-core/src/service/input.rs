@@ -1,16 +1,17 @@
 use super::*;
-use crate::input::{self, InputTarget, MAX_INPUT_LENGTH};
+#[cfg(test)]
+use crate::input::InputTarget;
+use crate::input::{self, MAX_INPUT_LENGTH};
 use crate::model::{
-  InputDeliveryStatus, SessionInputStatus, SessionInputStatusRequest, SubmitSessionInputRequest,
-  SubmitSessionInputResponse,
+  SessionInputStatus, SessionInputStatusRequest, SubmitSessionInputRequest, SubmitSessionInputResponse,
 };
-use tokn_interaction_core::admission::{SessionInputReceiptLookup, input_fingerprint};
+use tokn_interaction_core::admission::SessionInputReceiptLookup;
+#[cfg(test)]
+use tokn_interaction_core::admission::input_fingerprint;
 use tokn_interaction_core::{DeliveryMode, Operation};
 
-enum InputReply {
-  Delivery,
-  Reservation,
-}
+use crate::session_supervisor::VerifiedSession;
+use tokn_session_service::interaction::{InputPlan, InputReply};
 
 pub(super) fn codex_is_directly_controllable(header: &SessionHeader) -> bool {
   header.parent_session_id.as_deref().is_none_or(str::is_empty)
@@ -33,68 +34,49 @@ pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
 }
 
 impl ViewerService {
-  /// Prepare a portable receipt for an exact input without reserving delivery.
   pub async fn prepare_session_input_receipt(
     &self,
-    mut request: SubmitSessionInputRequest,
+    request: SubmitSessionInputRequest,
   ) -> Result<SessionInputReceiptLookup, String> {
-    input::validate_request(&mut request)?;
-    self.control_target(request.session_key.clone()).await?;
-    let fingerprint = input_fingerprint(&request);
-    Ok(SessionInputReceiptLookup {
-      session_key: request.session_key,
-      request_id: request.request_id,
-      fingerprint,
-    })
+    self.session_service().prepare_input_receipt(request).await
   }
 
-  /// Check the exact retained receipt without supplying or resending a prompt.
-  /// The session may no longer have readable history or a live connection.
   pub async fn lookup_session_input_receipt(
     &self,
     request: SessionInputReceiptLookup,
   ) -> Result<SubmitSessionInputResponse, String> {
-    self.check_managed_workspace()?;
-    if uuid::Uuid::parse_str(&request.request_id).is_ok()
-      && let Ok(locator) = decode_session_key(&request.session_key)
-      && let Some(receipt) = self
-        .input_broker
-        .message_receipt_by_fingerprint(&locator.into(), &request.request_id, &request.fingerprint)
-        .await?
-    {
-      return Ok(receipt);
-    }
-    Ok(SubmitSessionInputResponse {
-      model_result: None,
-      request_id: request.request_id,
-      status: InputDeliveryStatus::Unknown,
-      message: "The daemon has no retained receipt for this exact input".into(),
-    })
+    self.session_service().input_receipt(request).await
   }
 
   pub async fn get_session_input_status(
     &self,
     request: SessionInputStatusRequest,
   ) -> Result<SessionInputStatus, String> {
-    let target = match self.control_target(request.session_key).await {
-      Ok(target) => target,
-      Err(error) => {
-        return Ok(input_status_response(
-          Err(input::DeliveryError::not_sent(error)),
-          false,
-          false,
-        ));
-      }
-    };
+    self.session_service().input_status(request.session_key).await
+  }
+
+  pub async fn submit_session_input(
+    &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.session_service().send(request, InputReply::Delivery).await
+  }
+
+  pub async fn begin_sdk_session_input(
+    &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.session_service().send(request, InputReply::Reservation).await
+  }
+
+  pub(super) async fn input_capabilities(&self, target: VerifiedSession) -> Result<SessionInputStatus, String> {
     let resume_required = self
       .sessions
       .managed
       .input_status(&target.session_key)
       .is_some_and(|status| status.is_ok_and(|status| status.resume_required))
-      || (target.input.provider != ViewerProvider::Pi
-        && self.sessions.transport(&target).await? == crate::session_supervisor::SessionTransport::Rpc
-        && self.sessions.runtimes.binding(&target.session_key).is_none());
-    let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required, true);
+      || (target.input.provider != ViewerProvider::Pi && self.sessions.runtimes.binding(&target.session_key).is_none());
+    let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required);
     if response.available {
       match target.input.provider {
         ViewerProvider::ZCode => {
@@ -126,59 +108,11 @@ impl ViewerService {
     Ok(response)
   }
 
-  pub async fn submit_session_input(
+  pub(super) async fn prepare_input(
     &self,
-    request: SubmitSessionInputRequest,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    self
-      .submit_session_input_with_reply(request, InputReply::Delivery)
-      .await
-  }
-
-  /// Start verified delivery and return the broker's current receipt, allowing
-  /// an SDK client to handle interaction requests during native admission.
-  pub async fn begin_sdk_session_input(
-    &self,
-    request: SubmitSessionInputRequest,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    self
-      .submit_session_input_with_reply(request, InputReply::Reservation)
-      .await
-  }
-
-  async fn submit_session_input_with_reply(
-    &self,
-    mut request: SubmitSessionInputRequest,
-    reply: InputReply,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    if let Err(message) = input::validate_request(&mut request) {
-      return Ok(SubmitSessionInputResponse {
-        model_result: None,
-        request_id: request.request_id,
-        status: InputDeliveryStatus::NotSent,
-        message,
-      });
-    }
-    self.check_managed_workspace()?;
-    if let Ok(locator) = decode_session_key(&request.session_key)
-      && let Some(receipt) = self.input_broker.message_receipt(&locator.into(), &request).await?
-    {
-      return Ok(receipt);
-    }
-    let target = match self.control_target(request.session_key.clone()).await {
-      Ok(target) => target,
-      Err(message) => {
-        return Ok(SubmitSessionInputResponse {
-          model_result: None,
-          request_id: request.request_id,
-          status: InputDeliveryStatus::NotSent,
-          message,
-        });
-      }
-    };
-    if let Some(receipt) = self.input_broker.message_receipt(&target.input, &request).await? {
-      return Ok(receipt);
-    }
+    target: VerifiedSession,
+    request: &SubmitSessionInputRequest,
+  ) -> Result<InputPlan, String> {
     if !request.hidden_tools.is_empty()
       && (target.input.provider != ViewerProvider::ZCode
         || self
@@ -187,77 +121,43 @@ impl ViewerService {
           .binding(&target.session_key)
           .is_some_and(|binding| !binding.capabilities.per_input_tool_visibility))
     {
-      return Ok(SubmitSessionInputResponse {
-        model_result: None,
-        request_id: request.request_id,
-        status: InputDeliveryStatus::NotSent,
-        message: if target.input.provider == ViewerProvider::ZCode {
+      return Ok(InputPlan::Rejected(
+        if target.input.provider == ViewerProvider::ZCode {
           input::UNVERIFIED_TOOL_VISIBILITY
         } else {
           "This session does not support per-input tool visibility."
         }
         .into(),
-      });
+      ));
     }
     let grok_queue = if target.input.provider == ViewerProvider::Grok && request.delivery == Some(DeliveryMode::Queue) {
       match self.sessions.grok_queue_binding(&target) {
         Ok(binding) => Some(binding),
-        Err(error) => {
-          return Ok(SubmitSessionInputResponse {
-            model_result: None,
-            request_id: request.request_id,
-            status: InputDeliveryStatus::NotSent,
-            message: error.message,
-          });
-        }
+        Err(error) => return Ok(InputPlan::Rejected(error.message)),
       }
     } else {
       None
     };
     let images = match self
-      .resolve_message_images(&target.session_key, &request.image_ids, target.input.provider)
+      .resolve_message_images(&target.session_key, &request.image_ids)
       .await
     {
       Ok(images) => images,
-      Err(message) => {
-        return Ok(SubmitSessionInputResponse {
-          model_result: None,
-          request_id: request.request_id,
-          status: InputDeliveryStatus::NotSent,
-          message,
-        });
-      }
+      Err(message) => return Ok(InputPlan::Rejected(message)),
     };
-    let expected_transport = self.sessions.transport(&target).await?;
-    let broker_target = target.input.clone();
     let sessions = self.sessions.clone();
     let delivery_request = request.clone();
     let native_queue = grok_queue.is_some();
     let delivery = async move {
       match grok_queue {
         Some(binding) => sessions.submit_grok_queue(binding, delivery_request, images).await,
-        None => {
-          sessions
-            .submit(target, delivery_request, images, expected_transport)
-            .await
-        }
+        None => sessions.submit(target, delivery_request, images).await,
       }
     };
-    Ok(match (reply, native_queue) {
-      (InputReply::Delivery, true) => {
-        self
-          .input_broker
-          .submit_native_queue(&broker_target, request, delivery)
-          .await
-      }
-      (InputReply::Reservation, true) => {
-        self
-          .input_broker
-          .begin_native_queue(&broker_target, request, delivery)
-          .await
-      }
-      (InputReply::Delivery, false) => self.input_broker.submit_custom(&broker_target, request, delivery).await,
-      (InputReply::Reservation, false) => self.input_broker.begin_custom(&broker_target, request, delivery).await,
+    Ok(if native_queue {
+      InputPlan::NativeQueue(Box::pin(delivery))
+    } else {
+      InputPlan::Send(Box::pin(delivery))
     })
   }
 
@@ -265,7 +165,6 @@ impl ViewerService {
     &self,
     session_key: &str,
     image_ids: &[String],
-    provider: ViewerProvider,
   ) -> Result<Vec<crate::images::ResolvedImage>, String> {
     if image_ids.is_empty() {
       return Ok(Vec::new());
@@ -275,20 +174,13 @@ impl ViewerService {
       session_key: session_key.into(),
     };
     let ids = image_ids.to_vec();
-    tokio::task::spawn_blocking(move || {
-      let images = store.resolve(&target, &ids)?;
-      // Codex reads these paths after IPC admission. Pi receives embedded
-      // bytes owned by detached delivery work. ZCode copies them into native
-      // session artifacts before admission, so its host staging can expire too.
-      if provider == ViewerProvider::Codex {
-        store.retain(&ids)?;
-      }
-      Ok(images)
-    })
-    .await
-    .map_err(|_| "Could not load image attachments".to_string())?
+    // Detached delivery owns the bytes, so the draft can release its staged files.
+    tokio::task::spawn_blocking(move || store.resolve(&target, &ids))
+      .await
+      .map_err(|_| "Could not load image attachments".to_string())?
   }
 
+  #[cfg(test)]
   pub(super) fn resolve_input_target(&self, session_key: &str) -> Result<InputTarget, String> {
     let locator = decode_session_key(session_key)?;
     let header = self.indexed_input_header(&locator)?;
@@ -301,9 +193,6 @@ impl ViewerService {
   }
 
   pub(super) fn indexed_input_header(&self, locator: &SessionLocator) -> Result<SessionHeader, String> {
-    if self.relay.status().settings.mode == crate::relay::RelayMode::External {
-      return Err("Message input is unavailable through the external snapshot connection. Connect to that machine's viewer API instead.".into());
-    }
     if !matches!(
       locator.provider,
       ViewerProvider::Codex
@@ -349,6 +238,7 @@ impl ViewerService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::model::InputDeliveryStatus;
 
   #[test]
   fn input_status_preserves_image_support_independently_of_worker_resume() {
@@ -359,7 +249,6 @@ mod tests {
           images_available,
         }),
         resume_required,
-        true,
       );
       let wire = serde_json::to_value(status).unwrap();
       assert_eq!(wire["available"], true);
@@ -375,7 +264,7 @@ mod tests {
       }
       assert!(!wire["image_mime_types"].as_array().unwrap().is_empty());
     }
-    let unavailable = input_status_response(Err(input::DeliveryError::not_sent("Worker unavailable")), true, true);
+    let unavailable = input_status_response(Err(input::DeliveryError::not_sent("Worker unavailable")), true);
     assert!(!unavailable.available);
     assert!(!unavailable.images_available);
     assert!(!unavailable.images_stageable);
@@ -554,7 +443,19 @@ mod tests {
   #[cfg(unix)]
   #[tokio::test]
   async fn viewer_send_queues_for_the_exact_codex_writer_and_retains_the_original_receipt() {
+    check_codex_writer_queue(false).await;
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn viewer_send_can_queue_after_an_unconfirmed_attach_without_releasing_its_lease() {
+    check_codex_writer_queue(true).await;
+  }
+
+  #[cfg(unix)]
+  async fn check_codex_writer_queue(unconfirmed_attach: bool) {
     use crate::rpc_runtime::{RpcBindSessionRequest, RpcSessionBindingRequest, RpcStartRuntimeRequest};
+    use crate::session_ownership::SessionOwnership;
     use std::os::unix::fs::PermissionsExt;
     use tokn_interaction_core::Provider;
 
@@ -590,7 +491,13 @@ while IFS= read -r request; do
   [ -n "$request_id" ] || continue
   case "$request" in
     *'"method":"initialize"'*) payload='"result":{"userAgent":"tokn-test"}' ;;
-    *'"method":"thread/resume"'*) payload='"error":{"code":-32600,"message":"thread fixture-thread already has an active writer"}' ;;
+    *'"method":"thread/resume"'*)
+      if [ "$TOKN_TEST_UNCONFIRMED_FIRST" = "1" ]; then
+        payload='"result":{}'
+        unset TOKN_TEST_UNCONFIRMED_FIRST
+      else
+        payload='"error":{"code":-32600,"message":"thread fixture-thread already has an active writer"}'
+      fi ;;
     *'"method":"thread/read"'*) payload="$TOKN_TEST_THREAD" ;;
     *'"method":"thread/queue/add"'*) payload="$TOKN_TEST_QUEUE_RECEIPT" ;;
     *) payload='"error":{"code":-32601,"message":"Unexpected fixture method"}' ;;
@@ -619,6 +526,7 @@ done
             "working_directory":directory,
             "environment":{
               "TOKN_TEST_REQUESTS":log,
+              "TOKN_TEST_UNCONFIRMED_FIRST":if unconfirmed_attach { "1" } else { "0" },
               "TOKN_TEST_THREAD":format!("\"result\":{thread}"),
               "TOKN_TEST_QUEUE_RECEIPT":format!("\"result\":{queued}")
             },
@@ -647,7 +555,10 @@ done
       })
       .await
       .unwrap_err();
-    assert!(attach_error.contains("writer"), "{attach_error}");
+    let ownership = SessionOwnership::new(Some(directory.join("viewer/session-leases"))).unwrap();
+    let lease_held = || ownership.acquire(Provider::Codex, native_id).is_err();
+    assert_eq!(attach_error.contains("writer"), !unconfirmed_attach, "{attach_error}");
+    assert_eq!(lease_held(), unconfirmed_attach);
     let request: SubmitSessionInputRequest = serde_json::from_value(json!({
       "session_key":session_key,"request_id":request_id,"text":"Send this once"
     }))
@@ -664,21 +575,22 @@ done
         .unwrap()
         .is_none()
     );
-    assert!(
-      service
-        .sessions
-        .runtimes
-        .native_bindings(Provider::Codex, native_id)
-        .unwrap()
-        .is_empty()
-    );
+    let bindings = service.sessions.runtimes.native_bindings(Provider::Codex, native_id);
+    if unconfirmed_attach {
+      // Independent control stays fenced even after successful admission.
+      assert!(bindings.unwrap_err().contains("still owns the session"));
+    } else {
+      assert!(bindings.unwrap().is_empty());
+    }
     let expected_receipt = serde_json::to_value(receipt).unwrap();
     assert_eq!(
       serde_json::to_value(service.submit_session_input(request.clone()).await.unwrap()).unwrap(),
       expected_receipt
     );
+    assert_eq!(lease_held(), unconfirmed_attach);
     service.shutdown_managed_sessions().await;
     drop(service);
+    assert!(!lease_held());
 
     let mut reopened = ViewerService::native_daemon(&index, None).unwrap();
     reopened.repository = repository;
@@ -818,56 +730,43 @@ done
   }
 
   #[tokio::test]
-  async fn only_codex_paths_require_permanent_retention_before_delivery() {
+  async fn delivery_owns_image_bytes_after_draft_release() {
     use crate::images::{ImageTarget, ReleaseImageUploadRequest, UploadImageChunkRequest};
     use base64::Engine;
-    for provider in [ViewerProvider::Codex, ViewerProvider::Pi] {
-      let root = tempfile::tempdir().unwrap();
-      let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
-      let target = ImageTarget::Session {
-        session_key: "synthetic-session".into(),
-      };
-      let mut encoded = std::io::Cursor::new(Vec::new());
-      image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .unwrap();
-      let bytes = encoded.into_inner();
-      let upload_id = uuid::Uuid::new_v4().to_string();
-      let uploaded = service
-        .images
-        .upload(UploadImageChunkRequest {
-          target: target.clone(),
-          upload_id: upload_id.clone(),
-          offset: 0,
-          total_bytes: bytes.len(),
-          mime_type: "image/png".into(),
-          name: None,
-          data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-        })
-        .unwrap();
-      let ids = vec![uploaded.image_id.unwrap()];
-      let resolved = service
-        .resolve_message_images("synthetic-session", &ids, provider)
-        .await
-        .unwrap();
-      service
-        .images
-        .release(ReleaseImageUploadRequest {
-          target: target.clone(),
-          upload_id,
-        })
-        .unwrap();
-      assert_eq!(
-        resolved[0].bytes.as_slice(),
-        bytes.as_slice(),
-        "Pi delivery retains bytes independently of its staged file"
-      );
-      assert_eq!(
-        service.images.resolve(&target, &ids).is_ok(),
-        provider == ViewerProvider::Codex
-      );
-      assert_eq!(resolved[0].path.exists(), provider == ViewerProvider::Codex);
-    }
+    let root = tempfile::tempdir().unwrap();
+    let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
+    let target = ImageTarget::Session {
+      session_key: "synthetic-session".into(),
+    };
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+      .write_to(&mut encoded, image::ImageFormat::Png)
+      .unwrap();
+    let bytes = encoded.into_inner();
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let uploaded = service
+      .images
+      .upload(UploadImageChunkRequest {
+        target: target.clone(),
+        upload_id: upload_id.clone(),
+        offset: 0,
+        total_bytes: bytes.len(),
+        mime_type: "image/png".into(),
+        name: None,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+      })
+      .unwrap();
+    let ids = vec![uploaded.image_id.unwrap()];
+    let resolved = service.resolve_message_images("synthetic-session", &ids).await.unwrap();
+    service
+      .images
+      .release(ReleaseImageUploadRequest {
+        target: target.clone(),
+        upload_id,
+      })
+      .unwrap();
+    assert_eq!(resolved[0].bytes.as_slice(), bytes.as_slice());
+    assert!(service.images.resolve(&target, &ids).is_err());
   }
 
   #[tokio::test]
@@ -890,7 +789,7 @@ done
     };
     service
       .input_broker
-      .submit_custom(&target, request.clone(), async {
+      .submit_custom(&target.identity(), request.clone(), async {
         Err(input::DeliveryError::uncertain("connection ended after writing"))
       })
       .await;
@@ -903,7 +802,7 @@ done
     assert_eq!(
       service
         .input_broker
-        .message_receipt(&target, &request)
+        .message_receipt(&target.identity(), &request)
         .await
         .unwrap()
         .unwrap()
@@ -912,7 +811,7 @@ done
     );
     let result = service
       .input_broker
-      .submit_custom(&target, request, async {
+      .submit_custom(&target.identity(), request, async {
         panic!("uncertain receipt must never replay")
       })
       .await;
@@ -966,10 +865,12 @@ done
         .status,
       InputDeliveryStatus::Unknown
     );
-    let target = locator.into();
+    let target = InputTarget::from(locator);
     let accepted = service
       .input_broker
-      .submit_custom(&target, request.clone(), async { Ok(input::Admission::Accepted) })
+      .submit_custom(&target.identity(), request.clone(), async {
+        Ok(input::Admission::Accepted)
+      })
       .await;
     assert_eq!(accepted.status, InputDeliveryStatus::Accepted);
     let found = service.lookup_session_input_receipt(lookup.clone()).await.unwrap();
@@ -989,7 +890,9 @@ done
     assert_eq!(
       service
         .input_broker
-        .submit_control(&target, command.clone(), async { Ok(input::Admission::Accepted) })
+        .submit_control(&target.identity(), command.clone(), async {
+          Ok(input::Admission::Accepted)
+        })
         .await
         .status,
       InputDeliveryStatus::Accepted,
@@ -1122,7 +1025,6 @@ done
 fn input_status_response(
   status: Result<input::InputCapability, input::DeliveryError>,
   resume_required: bool,
-  image_staging_supported: bool,
 ) -> SessionInputStatus {
   let (available, message, images_available) = match status {
     Ok(capability) => (true, capability.message, capability.images_available),
@@ -1136,7 +1038,7 @@ fn input_status_response(
     per_input_tool_visibility: false,
     resume_required: available && resume_required,
     images_available,
-    images_stageable: available && image_staging_supported,
+    images_stageable: available,
     max_images: crate::images::MAX_IMAGES,
     max_image_bytes: crate::images::MAX_IMAGE_BYTES,
     max_total_image_bytes: crate::images::MAX_TOTAL_IMAGE_BYTES,

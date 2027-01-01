@@ -2,6 +2,8 @@
 /.pnpm-store/
 /artifacts/
 __pycache__/
+/apps/node_modules/
+/apps/shared/node_modules/
 /apps/terminal-pet/node_modules/
 /apps/discord-pet/node_modules/
 /apps/pet/node_modules/

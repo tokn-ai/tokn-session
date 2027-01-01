@@ -1,4 +1,4 @@
-//! Provider-neutral message/control admission, receipts, and transition fencing.
+//! Provider-neutral message/control admission, receipts, and configuration changes.
 mod journal;
 
 use crate::managed_sessions::{Admission, DeliveryError, ModelInputDisposition};
@@ -127,7 +127,7 @@ struct RequestState {
   pending_controls: HashMap<String, usize>,
   durable_commits: HashMap<String, ReceiptCommit>,
   uncertain_sessions: HashSet<String>,
-  transitions: HashSet<String>,
+  configuration_changes: HashSet<String>,
 }
 
 impl Default for RequestState {
@@ -139,7 +139,7 @@ impl Default for RequestState {
       pending_controls: HashMap::new(),
       durable_commits: HashMap::new(),
       uncertain_sessions: HashSet::new(),
-      transitions: HashSet::new(),
+      configuration_changes: HashSet::new(),
     }
   }
 }
@@ -218,21 +218,21 @@ impl Submission {
   }
 }
 
-/// Reserves the broker while a transport releases ownership and saves its new
-/// route. Controls cannot enter after the switch has passed its idle check.
-pub struct TransportTransition {
+/// A session configuration change requires exclusive admission. Hold the
+/// guard from the idle check until the change completes.
+pub struct ConfigurationChange {
   broker: InputBroker,
   identity: String,
 }
 
-impl Drop for TransportTransition {
+impl Drop for ConfigurationChange {
   fn drop(&mut self) {
     self
       .broker
       .state
       .lock()
       .unwrap_or_else(|error| error.into_inner())
-      .transitions
+      .configuration_changes
       .remove(&self.identity);
   }
 }
@@ -246,21 +246,21 @@ impl InputBroker {
     }
   }
 
-  pub fn begin_transition(&self, target: &str) -> Result<TransportTransition, String> {
+  pub fn begin_configuration_change(&self, target: &str) -> Result<ConfigurationChange, String> {
     let identity = target.to_owned();
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     if state.in_flight.contains(&identity)
       || state.pending_native_queues.contains(&identity)
       || state.pending_controls.contains_key(&identity)
       || state.uncertain_sessions.contains(&identity)
-      || state.transitions.contains(&identity)
+      || state.configuration_changes.contains(&identity)
     {
       return Err(
-        "A submission is pending or uncertain, or its transport is changing; reconcile it before switching".into(),
+        "Wait for pending submissions and configuration changes to finish. Check any uncertain delivery before continuing.".into(),
       );
     }
-    state.transitions.insert(identity.clone());
-    Ok(TransportTransition {
+    state.configuration_changes.insert(identity.clone());
+    Ok(ConfigurationChange {
       broker: self.clone(),
       identity,
     })
@@ -574,9 +574,9 @@ impl InputBroker {
       Err(_) => return Err(ObservedReceipt::Ready(receipt_conflict(id))),
       Ok(None) => {}
     }
-    if state.transitions.contains(target) {
+    if state.configuration_changes.contains(target) {
       return Err(not_sent(
-        "Session transport is changing; review its control route before sending",
+        "Session configuration is changing. Wait for it to finish before sending.",
       ));
     }
     if !submission.control()

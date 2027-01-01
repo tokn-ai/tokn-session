@@ -1,33 +1,25 @@
 # Encrypted Hub access
 
-For normal setup, use [machine pairing](hub-pairing.md). A browser or native app
-connects directly through the Hub; shared Rust crypto runs in browser WASM or
-the native app. The host verifies an authenticator code or a host-owned passkey
-and grants persistent app access or an expiring browser session. Browsers use
-TOTP only for passkey enrollment and require sign-in in every new tab or reload.
-New-device passkey login requires a trusted
-machine reference containing the host's encryption public key. Hub administrator
-passkeys at `/admin` remain separate from host content authorization.
+The [Hub owner](hub.md) approves hosts and viewers. Each host enrolls with
+a signing key for its tunnel and a separate Noise key for encrypted sessions.
+Its saved enrollment receipt binds the Hub origin, host UUID, address and
+Noise public key. The connector signs a fresh challenge each time it connects.
+The Hub sends the connector a current list of authorized viewer keys.
 
 ```text
-Browser or app ⇄ Hub ⇄ outbound host connector → loopback viewer-api
-       └──── end-to-end encrypted payloads ────┘           ↓
-                                                 viewer-core / Relay
+Browser or app ⇄ encrypted relay or direct WebRTC ⇄ connector → local daemon or Viewer API
 ```
 
-The Hub sees enrollment metadata, IP addresses, connection timing, and
-ciphertext sizes. The relay cannot decrypt protected requests, responses,
-credentials, or session content. Browser code is served by the Hub and is a
-trusted endpoint dependency: a malicious UI publisher could access browser
-plaintext. The app encrypts and decrypts its own traffic. Its passkey ceremony
-uses the trusted Hub browser origin and a one-shot loopback form callback;
-session traffic remains on the app's encrypted host connection. Neither path
-requires a viewing-device proxy. The Hub can deny service.
+The Hub supplies the first machine key to a trusted viewer. The viewer pins
+that key locally even if the machine later disappears from its directory.
+The connector checks device access when opening the encrypted channel, on
+every request and during active streams. Expiry, revocation or losing the Hub
+connection invalidates grants on both transports.
 
-Desktop hosting and CLI `connect` automatically obtain browser account approval
-and claim a machine address before opening the tunnel. Native credentials stay
-in shared private Rust storage. See
-[Hub account registration](hub.md#hub-accounts-and-cli-login).
+The Hub sees registration metadata, IP addresses, timing and encrypted record
+sizes. Request and response plaintext stays on the endpoints. The operator
+can grant access to another device, and controls the browser code that
+handles decrypted content. Use a Hub you trust with both responsibilities.
 
 ## Protocol boundaries
 
@@ -36,11 +28,10 @@ The standard `Noise_IK_25519_ChaChaPoly_BLAKE2s` protocol is implemented by
 viewing device's key and checks its authorization. Both endpoints derive their
 traffic keys after the handshake.
 
-A viewer authenticates each physical machine connection once. Commands, live
-events and discovery use numbered streams inside that channel. Browser and
+A viewer authenticates each physical machine connection once. Commands and live
+events use numbered streams inside that channel. Browser and
 desktop clients also negotiate their direct path through the authenticated
 relay. The first request on the new physical path performs a fresh handshake.
-Passkey ceremonies have a dedicated channel binding.
 
 Each connection admits up to 16 concurrent streams. New stream IDs increase
 monotonically. Each response has its own eight-record credit window. A slow
@@ -51,11 +42,8 @@ revocation. Physical disconnection ends its streams. A lost command response
 is reported as uncertain, and only a read-only event listener reconnects
 automatically.
 
-Keep HTTPS termination for remote operation. Proxy WebSocket upgrades on
-`/hub/v1/tunnel` and `/hub/v1/secure/*`, and apply upgrade rate limits. Secure
-channels have host-side cryptographic admission instead of Hub bearer login;
-the Hub bounds anonymous channels globally and per host. Browser channels accept
-only the configured public UI Origin; native channels omit Origin. The Hub stores
-its administrator passkey credentials and host registration identities. Machine
-passkey credentials, device authorization, and encryption private keys stay on
-endpoints.
+The Hub accepts browser connections only from the configured origin.
+Native connections omit the browser Origin header. The Hub bounds anonymous
+channels globally and per host. Keep HTTPS and WebSocket forwarding enabled
+and rate limit upgrades. See [transports](hub-transports.md) and
+[host enrollment](hub-enrollment.md).

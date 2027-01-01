@@ -24,13 +24,8 @@ fn managed_codex_fixture(root: &Path) -> (PathBuf, String) {
   }
   let launcher = directory.join("codex");
   let script = br#"#!/bin/sh
-while IFS= read -r input; do
-  case "$input" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s' "$input" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
-      printf '{"id":%s,"result":{"userAgent":"fixture"}}\n' "$id" ;;
-  esac
-done
+[ "$*" = "app-server daemon start" ] || exit 1
+printf '{"status":"alreadyRunning","socketPath":"%s/daemon.sock"}\n' "$PWD"
 "#;
   fs::write(&launcher, script).unwrap();
   fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
@@ -100,15 +95,40 @@ async fn installed_agent_keeps_its_lease_until_close_and_prelaunch_refusal_can_r
   assert!(manager.inventory().runtimes.is_empty());
   locked.unlock().unwrap();
 
+  let listener = tokio::net::UnixListener::bind(project.path().join("daemon.sock")).unwrap();
+  let daemon = tokio::spawn(async move {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+    let init = socket.next().await.unwrap().unwrap().into_text().unwrap();
+    let init: Value = serde_json::from_str(&init).unwrap();
+    assert_eq!(init["method"], "initialize");
+    let reply = json!({"id":init["id"],"result":{"userAgent":"fixture"}});
+    socket
+      .send(tokio_tungstenite::tungstenite::Message::Text(reply.to_string().into()))
+      .await
+      .unwrap();
+    while let Some(Ok(frame)) = socket.next().await {
+      if frame.is_text() {
+        let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(event["method"], "initialized");
+      }
+    }
+  });
   let info = manager.start(request()).await.unwrap();
+  assert_eq!(info.ownership, Ownership::Attached);
+  assert!(info.capabilities.native_session_history);
   store.remove(ToolId::Codex, &generation).unwrap();
   assert!(
     launcher.exists(),
-    "retiring this generation must protect the already-running child"
+    "retiring this generation must protect the active runtime"
   );
   assert!(locked.try_lock().is_err());
   manager.close(close_request(&info)).await.unwrap();
   locked.try_lock().unwrap();
+  tokio::time::timeout(Duration::from_secs(2), daemon)
+    .await
+    .unwrap()
+    .unwrap();
 }
 
 fn executable(directory: &Path, name: &str) -> PathBuf {
@@ -146,6 +166,16 @@ fn discovered_codex_profile_requires_inherited_tool_policies() {
     .resolver
     .resolve_profile(&discovered.configuration.id, discovered.configuration.revision)
     .unwrap();
+  #[cfg(unix)]
+  {
+    assert_eq!(profile.profile.mode, RpcRuntimeMode::CodexDaemon);
+    assert_eq!(discovered.ownership, Ownership::Attached);
+    let mut changed = profile.clone();
+    changed.profile.mode = RpcRuntimeMode::Managed;
+    assert!(manager.0.resolver.pin_builtin_profile(changed).is_err());
+  }
+  #[cfg(not(unix))]
+  assert_eq!(profile.profile.mode, RpcRuntimeMode::Managed);
   assert_eq!(profile.profile.codex_web_search_policy, CodexWebSearchPolicy::Inherit);
   profile.profile.codex_web_search_policy = CodexWebSearchPolicy::Disabled;
   assert!(manager.0.resolver.pin_builtin_profile(profile.clone()).is_err());
@@ -153,6 +183,40 @@ fn discovered_codex_profile_requires_inherited_tool_policies() {
   assert_eq!(profile.profile.codex_view_image_policy, CodexViewImagePolicy::Inherit);
   profile.profile.codex_view_image_policy = CodexViewImagePolicy::Disabled;
   assert!(manager.0.resolver.pin_builtin_profile(profile).is_err());
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unavailable_cli_daemon_never_falls_back_to_a_private_process() {
+  let manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  let cli = executable(bin.path(), "codex");
+  std::fs::write(
+    &cli,
+    r#"#!/bin/sh
+printf '%s\n' "$*" >> calls
+echo 'sensitive fixture diagnostic' >&2
+exit 1
+"#,
+  )
+  .unwrap();
+  install_environment(&manager, bin.path());
+  let project = tempfile::tempdir().unwrap();
+  let plan = manager.resolve_plan(Provider::Codex, project.path(), None).unwrap();
+  let calls = project.path().join("calls");
+  assert!(!calls.exists());
+  let error = manager
+    .start(RpcStartRuntimeRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      profile_id: plan.configuration.id,
+      expected_revision: plan.configuration.revision,
+    })
+    .await
+    .unwrap_err();
+  assert!(error.contains("codex app-server daemon start"), "{error}");
+  assert!(!error.contains("sensitive"));
+  assert_eq!(std::fs::read_to_string(calls).unwrap(), "app-server daemon start\n");
   assert!(manager.inventory().runtimes.is_empty());
 }
 
@@ -579,7 +643,12 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   ] {
     let plan = manager.resolve_plan(provider, &cwd, None).unwrap();
     assert_eq!(plan.provider, provider);
-    assert_eq!(plan.ownership, Ownership::Managed);
+    let expected = if cfg!(unix) && provider == Provider::Codex {
+      Ownership::Attached
+    } else {
+      Ownership::Managed
+    };
+    assert_eq!(plan.ownership, expected);
     assert_eq!(plan.reuse_scope, RuntimeReuseScope::Project);
     assert_eq!(plan.strategy, RuntimeStrategy::SharedRuntime);
     assert_eq!(plan.working_directory, cwd);

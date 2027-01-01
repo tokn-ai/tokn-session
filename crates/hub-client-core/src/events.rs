@@ -98,14 +98,14 @@ mod tests {
   #[test]
   fn split_unicode_crlf_and_multi_frame_stream_are_lossless() {
     let mut parser = EventParser::default();
-    let bytes = "event: ready\r\ndata: {\"text\":\"你好\"}\r\n\r\nevent:relay-changed\ndata: {}\n\n".as_bytes();
+    let bytes = "event: ready\r\ndata: {\"text\":\"你好\"}\r\n\r\nevent:history-changed\ndata: {}\n\n".as_bytes();
     let split = bytes.iter().position(|byte| *byte == 0xe4).unwrap() + 1;
     assert!(parser.feed(&bytes[..split]).unwrap().is_empty());
     assert_eq!(
       parser.feed(&bytes[split..]).unwrap(),
       vec![
         ("ready".into(), json!({"text":"你好"})),
-        ("relay-changed".into(), json!({}))
+        ("history-changed".into(), json!({}))
       ]
     );
   }

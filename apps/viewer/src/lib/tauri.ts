@@ -2,7 +2,7 @@ import { invokeHost, listenHost, viewerCapabilities } from "./platform";
 import { invoke, listen, type CommandInvoker, type EventSubscriber, type UnlistenFn } from "./transport";
 import type {
   ListSessionCreationModelsRequest, SessionCreationModels,
-  RelaySettings, RelayStatus, RelayChange,
+  ReaderSettings, ReaderStatus, HistoryChange,
   AcknowledgeSessionAttentionRequest,
   AcknowledgeSessionAttentionResponse,
   ListSessionChildrenRequest,
@@ -38,7 +38,7 @@ import type {
   StartRpcRuntimeRequest, CloseRpcRuntimeRequest, CloseRpcRuntimeResponse,
   RpcRuntimeAccess, ToolInventory, InstalledToolRequest,
   SessionModelStatusRequest, SessionModelStatus, ListSessionModelsResponse,
-  SessionControlRequest, SetSessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
+  SessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
   SessionInteractionsResponse, RespondSessionInteractionRequest,
 } from "./types";
 
@@ -123,9 +123,6 @@ export function getSessionInputStatus(request: SessionInputStatusRequest, send: 
 
 export function getSessionControl(request: SessionControlRequest, send: CommandInvoker = invoke): Promise<SessionControlStatus> {
   return send("get_session_control", { request });
-}
-export function setSessionControl(request: SetSessionControlRequest, send: CommandInvoker = invoke): Promise<SessionControlStatus> {
-  return send("set_session_control", { request });
 }
 export function cancelSessionTurn(request: CancelSessionTurnRequest, send: CommandInvoker = invoke): Promise<SubmitSessionInputResponse> {
   return send("cancel_session_turn", { request });
@@ -233,20 +230,20 @@ async function localTranslation<T>(command: string, payload?: Record<string, unk
   return invoke<T>(command,payload);
 }
 
-export function getRelayStatus(): Promise<RelayStatus> {
-  return invoke<RelayStatus>("get_relay_status");
+export function getReaderStatus(): Promise<ReaderStatus> {
+  return invoke<ReaderStatus>("get_reader_status");
 }
-export function configureRelay(settings: RelaySettings, send: CommandInvoker = invoke): Promise<RelayStatus> {
-  return send<RelayStatus>("configure_relay", { settings });
+export function configureReader(settings: ReaderSettings, send: CommandInvoker = invoke): Promise<ReaderStatus> {
+  return send<ReaderStatus>("configure_reader", { settings });
 }
 export function getMachineSettings(send: CommandInvoker = invoke): Promise<import("./types").MachineSettingsSnapshot> {
   return send("get_machine_settings");
 }
-export function listenForRelayStatus(handler: (status: RelayStatus) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
-  return subscribe<RelayStatus>("relay-status", (event) => handler(event.payload));
+export function listenForReaderStatus(handler: (status: ReaderStatus) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
+  return subscribe<ReaderStatus>("reader-status", (event) => handler(event.payload));
 }
-export function listenForRelayChanges(handler: (change: RelayChange) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
-  return subscribe<RelayChange>("relay-changed", (event) => handler(event.payload));
+export function listenForHistoryChanges(handler: (change: HistoryChange) => void, subscribe: EventSubscriber = listen): Promise<UnlistenFn> {
+  return subscribe<HistoryChange>("history-changed", (event) => handler(event.payload));
 }
 
 /** Browser SSE reconnects require fresh state snapshots; desktop events stay live. */
@@ -377,20 +374,11 @@ export function startLocalHost(request: import("./types").StartLocalHostRequest)
 export function stopLocalHost(): Promise<import("./types").LocalHostStatus> {
   return localHostCommand("local_host_stop");
 }
-export function renameLocalHost(request: import("./types").RenameLocalHostRequest): Promise<import("./types").LocalHostStatus> {
-  return localHostCommand("local_host_rename", { request });
-}
-export function openLocalHostLogin(): Promise<void> {
-  return localHostCommand("local_host_open_login");
-}
 export function stopExternalLocalHost(): Promise<import("./types").LocalHostStatus> {
   return localHostCommand("local_host_stop_external");
 }
 export function removeExternalLocalHost(): Promise<import("./types").LocalHostStatus> {
   return localHostCommand("local_host_remove_external");
-}
-export function getLocalHostPairing(): Promise<import("./types").LocalHostPairing> {
-  return localHostCommand("local_host_pairing");
 }
 export async function listenForLocalHostStatus(handler: (status: import("./types").LocalHostStatus) => void): Promise<UnlistenFn> {
   if (!viewerCapabilities().hosting) throw new Error("Host setup is available in the desktop app.");

@@ -3,10 +3,8 @@ import { defaultConfigPath } from "./config";
 export interface RunCommand {
   kind: "run";
   config: string;
-  stdin: boolean;
-  relay_bin?: string;
-  codex_dir?: string;
-  pi_dir?: string;
+  client_bin?: string;
+  session_bin?: string;
 }
 
 export interface LoginCommand {
@@ -45,22 +43,20 @@ Usage:
   bun run start -- run [options]
 
 Commands:
-  run    Follow Relay events and publish root user/final messages (default)
+  run    Follow daemon sessions and publish root user/final messages (default)
   login  Interactively configure and validate Discord credentials
 
 Run \`bun run start -- <command> --help\` for command options.`;
     case "run":
-      return `Follow Relay events and publish root user/final messages.
+      return `Follow daemon sessions and publish root user/final messages.
 
 Usage:
   bun run start -- run [options]
 
 Options:
   --config <path>     Config file (default: ~/.tokn/pet/discord.yaml)
-  --stdin             Read RelayRecord JSONL from stdin
-  --relay-bin <path>  Spawn an installed tokn-session-relay binary
-  --codex-dir <path>  Override the Codex session root
-  --pi-dir <path>     Override the Pi session root
+  --client-bin <path>     Prebuilt tokn-pet-client executable
+  --session-bin <path>    Prebuilt tokn-session executable
   -h, --help          Show this help`;
     case "login":
       return `Interactively configure and validate Discord credentials.
@@ -78,8 +74,7 @@ Options:
 function parseRun(args: string[]): RunCommand | HelpCommand {
   const command: RunCommand = {
     kind: "run",
-    config: defaultConfigPath(),
-    stdin: false
+    config: defaultConfigPath()
   };
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
@@ -87,17 +82,11 @@ function parseRun(args: string[]): RunCommand | HelpCommand {
       case "--config":
         command.config = nextValue(args, ++index, argument);
         break;
-      case "--stdin":
-        command.stdin = true;
+      case "--client-bin":
+        command.client_bin = nextValue(args, ++index, argument);
         break;
-      case "--relay-bin":
-        command.relay_bin = nextValue(args, ++index, argument);
-        break;
-      case "--codex-dir":
-        command.codex_dir = nextValue(args, ++index, argument);
-        break;
-      case "--pi-dir":
-        command.pi_dir = nextValue(args, ++index, argument);
+      case "--session-bin":
+        command.session_bin = nextValue(args, ++index, argument);
         break;
       case "-h":
       case "--help":

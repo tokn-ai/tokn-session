@@ -72,9 +72,6 @@ impl ViewerService {
   /// native watches start because the directory pass rechecks every revision.
   pub(crate) fn publish_startup_sessions(&self) -> Result<(), String> {
     let provider = ViewerProvider::Codex;
-    if self.relay.external_catalog_covers(provider) {
-      return Ok(());
-    }
     let _gate = self
       .index_refresh_gate
       .lock()

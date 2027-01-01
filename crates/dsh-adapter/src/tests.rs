@@ -716,14 +716,14 @@ async fn oversized_or_different_tool_inputs_cannot_enable_approval() {
 async fn stale_targets_and_uncorrelated_mutation_responses_never_claim_success() {
   let server = server(Vec::new()).await;
   let adapter = attach(&server).await;
-  let mut stale = request(&adapter, Command::CancelTurn);
+  let mut stale = request(&adapter, Command::CancelTurn { execution_id: None });
   stale.target.instance_id = "old-instance".into();
   assert_eq!(adapter.execute(stale).await.unwrap_err().kind, ErrorKind::StaleTarget);
   assert!(server.fake.calls.lock().await.is_empty());
   server.fake.wrong_response_id.store(true, Ordering::Release);
   assert_eq!(
     adapter
-      .execute(request(&adapter, Command::CancelTurn))
+      .execute(request(&adapter, Command::CancelTurn { execution_id: None }))
       .await
       .unwrap_err()
       .kind,
@@ -760,7 +760,7 @@ async fn event_loss_disables_mutations_and_close_only_detaches() {
   .unwrap();
   assert_eq!(
     adapter
-      .execute(request(&adapter, Command::CancelTurn))
+      .execute(request(&adapter, Command::CancelTurn { execution_id: None }))
       .await
       .unwrap_err()
       .kind,
@@ -855,7 +855,7 @@ async fn missing_pong_invalidates_the_whole_attachment_and_state_reads() {
   );
   assert_eq!(
     adapter
-      .execute(request(&adapter, Command::CancelTurn))
+      .execute(request(&adapter, Command::CancelTurn { execution_id: None }))
       .await
       .unwrap_err()
       .kind,

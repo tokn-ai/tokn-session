@@ -22,11 +22,12 @@ Each provider's `rollout` module models its persisted records. Session readers
 use those types to produce `AgentEvent`. Both ACP adapters use `acp-protocol`
 for the shared standard wire types.
 
-Codex uses managed stdio or explicit attached stdio, WS(S), and Unix sockets.
-Create/resume binds and subscribes a thread before control. Metadata and state
-inspection do not resume it. Native model catalogs provide verified choices for these registered
-app-server runtimes. The viewer defaults to RPC and offers its existing Desktop
-route as an explicit per-thread alternative. See the
+Codex uses the host-configured app-server. Unix automatic discovery joins
+the shared CLI daemon. Saved runtime profiles can also launch a managed
+process or attach to a WebSocket or Unix socket. Create and resume bind and
+subscribe a thread before control. Metadata and state inspection leave
+unbound threads idle. A bound runtime can provide its native model catalog.
+See the
 [Codex adapter](../crates/codex-adapter/README.md) for native guarantees, callback
 questions, transport limits, and ownership.
 
@@ -196,24 +197,25 @@ transport exposes no competing common adapter handle; it does not strengthen
 native model-on-send capabilities. Native model/dialog parsing lives in the RPC
 protocol crate, and persisted header verification lives in the Pi source crate.
 
-The core's `admission` module owns message/control receipts and transport-change
-fences. `session_supervisor::SessionCoordinator` owns per-session gates and route
-changes; `runtime::RuntimeCoordinator` owns configured lifecycle, startup quarantine,
-lease/binding recovery, event pumps and shutdown. The viewer supplies profile
-policy, concrete factories, authorization, project/index integration and display
-projection. Core modules never import providers or viewer types. Existing wire
-fields remain compatible. The old viewer `managed_pi` module is removed.
+The core's `admission` module owns message and control receipts. A configuration
+change can reserve admission while it verifies that the session is idle.
+`session_supervisor::SessionCoordinator` owns per-session gates.
+`runtime::RuntimeCoordinator` owns configured lifecycle, startup quarantine,
+lease and binding recovery, event pumps and shutdown. The host supplies
+profile policy, concrete factories, authorization, project and index
+integration, and display projection. The core imports no providers or
+viewer types.
 `ViewerService::interaction_service` remains a host-only composition point,
-unavailable to shares or External reader mode.
+unavailable to shares.
 
 Selected-machine runtime profiles compose the adapters through managed and, where
 supported, attached factories, with separately authorized configuration/lifecycle
 commands. A shared Rust session supervisor now routes conversation input,
 bound model metadata, live callback answers, and cancellation through these
 verified bindings. First Send activates a runtime; inspecting historical work
-does not. Codex has explicit RPC/Desktop selection without automatic fallback.
-Provider/native-ID cross-process leases are shared across profiles, the owned
-Pi driver, and explicit Desktop control. Pi's existing owner/bridge remains
+does not. Codex uses the host-configured app-server.
+Provider/native-ID cross-process leases are shared across runtime profiles and the owned
+Pi driver. Pi's existing owner/bridge remains
 exclusive, and OpenCode V1 history still cannot bind to a V2 coordinator.
 Session lifetime is separate from the lifetime of a server shared by several
 sessions. See [shared session supervision](shared-session-supervisor.md) and

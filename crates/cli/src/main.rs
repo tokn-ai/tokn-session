@@ -1,14 +1,16 @@
 mod args;
 mod browser;
+mod hub;
 mod reading;
 mod runtime;
 mod session_control;
 mod tools;
 
-use args::{AppendTarget, Command};
-use tokn_session_client::{AgentClient, AppendAction, AppendSessionRequest, CreateSessionRequest};
+use args::{AppendTarget, Command, DaemonCommand};
+use tokn_session_client::{AppendAction, AppendSessionRequest, CreateSessionRequest, append_session, create_session};
 use tokn_session_render::render_session_list;
 use tokn_session_service::local::LocalSession;
+use tokn_session_source::catalog::SessionCatalog;
 
 fn main() {
   if let Err(err) = run() {
@@ -21,14 +23,15 @@ fn run() -> Result<(), String> {
   let cli = args::parse(std::env::args().skip(1).collect())?;
 
   match cli.command {
-    Command::Daemon { stop } => {
+    Command::Daemon(action) => {
       let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-      if stop {
-        runtime.block_on(tokn_session_daemon::stop())
-      } else {
-        runtime.block_on(tokn_session_daemon::serve())
+      match action {
+        DaemonCommand::Serve => runtime.block_on(tokn_session_daemon::serve()),
+        DaemonCommand::Start => runtime.block_on(tokn_session_daemon::ensure()).map(drop),
+        DaemonCommand::Stop => runtime.block_on(tokn_session_daemon::stop()),
       }
     }
+    Command::HubQr(options) => hub::qr(&options),
     Command::Runtime(command) => command.run(),
     Command::Tools(command) => command.run(),
     Command::Help => {
@@ -40,7 +43,7 @@ fn run() -> Result<(), String> {
       session_dir,
       limit,
     } => {
-      let sessions = AgentClient::recent_session_headers(source, session_dir, limit)?;
+      let sessions = SessionCatalog::recent_session_headers(source, session_dir, limit)?;
       print!("{}", render_session_list(&sessions));
       Ok(())
     }
@@ -67,7 +70,9 @@ fn run() -> Result<(), String> {
     } => {
       kind.ensure_supported(source)?;
       let selected = LocalSession::resolve(source, session_dir, &session)?;
-      let loaded = reading::runtime()?.block_on(selected.follow())?.latest()?.display;
+      let runtime = reading::runtime()?;
+      let selection = reading::with_history(&runtime, selected);
+      let loaded = runtime.block_on(selection.follow())?.latest()?.display;
       let (target, _) = kind.prepare(&loaded)?;
       println!(
         "{}",
@@ -80,7 +85,7 @@ fn run() -> Result<(), String> {
       prompt,
       executor,
       cwd,
-    } => AgentClient::create_session(CreateSessionRequest {
+    } => create_session(CreateSessionRequest {
       source,
       executor,
       cwd,
@@ -97,7 +102,7 @@ fn run() -> Result<(), String> {
         AppendTarget::Continue => AppendAction::Continue { prompt },
         AppendTarget::Session(session_id) => AppendAction::Session { session_id, prompt },
       };
-      AgentClient::append_session(AppendSessionRequest {
+      append_session(AppendSessionRequest {
         source,
         executor,
         cwd,

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorMessage } from "./state";
 import { captureTransport, type CommandInvoker, type EventSubscriber } from "./transport";
 import {
-  getSessionCreationOptions, listSessionCreationModels, getManagedSession, listRegisteredProjects, listenForManagedSessionChanges, listenForRelayStatus,
+  getSessionCreationOptions, listSessionCreationModels, getManagedSession, listRegisteredProjects, listenForManagedSessionChanges,
   registerProject, respondManagedSessionDialog, resumeManagedSession, stopManagedSession,
 } from "./tauri";
 import type {
@@ -135,13 +135,6 @@ export function useProjectWorkspace(options: WorkspaceOptions, transport_overrid
         if (cancelled) { stop(); return; }
         unlisteners.push(stop);
       } catch { /* Closing settings also refreshes draft creation options. */ }
-      try {
-        const stop = await listenForRelayStatus(() => {
-          if (!cancelled) void refreshProjects(epoch).catch(() => {});
-        }, transport.listen);
-        if (cancelled) { stop(); return; }
-        unlisteners.push(stop);
-      } catch { /* Backend command checks also enforce reader ownership. */ }
       try {
         await refreshProjects(epoch);
       } catch (failure) { if (!cancelled) setError(errorMessage(failure)); }

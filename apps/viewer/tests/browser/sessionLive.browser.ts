@@ -49,8 +49,8 @@ async function openBeforeStreaming(page: Page, url: string) {
   await page.route("**/api/v1/get_session_control", async route => {
     await ready;
     const status: SessionControlStatus = {
-      session_key: route.request().postDataJSON().request.session_key, provider: "qoder", transport: "rpc",
-      can_select: false, can_cancel: true, available: true, is_running: true, message: "",
+      session_key: route.request().postDataJSON().request.session_key, provider: "qoder", read_only: false, connected: true,
+      cancel_target: { type: "bound", runtime_id: "browser-runtime", instance_id: "browser-instance" }, available: true, is_running: true, message: "",
       runtime_id: "browser-runtime", instance_id: "browser-instance",
       live_output: { prompt_id: "test-parser", truncated: false, parts: [
         { kind: "reasoning", text: "Start with the focused lexer tests." },
@@ -91,6 +91,26 @@ test("follows live output in the same column as saved turns", async ({ page, liv
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
   await page.mouse.move(0, 0);
   await page.screenshot({ path: info.outputPath(`${info.project.name}-live-response.png`), animations: "disabled" });
+});
+
+test("shows the saved history source while a separate runtime handles Stop", async ({ page, live_url }) => {
+  const { start } = await openBeforeStreaming(page, live_url);
+  await page.route("**/api/v1/cancel_session_turn", route => {
+    const request = route.request().postDataJSON().request;
+    return route.fulfill({ json: { request_id: request.request_id, status: "accepted", message: "Stop requested" } });
+  });
+  start();
+  const stop = page.getByRole("button", { name: "Stop", exact: true });
+  await expect(stop).toBeVisible();
+  const details = page.getByRole("button", { name: /^Session details for / });
+  await details.click();
+  await expect(page.getByRole("region", { name: "Session details" }).getByText("Saved records")).toBeVisible();
+  await details.click();
+  const sent = page.waitForRequest("**/api/v1/cancel_session_turn");
+  await stop.click();
+  expect((await sent).postDataJSON().request.target).toEqual({
+    type: "bound", runtime_id: "browser-runtime", instance_id: "browser-instance",
+  });
 });
 
 test("holds the reading line when live output starts and resumes on Jump to latest", async ({ page, live_url }) => {

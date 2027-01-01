@@ -18,7 +18,7 @@ pub use tokn_codex_protocol::rpc::{
   CodexSubagent, CodexViewImagePolicy, CodexWebSearchPolicy, validate_codex_subagents,
 };
 pub use tokn_grok_protocol::GrokWebPolicy;
-use tokn_interaction_core::Provider;
+use tokn_interaction_core::{Ownership, Provider};
 use tokn_session_storage::{read_private_json, update_private_json};
 
 pub(crate) const PROFILE_FILE: &str = "rpc-runtimes.json";
@@ -37,6 +37,17 @@ const MANAGED_CODEX_SUBAGENTS: &str = "Codex subagents require a managed Codex r
 pub enum RpcRuntimeMode {
   Managed,
   Attached,
+  /// The stock CLI owns its default local daemon and all agent configuration.
+  CodexDaemon,
+}
+
+impl RpcRuntimeMode {
+  pub(crate) fn ownership(self) -> Ownership {
+    match self {
+      Self::Managed => Ownership::Managed,
+      Self::Attached | Self::CodexDaemon => Ownership::Attached,
+    }
+  }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -266,11 +277,31 @@ pub struct RpcResolvedProfile {
 }
 
 impl RpcResolvedProfile {
-  /// A bounded filesystem preflight before managed launch. Attached endpoints
+  /// A bounded filesystem preflight for local executables. Explicit endpoints
   /// are never probed here, and diagnostics never include configuration values.
   pub fn validate_launch_ready(&self) -> Result<(), String> {
-    if self.profile.mode != RpcRuntimeMode::Managed {
+    if self.profile.mode == RpcRuntimeMode::Attached {
       return Ok(());
+    }
+    if self.profile.mode == RpcRuntimeMode::CodexDaemon {
+      if !cfg!(unix) || self.profile.provider != Provider::Codex {
+        return Err("The shared Codex daemon requires Codex on a Unix host".into());
+      }
+      if self.profile.endpoint.is_some()
+        || !self.profile.arguments.is_empty()
+        || !self.profile.environment_keys.is_empty()
+        || self.profile.credential_kind.is_some()
+        || !self.environment.is_empty()
+        || !matches!(self.credentials, RpcCredentials::None)
+        || !self.profile.codex_web_search_policy.is_inherited()
+        || !self.profile.codex_view_image_policy.is_inherited()
+        || !self.profile.codex_mcp_servers.is_empty()
+        || !self.profile.codex_subagent_names.is_empty()
+        || !self.codex_mcp_servers.is_empty()
+        || !self.codex_subagents.is_empty()
+      {
+        return Err("The shared daemon inherits its settings and tools from the Codex CLI".into());
+      }
     }
     if !self
       .profile
@@ -1098,27 +1129,42 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
     );
   }
   match profile.mode {
-    RpcRuntimeMode::Managed => {
+    RpcRuntimeMode::Managed | RpcRuntimeMode::CodexDaemon => {
+      if profile.mode == RpcRuntimeMode::CodexDaemon {
+        if !cfg!(unix) || profile.provider != Provider::Codex {
+          issue(&mut issues, "mode", "The shared daemon requires Codex on a Unix host");
+        }
+        if !profile.arguments.is_empty() {
+          issue(
+            &mut issues,
+            "arguments",
+            "The shared daemon uses the Codex CLI's own settings",
+          );
+        }
+        if !profile.environment.is_empty() {
+          issue(
+            &mut issues,
+            "environment",
+            "The shared daemon inherits the Codex CLI environment",
+          );
+        }
+      }
       if profile.executable.as_ref().is_none_or(|path| !absolute_path(path)) {
         issue(
           &mut issues,
           "executable",
-          "Managed runtimes require an absolute executable path on this machine",
+          "Enter an absolute executable path on this machine",
         );
       }
       if profile.working_directory.is_none() {
         issue(
           &mut issues,
           "working_directory",
-          "Managed runtimes require a working directory",
+          "Enter a working directory for the executable",
         );
       }
       if profile.endpoint.is_some() {
-        issue(
-          &mut issues,
-          "endpoint",
-          "Managed runtimes discover their endpoint from their owned process",
-        );
+        issue(&mut issues, "endpoint", "The executable determines the endpoint");
       }
       if matches!(profile.provider, Provider::OpenCode | Provider::Dsh) && !profile.arguments.is_empty() {
         issue(
@@ -1131,7 +1177,7 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
         issue(
           &mut issues,
           "credentials",
-          "Managed runtime credentials must be supplied through its environment",
+          "Endpoint credentials are only supported for explicit connections",
         );
       }
     }
@@ -1337,6 +1383,57 @@ mod tests {
         profile,
       })
       .unwrap()
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn cli_daemon_profiles_inherit_the_complete_codex_configuration() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = RpcProfileStore::new(Some(directory.path().join("profiles.json"))).unwrap();
+    let mut profile = managed(directory.path());
+    profile.name = "Local Codex".into();
+    profile.provider = Provider::Codex;
+    profile.mode = RpcRuntimeMode::CodexDaemon;
+    let reject = |input| {
+      assert!(
+        store
+          .save(RpcSaveProfileRequest {
+            expected_revision: 0,
+            profile: input
+          })
+          .is_err()
+      );
+    };
+    for provider in [Provider::Grok, Provider::Pi, Provider::OpenCode] {
+      reject(RpcRuntimeProfileInput {
+        provider,
+        ..profile.clone()
+      });
+    }
+    reject(RpcRuntimeProfileInput {
+      arguments: vec!["--config".into()],
+      ..profile.clone()
+    });
+    reject(RpcRuntimeProfileInput {
+      environment: Some(BTreeMap::from([("CODEX_HOME".into(), "/other".into())])),
+      ..profile.clone()
+    });
+    reject(RpcRuntimeProfileInput {
+      credentials: attached().credentials,
+      ..profile.clone()
+    });
+    reject(RpcRuntimeProfileInput {
+      endpoint: attached().endpoint,
+      ..profile.clone()
+    });
+    let saved = save(&store, profile);
+    let resolved = store
+      .resolve_at_revision(&saved.profiles[0].profile_id, saved.revision)
+      .unwrap();
+    assert_eq!(resolved.profile.mode, RpcRuntimeMode::CodexDaemon);
+    assert_eq!(resolved.profile.mode.ownership(), Ownership::Attached);
+    assert!(resolved.validate_launch_ready().is_ok());
+    assert!(resolved.codex_subagents.is_empty() && resolved.codex_mcp_servers.is_empty());
   }
 
   #[test]

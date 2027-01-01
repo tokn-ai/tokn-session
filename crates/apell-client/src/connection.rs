@@ -16,10 +16,8 @@ use std::{
   rc::Rc,
 };
 use tokn_hub_client_core::{
-  discovery::DiscoveryGroup,
   exchange::{RequestFrames, ResponseState},
   protocol,
-  secure::InnerMessage,
 };
 
 const MAX_CONNECTIONS: usize = 8;
@@ -42,17 +40,7 @@ struct Connection {
 }
 impl Connection {
   fn descriptor(&self) -> Value {
-    let discovery_group = self
-      .store
-      .hosts()
-      .into_iter()
-      .find(|host| host.host_id == self.host_id)
-      .and_then(|host| host.discovery_group);
-    let mut descriptor = json!({"connection_id":self.id,"endpoint":format!("{}/machines/{}",self.store.hub.origin().ascii_serialization(),self.host_id),"host_id":self.host_id,"host_public_key":self.host_key,"transport":{"kind":"relay"}});
-    if let Some(group) = discovery_group {
-      descriptor["discovery_group"] = json!(group);
-    }
-    descriptor
+    json!({"connection_id":self.id,"endpoint":format!("{}/machines/{}",self.store.hub.origin().ascii_serialization(),self.host_id),"host_id":self.host_id,"host_public_key":self.host_key,"transport":{"kind":"relay"}})
   }
   fn state(&self, state: &str) {
     if !self.closed.get() {
@@ -110,14 +98,6 @@ impl Connection {
       serde_json::from_slice(&body).map_err(|_| "Invalid machine health response")?,
     ))
   }
-  async fn discovery_group(self: &Rc<Self>) -> Result<Option<DiscoveryGroup>, String> {
-    let mut stream = self.session().await?.open(InnerMessage::DiscoveryRequest {}).await?;
-    match stream.receive().await? {
-      InnerMessage::DiscoveryResponse { group } => Ok(group),
-      InnerMessage::Error { message } => Err(message),
-      _ => Err("Machine returned invalid discovery metadata".into()),
-    }
-  }
   fn stop_stream(&self) {
     self.stream_epoch.set(self.stream_epoch.get().wrapping_add(1));
     let channel = self.stream_channel.borrow_mut().take();
@@ -172,11 +152,13 @@ pub fn inventory() -> Vec<Value> {
 pub async fn open(params: Value) -> Result<Value, String> {
   let store = storage::load(host::string(&params, "hub_url")?).await?;
   let host_id = host::string(&params, "host_id")?;
-  let saved = store
-    .hosts()
+  let saved = storage::refresh_access(&store, &Value::Null)
+    .await?
+    .roster
     .into_iter()
-    .find(|host| host.host_id == host_id)
-    .ok_or("Pair this machine before opening it")?;
+    .flat_map(|r| r.machines)
+    .find(|m| m.host_id == host_id)
+    .ok_or("This machine is not available to this device")?;
   if params
     .get("host_public_key")
     .and_then(Value::as_str)
@@ -184,7 +166,7 @@ pub async fn open(params: Value) -> Result<Value, String> {
   {
     return Err("Machine key differs from its remembered identity".into());
   }
-  // Publish the pending connection internally before the first network await.
+  // Publish the pending connection internally before dialing a host.
   // Concurrent views share one handshake, but only verified connections appear
   // in inventory or accept commands.
   let connection = CONNECTIONS.with(|connections| -> Result<Rc<Connection>, String> {
@@ -243,7 +225,6 @@ pub async fn open(params: Value) -> Result<Value, String> {
     });
   }
   let result = async {
-    refresh_discovery(&connection).await?;
     if connection.closed.get() {
       return Err("Machine disconnected".into());
     }
@@ -292,24 +273,6 @@ async fn verify_health(connection: &Connection) -> Result<(), HealthFailure> {
   }
 }
 
-async fn refresh_discovery(connection: &Rc<Connection>) -> Result<(), String> {
-  let watchdog = bridge::Channel::new(format!("discovery-{}", apell_guest::create_id()))?;
-  watchdog.timeout(5)?;
-  let result = select(
-    Box::pin(connection.discovery_group()),
-    Box::pin(watchdog.cancellation()),
-  )
-  .await;
-  if let Either::Left((Ok(group), _)) = result {
-    if !connection.closed.get() {
-      connection
-        .store
-        .remember_discovery_group(&connection.host_id, &connection.host_key, group)
-        .await?;
-    }
-  }
-  Ok(())
-}
 pub async fn request(params: Value) -> Result<Value, String> {
   let connection = get(host::string(&params, "connection_id")?)?;
   let _permit = Permit::take(connection.clone())?;
@@ -485,12 +448,19 @@ pub async fn close(id: &str) {
     }
   }
 }
-pub async fn close_host(hub: &str, id: &str) {
+pub async fn close_missing(hub: &str, roster: Option<&tokn_hub_client_core::private::Roster>) {
   let ids = CONNECTIONS.with(|connections| {
     connections
       .borrow()
       .values()
-      .filter(|connection| connection.store.hub.as_str() == hub && connection.host_id == id)
+      .filter(|connection| {
+        connection.store.hub.as_str() == hub
+          && !roster.is_some_and(|r| {
+            r.machines
+              .iter()
+              .any(|m| m.host_id == connection.host_id && m.host_public_key == connection.host_key)
+          })
+      })
       .map(|connection| connection.id.clone())
       .collect::<Vec<_>>()
   });

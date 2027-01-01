@@ -18,7 +18,13 @@ export interface SshMachineSelection {
   alias: string;
 }
 
-export type MachineSelection = { kind: "local" } | HubMachineSelection | SshMachineSelection;
+export interface WslMachineSelection {
+  kind: "wsl";
+  distribution: string;
+}
+
+export type NativeMachineSelection = SshMachineSelection | WslMachineSelection;
+export type MachineSelection = { kind: "local" } | HubMachineSelection | NativeMachineSelection;
 
 /** Network path inside a Hub connection, independent of viewer lifecycle. */
 export interface TransportState {
@@ -41,6 +47,7 @@ export interface ViewerPreferences {
   background_updates_scope: BackgroundUpdatesScope;
   background_update_level: BackgroundUpdateLevel;
   conversation_update_level: ConversationUpdateLevel;
+  message_delivery?: MessageDeliveryMode;
   show_lifecycle: boolean;
 }
 
@@ -69,26 +76,6 @@ export interface SavedHubHost {
   host_public_key: string;
   machine_address?: string;
   name?: string;
-  discovery_group?: DiscoveryGroup;
-}
-
-/** A group reference learned from an authenticated machine pairing. */
-export interface DiscoveryGroup {
-  namespace: string;
-  secret_digest: string;
-}
-
-/** Discovery candidates require their own machine pairing before use. */
-export interface DiscoveredMachine {
-  host_id: string;
-  name: string;
-  online: boolean;
-  machine_address?: string;
-}
-
-export interface DiscoveryResult extends DiscoveryGroup {
-  machines: DiscoveredMachine[];
-  retired?: boolean;
 }
 
 /** Advisory Hub connector presence; never a saved identity or authorization. */
@@ -104,14 +91,6 @@ export interface MachinePresence {
 
 export interface PresenceResult {
   machines: MachinePresence[];
-}
-
-/** Public Hub routing metadata. It deliberately contains no encryption key. */
-export interface ResolvedMachine {
-  host_id: string;
-  machine_address: string;
-  name: string;
-  online: boolean;
 }
 
 /** Availability of the viewer's local translation engine. */
@@ -244,6 +223,7 @@ export interface ToolOutputPreview {
   source_event_key: string;
 }
 
+export type HistorySource = "storage" | "native";
 export type SessionHistoryStatus =
   | "complete"
   | "filtered_subagent"
@@ -373,19 +353,20 @@ export interface SessionInputStatusRequest {
   session_key: string;
 }
 
-export type SessionTransport = "rpc" | "desktop";
 export interface SessionControlRequest { session_key: string }
-export interface SetSessionControlRequest extends SessionControlRequest {
+export type TurnTarget =
+  | { type: "managed"; instance_id: string }
+  | { type: "bound"; runtime_id: string; instance_id: string; execution_id?: string };
+export interface CancelSessionTurnRequest extends SessionControlRequest {
   request_id: string;
-  transport: SessionTransport;
+  target: TurnTarget;
 }
-export interface CancelSessionTurnRequest extends SessionControlRequest { request_id: string }
 export interface SessionControlStatus {
   session_key: string;
   provider: ViewerProvider;
-  transport: SessionTransport;
-  can_select: boolean;
-  can_cancel: boolean;
+  read_only: boolean;
+  connected: boolean;
+  cancel_target?: TurnTarget;
   is_running?: boolean;
   live_output?: SessionLiveOutput;
   available: boolean;
@@ -592,20 +573,17 @@ export interface SessionIndexChangedEvent {
   attention_session_keys: string[];
 }
 
-export type RelayMode = "automatic" | "external";
-export interface RelaySettings { mode: RelayMode; endpoint: string; include_native: boolean; }
-export interface RelayStatus {
-  settings: RelaySettings;
-  active_endpoint: string | null;
-  phase: "starting" | "connecting" | "live" | "reconnecting" | "retrying" | "failed";
-  native: boolean;
+export interface ReaderSettings { include_native: boolean; }
+export interface ReaderStatus {
+  settings: ReaderSettings;
+  phase: "starting" | "live" | "failed" | "stopped";
   error: string | null;
 }
 
 /** Machine-owned metadata, never viewer preferences or pairing credentials. */
 export interface MachineSettingsSnapshot {
   version: 1;
-  reader: { status: RelayStatus; editable: boolean; edit_reason: string | null };
+  reader: { status: ReaderStatus; editable: boolean; edit_reason: string | null };
   sources: {
     provider: ViewerProvider;
     locations: { path: string; kind: "directory" | "database"; exists: boolean }[];
@@ -615,7 +593,7 @@ export interface MachineSettingsSnapshot {
   sources_edit_reason: string | null;
   hosting: { available: boolean; editable: boolean; reason: string | null };
 }
-export interface RelayChange { session_key: string | null; reset: boolean; }
+export interface HistoryChange { session_key: string | null; reset: boolean; }
 
 export type RuntimeKind = "pi" | "reader" | "hosting" | "hub_connection" | "background_api" | "background_connector";
 export interface RuntimeInfo {
@@ -647,7 +625,7 @@ export interface RuntimeRestartRequest { request_id: string; runtime_id: string;
 export interface RuntimeRestartResponse { request_id: string; runtime_id: string; message: string; }
 
 export type RpcProvider = "codex" | "pi" | "open_code" | "zcode" | "qoder" | "grok" | "dsh";
-export type RpcRuntimeMode = "managed" | "attached";
+export type RpcRuntimeMode = "managed" | "attached" | "codex_daemon";
 export interface RpcRuntimeProfile {
   profile_id: string;
   name: string;
@@ -698,6 +676,7 @@ export interface RpcRuntimeInfo {
     operations: Partial<Record<RpcOperation, { supported: boolean; reason: string | null }>>;
     atomic_model_on_send: boolean;
     per_input_model?: boolean;
+    native_session_history?: boolean;
     image_input?: boolean;
   };
   session_count: number;
@@ -990,6 +969,7 @@ export interface SessionWindowState {
   next_cursor: string | null;
   previous_cursor: string | null;
   total_events: number;
+  history_source: HistorySource;
   history_status: SessionHistoryStatus;
   /** Last follow failure while the server keeps its previous good snapshot. */
   follow_error?: string | null;
@@ -1040,6 +1020,7 @@ export interface ExpandedActivityState {
 }
 
 export type ConversationUpdateLevel = "final" | "messages" | "steps" | "all";
+export type MessageDeliveryMode = "streaming" | "completed";
 export interface SessionUpdateItem {
   item_id: string;
   kind: "user_message" | "assistant_message" | "notification" | "tool_summary" | "detail" | "work_summary" | "event";
@@ -1077,6 +1058,7 @@ export interface SessionOrderEdit {
 }
 export interface SessionUpdateScope {
   history: "latest_turn" | "recent_turns" | "retained";
+  message_delivery?: MessageDeliveryMode;
   turn_key?: string | null;
   window_cursor?: string;
   group_keys: string[];
@@ -1162,42 +1144,22 @@ export interface BackgroundServiceStatus {
 export interface LocalHostStatus {
   machine_address?: string | null;
   machine_name?: string | null;
-  account_username?: string | null;
-  login?: LocalHostLogin | null;
   background_services?: { api: BackgroundServiceStatus; connector: BackgroundServiceStatus };
   external_remove_supported?: boolean;
   external_stop_supported?: boolean;
-  phase: "stopped" | "external" | "background" | "unavailable" | "signing_in" | "registering" | "renaming" | "connecting" | "online" | "reconnecting" | "error";
+  phase: "stopped" | "external" | "background" | "unavailable" | "registering" | "connecting" | "online" | "reconnecting" | "error";
   hub_url: string;
   name: string;
   allow_control: boolean;
-  machine_reference: string | null;
   error: string | null;
 }
-export interface LocalHostLogin {
-  verification_url: string;
-  user_code: string;
-  expires_at: number;
-}
 export interface StartLocalHostRequest {
+  enrollment_code?: string;
   hub_url: string;
   name: string;
   machine_name?: string;
   allow_control: boolean;
 }
-export interface RenameLocalHostRequest {
-  machine_name: string;
-}
-export interface LocalHostPairing {
-  discovery_group?: DiscoveryGroup | null;
-  machine_reference: string;
-  qr_data_url: string;
-  setup_uri: string;
-  current_code: string;
-  host_time: number;
-  expires_at: number;
-}
-
 /** Read-only projection of normalized question details. */
 export interface QuestionDisplayOption {
   option_index: number;
@@ -1230,7 +1192,13 @@ export interface SessionQuestionStatusRequest {
   session_key: string;
   question_request_id: string;
 }
+export interface QuestionTarget {
+  runtime_id: string;
+  instance_id: string;
+  interaction_id: string;
+}
 export interface SessionQuestionStatus {
+  target?: QuestionTarget;
   available: boolean;
   message: string;
   question_ids: string[];
@@ -1244,6 +1212,7 @@ export interface SessionQuestionAnswer {
   text?: string;
 }
 export interface SubmitSessionQuestionAnswersRequest extends SessionQuestionStatusRequest {
+  target: QuestionTarget;
   request_id: string;
   answers: SessionQuestionAnswer[];
 }

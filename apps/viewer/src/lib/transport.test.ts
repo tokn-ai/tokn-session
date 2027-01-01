@@ -1,7 +1,7 @@
 import { installViewerHost } from "./platform";
 import { createApellHost } from "./apellHost";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseEvent, RemoteClient, selectMachine, deselectMachine, invoke, listen, viewerStorageScope, captureTransport } from "./transport";
+import { VIEWER_API_VERSION, parseEvent, RemoteClient, selectMachine, deselectMachine, invoke, listen, viewerStorageScope, captureTransport } from "./transport";
 import { invoke as nativeInvoke } from "@tauri-apps/api/core";
 import { listen as nativeListen } from "@tauri-apps/api/event";
 import type { BackgroundUpdatesRequest } from "./types";
@@ -92,10 +92,10 @@ describe("remote viewer transport", () => {
   });
   it("parses named multiline events and ignores heartbeats", () => {
     expect(parseEvent(": keep-alive")).toBeNull();
-    expect(parseEvent('event: relay-changed\ndata: {"session_key":null,\ndata: "reset":true}')).toEqual({ event: "relay-changed", payload: { session_key: null, reset: true } });
+    expect(parseEvent('event: history-changed\ndata: {"session_key":null,\ndata: "reset":true}')).toEqual({ event: "history-changed", payload: { session_key: null, reset: true } });
   });
   it("rejects incompatible APIs before selecting a machine", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ version: 9 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ version: VIEWER_API_VERSION - 1 })));
     await expect(RemoteClient.connect("http://machine", "secret")).rejects.toThrow("unsupported");
   });
   it("cancels pending host discovery when the Hub session ends", async () => {
@@ -149,7 +149,7 @@ describe("remote viewer transport", () => {
     vi.stubGlobal("fetch", fetcher);
     const remote = client();
     const changed = vi.fn(); const progress = vi.fn(); const restored = vi.fn();
-    const one = remote.listen("relay-changed", changed);
+    const one = remote.listen("history-changed", changed);
     const two = remote.listen("session-index-progress", progress);
     const three = remote.listen("transport-reconnected", restored);
     first.send("event: rea"); first.send("dy\ndata: {}\n\n");
@@ -196,11 +196,11 @@ describe("remote viewer transport", () => {
     vi.stubGlobal("fetch", fetcher);
     const remote = client();
     const changed = vi.fn();
-    const listening = remote.listen("relay-changed", changed);
+    const listening = remote.listen("history-changed", changed);
     feed.send("event: ready\ndata: {}\n\n");
     const stop = await listening;
     const payload = JSON.stringify({ session_key: null, reset: false, text: "x".repeat(700_000) });
-    const frame = `event: relay-changed\ndata: ${payload}\n\n`;
+    const frame = `event: history-changed\ndata: ${payload}\n\n`;
     feed.send(frame.repeat(3));
     await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(3));
     expect(fetcher).toHaveBeenCalledOnce();
@@ -229,10 +229,10 @@ describe("remote viewer transport", () => {
     const fetcher = vi.fn().mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
     vi.stubGlobal("fetch", fetcher);
     const remote = client();
-    const listening = remote.listen("relay-changed", vi.fn());
+    const listening = remote.listen("history-changed", vi.fn());
     first.send("event: ready\ndata: {}\n\n");
     const stop = await listening;
-    first.send(`event: relay-changed\ndata: ${"x".repeat(2 * 1024 * 1024)}\n\n`);
+    first.send(`event: history-changed\ndata: ${"x".repeat(2 * 1024 * 1024)}\n\n`);
     await vi.advanceTimersByTimeAsync(1100);
     expect(fetcher).toHaveBeenCalledTimes(2);
     stop(); remote.close(); second.end();
