@@ -250,11 +250,21 @@ Codex subagents remain controlled through their parent. OpenCode V1 history cann
 First Send can start/connect the selected runtime and resume/bind an existing
 session. The host resolves the Codex app-server from its runtime configuration.
 On Unix, automatic discovery uses the shared CLI daemon.
-If the CLI daemon or a private Codex app-server confirms another writer owns the exact
-thread, a plain-text Send can use Codex's native queue. The app-server verifies
-the same history before enqueuing, and the writer sharing that Codex queue can
-pick up the message when ready. It uses the writer's thread settings. Viewer
-reports queue admission and retains an uncertain reply for receipt lookup.
+
+Plain-text Send can use Codex's native queue in two cases.
+
+- The CLI daemon or a private app-server rejects resume because another
+  writer owns the exact thread. Tokn preserves any lease retained for
+  recovery after an earlier attempt.
+- Another Tokn process holds the session lease. Send skips resume and
+  requires the shared CLI daemon to report the saved thread as idle or
+  active. A storage error blocks Send.
+
+Both paths verify the thread ID and rollout. The writer uses its own
+settings. Viewer confirms queue admission and retains uncertain replies
+for receipt lookup without retrying. Attach, images and model overrides
+still require control of the session.
+
 Bound metadata and live callback answers use the common service. Runtime
 failures do not automatically select another transport or replay a prompt.
 Opening historical work remains view-only. Local desktop projects can create

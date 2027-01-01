@@ -15,7 +15,7 @@ pub use mcp::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 pub(crate) use models::{creation_model_identity, validate_creation_model};
 
 use crate::creation::ProviderCreationOptions;
-use crate::session_ownership::{SessionLease, SessionOwnership};
+use crate::session_ownership::{SESSION_OWNED, SessionLease, SessionOwnership};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,6 +65,16 @@ pub enum HistoryActivationError {
   ExternalWriter(String),
   /// The provider did not establish that this attempt left the session inactive.
   Unconfirmed(String),
+}
+
+/// Evidence available to a provider before admitting input without a binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriterConflict {
+  /// The provider rejected activation of this exact session due to another writer.
+  Native,
+  /// Another host holds the lease. The provider must independently verify a
+  /// live writer on the selected runtime before admitting any input.
+  SessionLease,
 }
 
 impl HistoryActivationError {
@@ -183,11 +193,12 @@ pub trait RuntimeHandle: Any + Send + Sync {
         .map_err(HistoryActivationError::Unconfirmed)
     })
   }
-  /// Queue through the provider's shared store after a proven writer conflict.
+  /// Queue through the provider's shared store after a writer conflict.
   /// The handle must verify that this connection can access the local store.
   /// This must never open the thread, retry the write, or claim it was delivered.
   fn queue_after_writer_conflict<'a>(
     &'a self,
+    _conflict: WriterConflict,
     _key: &'a str,
     _native_id: &'a str,
     _request_id: &'a str,
@@ -1579,9 +1590,34 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let lease = if needs_lease {
       let ownership = self.0.session_ownership.as_ref().map_err(Clone::clone)?.clone();
       let id = native_id.clone();
-      let lease = tokio::task::spawn_blocking(move || ownership.acquire(provider, &id))
+      let lease = tokio::task::spawn_blocking(move || ownership.try_acquire(provider, &id))
         .await
         .map_err(|_| "Could not acquire session ownership")??;
+      let Some(lease) = lease else {
+        // A peer still controls this session. An explicit Send can ask the
+        // provider to queue it, without resuming or installing a binding.
+        let input = queue.ok_or(SESSION_OWNED)?;
+        self.ensure_open()?;
+        if !self
+          .0
+          .state
+          .lock()
+          .unwrap_or_else(|error| error.into_inner())
+          .owns_connected_handle(&info, &handle)
+        {
+          return Err("Runtime lost its live connection before queue admission".into());
+        }
+        let result = handle
+          .queue_after_writer_conflict(
+            WriterConflict::SessionLease,
+            &key,
+            &native_id,
+            &input.request_id,
+            &input.text,
+          )
+          .await;
+        return Ok(SessionInputActivation::Queued(result));
+      };
       Some(lease)
     } else {
       None
@@ -1601,10 +1637,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .map_err(|error| error.message)?
     };
     if let Err(error) = handle.bind_history(&key, &native_id).await {
+      // An exact writer rejection is evidence for this Send, even when an
+      // earlier inconclusive activation reserved the lease. Only a lease
+      // acquired by this attempt can be released below.
       let queued = match queue {
-        Some(input) if installed_owner && matches!(error, HistoryActivationError::ExternalWriter(_)) => Some(
+        Some(input) if matches!(error, HistoryActivationError::ExternalWriter(_)) => Some(
           handle
-            .queue_after_writer_conflict(&key, &native_id, &input.request_id, &input.text)
+            .queue_after_writer_conflict(WriterConflict::Native, &key, &native_id, &input.request_id, &input.text)
             .await,
         ),
         _ => None,

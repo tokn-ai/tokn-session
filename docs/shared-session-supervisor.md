@@ -108,6 +108,9 @@ that creation workflow in this migration.
 digest of provider and native session ID. Runtime profiles and the owned Pi
 driver use the same scope. Session ownership is independent of the profile
 lease. A second profile cannot take control of the same native session.
+An explicit plain-text Send can still queue for a resident Codex writer
+verified by the shared CLI daemon. This creates no binding and leaves the
+lease with its owner.
 Cloned handles share one lifetime. The final holder unlocks the file.
 Cleanup or resume uncertainty preserves the relevant ownership reservation.
 These leases coordinate Tokn hosts sharing that storage; they do not fence

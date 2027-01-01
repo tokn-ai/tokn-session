@@ -27,6 +27,7 @@ for (const test of [
   "cli_daemon::observes_peer_threads_without_resuming_or_binding",
   "cli_daemon::inherits_native_tools_and_follows_a_second_client",
   "external_writer::cli_daemon_queues_once_for_an_external_writer",
+  "external_writer::cli_daemon_sends_while_another_client_keeps_the_thread_open",
   "managed_history::sdk_follows_native_codex_history_across_ownership_changes",
 ]) {
   // Keep Unix socket paths short, including on macOS.

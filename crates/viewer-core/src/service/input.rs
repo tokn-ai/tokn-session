@@ -443,7 +443,19 @@ mod tests {
   #[cfg(unix)]
   #[tokio::test]
   async fn viewer_send_queues_for_the_exact_codex_writer_and_retains_the_original_receipt() {
+    check_codex_writer_queue(false).await;
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn viewer_send_can_queue_after_an_unconfirmed_attach_without_releasing_its_lease() {
+    check_codex_writer_queue(true).await;
+  }
+
+  #[cfg(unix)]
+  async fn check_codex_writer_queue(unconfirmed_attach: bool) {
     use crate::rpc_runtime::{RpcBindSessionRequest, RpcSessionBindingRequest, RpcStartRuntimeRequest};
+    use crate::session_ownership::SessionOwnership;
     use std::os::unix::fs::PermissionsExt;
     use tokn_interaction_core::Provider;
 
@@ -479,7 +491,13 @@ while IFS= read -r request; do
   [ -n "$request_id" ] || continue
   case "$request" in
     *'"method":"initialize"'*) payload='"result":{"userAgent":"tokn-test"}' ;;
-    *'"method":"thread/resume"'*) payload='"error":{"code":-32600,"message":"thread fixture-thread already has an active writer"}' ;;
+    *'"method":"thread/resume"'*)
+      if [ "$TOKN_TEST_UNCONFIRMED_FIRST" = "1" ]; then
+        payload='"result":{}'
+        unset TOKN_TEST_UNCONFIRMED_FIRST
+      else
+        payload='"error":{"code":-32600,"message":"thread fixture-thread already has an active writer"}'
+      fi ;;
     *'"method":"thread/read"'*) payload="$TOKN_TEST_THREAD" ;;
     *'"method":"thread/queue/add"'*) payload="$TOKN_TEST_QUEUE_RECEIPT" ;;
     *) payload='"error":{"code":-32601,"message":"Unexpected fixture method"}' ;;
@@ -508,6 +526,7 @@ done
             "working_directory":directory,
             "environment":{
               "TOKN_TEST_REQUESTS":log,
+              "TOKN_TEST_UNCONFIRMED_FIRST":if unconfirmed_attach { "1" } else { "0" },
               "TOKN_TEST_THREAD":format!("\"result\":{thread}"),
               "TOKN_TEST_QUEUE_RECEIPT":format!("\"result\":{queued}")
             },
@@ -536,7 +555,10 @@ done
       })
       .await
       .unwrap_err();
-    assert!(attach_error.contains("writer"), "{attach_error}");
+    let ownership = SessionOwnership::new(Some(directory.join("viewer/session-leases"))).unwrap();
+    let lease_held = || ownership.acquire(Provider::Codex, native_id).is_err();
+    assert_eq!(attach_error.contains("writer"), !unconfirmed_attach, "{attach_error}");
+    assert_eq!(lease_held(), unconfirmed_attach);
     let request: SubmitSessionInputRequest = serde_json::from_value(json!({
       "session_key":session_key,"request_id":request_id,"text":"Send this once"
     }))
@@ -553,21 +575,22 @@ done
         .unwrap()
         .is_none()
     );
-    assert!(
-      service
-        .sessions
-        .runtimes
-        .native_bindings(Provider::Codex, native_id)
-        .unwrap()
-        .is_empty()
-    );
+    let bindings = service.sessions.runtimes.native_bindings(Provider::Codex, native_id);
+    if unconfirmed_attach {
+      // Independent control stays fenced even after successful admission.
+      assert!(bindings.unwrap_err().contains("still owns the session"));
+    } else {
+      assert!(bindings.unwrap().is_empty());
+    }
     let expected_receipt = serde_json::to_value(receipt).unwrap();
     assert_eq!(
       serde_json::to_value(service.submit_session_input(request.clone()).await.unwrap()).unwrap(),
       expected_receipt
     );
+    assert_eq!(lease_held(), unconfirmed_attach);
     service.shutdown_managed_sessions().await;
     drop(service);
+    assert!(!lease_held());
 
     let mut reopened = ViewerService::native_daemon(&index, None).unwrap();
     reopened.repository = repository;

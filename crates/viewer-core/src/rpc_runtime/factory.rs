@@ -145,6 +145,7 @@ impl RuntimeHandle for InstalledHandle {
 
   fn queue_after_writer_conflict<'a>(
     &'a self,
+    conflict: core_runtime::WriterConflict,
     key: &'a str,
     native_id: &'a str,
     request_id: &'a str,
@@ -152,7 +153,7 @@ impl RuntimeHandle for InstalledHandle {
   ) -> AdapterFuture<'a, Result<(), InteractionError>> {
     self
       .handle
-      .queue_after_writer_conflict(key, native_id, request_id, text)
+      .queue_after_writer_conflict(conflict, key, native_id, request_id, text)
   }
 
   fn create_native<'a>(
@@ -824,6 +825,7 @@ pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String
 impl core_runtime::RuntimeHandle for Handle {
   fn queue_after_writer_conflict<'a>(
     &'a self,
+    conflict: core_runtime::WriterConflict,
     key: &'a str,
     native_id: &'a str,
     request_id: &'a str,
@@ -862,7 +864,8 @@ impl core_runtime::RuntimeHandle for Handle {
         .await
         .map_err(InteractionError::unavailable)?;
       adapter
-        .queue_external_writer(
+        .queue_after_writer_conflict(
+          conflict,
           native_id,
           &history,
           request_id,

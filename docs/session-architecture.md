@@ -130,10 +130,11 @@ The [shared connection tests](../crates/interaction-tests/tests/sdk_codex/cli_da
 check active threads before and after host startup, live capabilities,
 stream preferences and native tools. They verify that inspection after Tokn detaches
 leaves the other client running and Tokn disconnected. The
-[external writer test](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
-opens an active thread before Tokn has a runtime. After a definitive writer
-conflict, eligible plain text can be queued for that exact thread and
-rollout. A retry uses the same receipt and the original subscriber sees
-both turns. The [history test](../crates/interaction-tests/tests/sdk_codex/managed_history.rs)
+[external writer tests](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
+cover an independent Codex writer and a shared CLI daemon with a second
+Tokn process holding the session lease. They verify plain-text Send while
+the writer is busy and idle, duplicate request IDs, and control after the
+lease is released. The original subscriber sees all three turns.
+The [history test](../crates/interaction-tests/tests/sdk_codex/managed_history.rs)
 follows the same key through native reads, detachment, saved history and
 reconnection, including paging back to earlier turns.

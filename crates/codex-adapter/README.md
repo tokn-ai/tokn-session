@@ -82,10 +82,12 @@ Supported commands:
   receive a method-not-supported RPC error.
 
 Hosts can use `queue_external_writer` after an exact native writer-conflict
-rejection. It verifies the current rollout over a metadata read and sends one
-text-only `thread/queue/add` on that connection. A matching receipt confirms
-queue admission. The host provides request deduplication and retains uncertain
-receipts for reconciliation.
+rejection. For a busy Tokn session lease, `queue_after_writer_conflict`
+requires the shared CLI daemon to confirm a loaded, persistent thread.
+Both paths verify the thread ID and rollout over a metadata read and send
+one text-only `thread/queue/add` on that connection. A matching receipt
+confirms queue admission. The host deduplicates requests and retains
+uncertain receipts for reconciliation.
 
 Hosts with a trusted human presentation channel can explicitly use
 `CodexAdapter::spawn_with_human_command_reviewer`. The callback receives exact native command, cwd,
