@@ -230,6 +230,11 @@ pub trait RuntimeHost: Send + Sync + 'static {
   type Profile: Clone + Send + Sync + 'static;
   fn resolve_profile(&self, profile_id: &str, revision: u64) -> Result<Self::Profile, String>;
   fn describe(&self, profile: &Self::Profile) -> ProfileDescriptor;
+  /// An attached client of an independently owned server can be discarded
+  /// after transport loss. Other runtimes require explicit cleanup.
+  fn detach_on_disconnect(&self, _profile: &Self::Profile) -> bool {
+    false
+  }
   fn validate_launch_ready(&self, profile: &Self::Profile) -> Result<(), String>;
   /// Reject unsupported creation-time model overrides before opening a runtime.
   fn validate_creation_model(&self, _profile: &Self::Profile, _model: &ModelIdentity) -> Result<(), InteractionError> {
@@ -516,6 +521,7 @@ impl Drop for RuntimeLease {
 struct Record {
   info: RuntimeInfo,
   handle: Arc<dyn RuntimeHandle>,
+  retiring_disconnected_client: bool,
   suspension_epoch: u64,
   partitioned: bool,
   lease: Option<Arc<RuntimeLease>>,
@@ -579,15 +585,14 @@ impl ActionAdmissionError {
 
 struct ActiveAction<H: RuntimeHost> {
   inner: Arc<Inner<H>>,
-  id: String,
-  complete: bool,
+  pending_receipt: Option<String>,
 }
 impl<H: RuntimeHost> Drop for ActiveAction<H> {
   fn drop(&mut self) {
     let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
-    if !self.complete {
+    if let Some(id) = &self.pending_receipt {
       state.receipts.retain_outcome(
-        &self.id,
+        id,
         Err("Runtime action was interrupted; reconcile its state before another attempt".into()),
       );
     }
@@ -827,8 +832,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     tokio::spawn(async move {
       let mut active = ActiveAction {
         inner: manager.0.clone(),
-        id: id.clone(),
-        complete: false,
+        pending_receipt: Some(id.clone()),
       };
       let result = operation.await;
       {
@@ -847,7 +851,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           state.receipts.complete(&id, result.clone());
         }
       }
-      active.complete = true;
+      active.pending_receipt = None;
       result
     })
     .await
@@ -907,21 +911,31 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       return Err("An isolated session requires a managed runtime profile".into());
     }
     let runtime_id = profile_runtime_id(profile_id, revision, partition);
-    {
+    let disconnected = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       if state.profile_cleanup_unconfirmed(profile_id) {
         return Err("Runtime cleanup was not confirmed; this profile remains reserved until host shutdown".into());
       }
       if let Some(record) = state.runtimes.get(&runtime_id) {
-        return if record.info.status == "connected" && record.info.profile_revision == revision {
-          Ok(record.info.clone())
-        } else {
-          Err("Close this runtime instance before applying a new configuration or reconnecting".into())
-        };
+        if record.info.status == "connected" && record.info.profile_revision == revision {
+          return Ok(record.info.clone());
+        }
+        if !record.retiring_disconnected_client {
+          return Err("Close this runtime instance before applying a new configuration or reconnecting".into());
+        }
+        Some(record.info.instance_id.clone())
+      } else {
+        if state.runtimes.len() + state.quarantined.len() >= 32 {
+          return Err("Runtime limit reached; stop an existing runtime".into());
+        }
+        None
       }
-      if state.runtimes.len() + state.quarantined.len() >= 32 {
-        return Err("Runtime limit reached; stop an existing runtime".into());
-      }
+    };
+    // A new explicit action can win the profile gate before the disconnect
+    // task. Finish the same fenced detach here before opening a replacement.
+    if let Some(instance) = disconnected {
+      self.detach_under_profile_gate(&runtime_id, &instance).await?;
+      self.ensure_open()?;
     }
     let lease = self.acquire_profile_lease(profile_id).await?;
     // Another host process may have deleted this profile after the first read but
@@ -1031,6 +1045,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
     };
     let info = runtime_info(descriptor, &profile, "connected", None);
+    let detach_on_disconnect = profile.ownership == Ownership::Attached && self.0.host.detach_on_disconnect(&resolved);
+    let profile_gate = gate.clone();
     let weak = Arc::downgrade(&self.0);
     let instance = info.instance_id.clone();
     let runtime = info.runtime_id.clone();
@@ -1072,7 +1088,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           })
           | Err(broadcast::error::RecvError::Closed) => {
             record.info.status = "disconnected".into();
-            record.info.last_error = Some("RPC connection ended; close this instance before reconnecting".into());
+            record.retiring_disconnected_client = detach_on_disconnect;
+            record.info.last_error = Some(if detach_on_disconnect {
+              "RPC connection ended".into()
+            } else {
+              "RPC connection ended; close this instance before reconnecting".into()
+            });
             state
               .bindings
               .retain(|_, binding| binding.target.runtime_id != runtime || binding.target.instance_id != instance);
@@ -1103,11 +1124,30 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           }
           _ => false,
         };
+        let retire = terminated && detach_on_disconnect && !inner.stopping.load(Ordering::Acquire);
+        if retire {
+          state.active_actions += 1;
+        }
         drop(state);
         let _ = inner.changes.send(());
-        if terminated {
-          return;
+        if !terminated {
+          continue;
         }
+        if retire {
+          // Detach survives dropping the event pump and participates in host
+          // shutdown. Never start a replacement or replay a request here.
+          let active = ActiveAction {
+            inner: inner.clone(),
+            pending_receipt: None,
+          };
+          let manager = Self(inner);
+          tokio::spawn(async move {
+            let _active = active;
+            let _guard = profile_gate.lock().await;
+            let _ = manager.detach_under_profile_gate(&runtime, &instance).await;
+          });
+        }
+        return;
       }
     });
     self
@@ -1121,6 +1161,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         Record {
           info: info.clone(),
           handle,
+          retiring_disconnected_client: false,
           suspension_epoch: 0,
           partitioned: partition.is_some(),
           lease,
@@ -1205,24 +1246,36 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .ok_or("Unknown RPC runtime")?;
     let gate = self.gate(&profile);
     let _guard = gate.lock().await;
+    self
+      .detach_under_profile_gate(&request.runtime_id, &request.expected_instance_id)
+      .await?;
+    Ok(CloseRuntimeResponse {
+      runtime_id: request.runtime_id,
+      instance_id: request.expected_instance_id,
+      closed: true,
+    })
+  }
+
+  async fn detach_under_profile_gate(&self, runtime_id: &str, instance_id: &str) -> Result<(), String> {
     {
       let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       let record = state
         .runtimes
-        .get_mut(&request.runtime_id)
-        .filter(|record| record.info.instance_id == request.expected_instance_id)
+        .get_mut(runtime_id)
+        .filter(|record| record.info.instance_id == instance_id)
         .ok_or("Runtime instance changed; refresh its status")?;
+      if record.info.status == "closing" {
+        return Err("Runtime cleanup was not confirmed; this instance remains reserved until host shutdown".into());
+      }
       record.info.status = "closing".into();
+      record.info.last_error = None;
     }
     self.changed();
-    let result = self
-      .0
-      .interactions
-      .detach(&request.runtime_id, &request.expected_instance_id)
-      .await;
+    let result = self.0.interactions.detach(runtime_id, instance_id).await;
     let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     if let Err(_error) = result {
-      if let Some(record) = state.runtimes.get_mut(&request.runtime_id) {
+      if let Some(record) = state.runtimes.get_mut(runtime_id) {
+        record.retiring_disconnected_client = false;
         record.info.last_error =
           Some("Cleanup was not confirmed; this instance remains reserved until host shutdown".into());
       }
@@ -1230,23 +1283,17 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       self.changed();
       return Err("Runtime cleanup was not confirmed; inspect the host before retrying".into());
     }
-    state.runtimes.remove(&request.runtime_id);
-    state
-      .binding_owners
-      .retain(|_, owner| owner.runtime_id != request.runtime_id);
+    state.runtimes.remove(runtime_id);
+    state.binding_owners.retain(|_, owner| owner.runtime_id != runtime_id);
     state
       .bindings
-      .retain(|_, binding| binding.target.runtime_id != request.runtime_id);
+      .retain(|_, binding| binding.target.runtime_id != runtime_id);
     state
       .suspended_bindings
-      .retain(|_, binding| binding.target.runtime_id != request.runtime_id);
+      .retain(|_, binding| binding.target.runtime_id != runtime_id);
     drop(state);
     self.changed();
-    Ok(CloseRuntimeResponse {
-      runtime_id: request.runtime_id,
-      instance_id: request.expected_instance_id,
-      closed: true,
-    })
+    Ok(())
   }
   /// Run a synchronous host-owned settings operation on the exact verified
   /// managed connection. The profile gate excludes an explicit close or bind.

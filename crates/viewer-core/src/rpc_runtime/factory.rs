@@ -1460,6 +1460,10 @@ impl core_runtime::RuntimeHost for Host {
     }
   }
 
+  fn detach_on_disconnect(&self, profile: &Self::Profile) -> bool {
+    profile.profile.provider == Provider::Codex && profile.profile.mode == RpcRuntimeMode::CodexDaemon
+  }
+
   fn validate_launch_ready(&self, profile: &Self::Profile) -> Result<(), String> {
     profile.validate_launch_ready()
   }

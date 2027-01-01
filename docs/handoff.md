@@ -465,6 +465,10 @@ Pinning its native key opens a bounded live window on the same stream.
 revision checks and gap recovery. The observer reports stale state once per
 disconnect and opens a fresh view of the pinned session on a verified
 replacement daemon. Observation never starts a daemon or restores a runtime.
+If Tokn loses its control connection to the shared Codex CLI daemon, the
+coordinator detaches that exact client and releases its leases after
+confirmed cleanup. A fresh Send or Attach can reconnect. Passive reads
+and receipt lookups leave control disconnected. No prompt is replayed.
 Plain-text Send can use the native Codex queue after an exact writer
 rejection, even if an earlier inconclusive activation retained the
 session lease for recovery. If another Tokn process holds the lease, Send skips

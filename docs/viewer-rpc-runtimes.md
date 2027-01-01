@@ -176,8 +176,14 @@ metadata, and registers it with the shared Rust `InteractionService`. One runtim
 per profile gets a fresh instance ID and an exclusive cross-process profile lease. Saved edits apply on
 the next connection. Stop targets that exact instance and awaits owned child
 cleanup; Detach closes transport while leaving an external server running.
-Delete requires the runtime to be closed. Disconnects and event gaps require
-explicit close/reconnect rather than silent replacement or prompt replay.
+Delete requires the runtime to be closed.
+
+When Tokn loses its control connection to the shared Codex CLI daemon, it
+automatically detaches that client. Other clients and the server keep running.
+A fresh Send or Attach waits for cleanup and can open a new connection.
+Reading history and looking up receipts never reopen control or replay input.
+Other runtime modes still require explicit cleanup after a disconnect.
+An event gap on a connected runtime suspends its bindings for explicit recovery.
 
 Start/close admissions survive caller cancellation and use bounded UUID
 receipts. Repeating an ID cannot repeat an uncertain action. Public failures
@@ -242,9 +248,10 @@ version before starting the daemon.
 
 Host-verified session bindings now serve the shared conversation controls.
 Bindings verify catalog identity/provider, fence the runtime instance, recover
-state/pending interactions, and reserve native ownership even after uncertain
-resume or lost transport. A separate provider/native-ID cross-process lease
-prevents another profile or owned Pi driver from claiming that same session.
+state/pending interactions, and reserve native ownership through uncertain
+resume or transport loss until cleanup is confirmed. A cross-process lease
+keyed by provider and native ID prevents another profile or owned Pi driver
+from claiming that same session.
 Codex subagents remain controlled through their parent. OpenCode V1 history cannot bind to a V2 runtime.
 
 First Send can start/connect the selected runtime and resume/bind an existing

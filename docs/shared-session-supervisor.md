@@ -113,6 +113,10 @@ verified by the shared CLI daemon. This creates no binding and leaves the
 lease with its owner.
 Cloned handles share one lifetime. The final holder unlocks the file.
 Cleanup or resume uncertainty preserves the relevant ownership reservation.
+After a shared Codex CLI connection ends, the coordinator closes that exact
+client under the profile lock before releasing its session and profile leases.
+If an explicit start gets the lock first, it completes the same cleanup.
+The instance ID prevents late cleanup from closing a replacement.
 These leases coordinate Tokn hosts sharing that storage; they do not fence
 independently operated native applications or servers that ignore them.
 

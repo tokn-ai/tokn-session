@@ -6,6 +6,9 @@ mod child_attention;
 #[cfg(unix)]
 #[path = "sdk_codex/cli_daemon.rs"]
 mod cli_daemon;
+#[cfg(unix)]
+#[path = "sdk_codex/cli_reconnect.rs"]
+mod cli_reconnect;
 #[path = "sdk_codex/delayed_history.rs"]
 mod delayed_history;
 #[path = "sdk_codex/external_writer.rs"]

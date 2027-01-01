@@ -130,6 +130,10 @@ The [shared connection tests](../crates/interaction-tests/tests/sdk_codex/cli_da
 check active threads before and after host startup, live capabilities,
 stream preferences and native tools. They verify that inspection after Tokn detaches
 leaves the other client running and Tokn disconnected. The
+[reconnection test](../crates/interaction-tests/tests/sdk_codex/cli_reconnect.rs)
+cuts Tokn's control socket mid-turn. The feed receives the reply and the
+peer's next turn. Reusing a request ID returns its receipt, and a fresh
+Send reconnects without duplicating the original turn. The
 [external writer tests](../crates/interaction-tests/tests/sdk_codex/external_writer.rs)
 cover an independent Codex writer and a shared CLI daemon with a second
 Tokn process holding the session lease. They verify plain-text Send while
