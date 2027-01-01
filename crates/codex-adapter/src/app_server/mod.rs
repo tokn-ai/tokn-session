@@ -188,6 +188,11 @@ pub struct ActiveThread {
 }
 
 impl ActiveThread {
+  /// The native turn observed by this connection, for correlating live state with history.
+  pub fn turn_id(&self) -> &str {
+    &self.turn_id
+  }
+
   pub fn working_directory(&self) -> Option<&Path> {
     self.working_directory.as_deref()
   }

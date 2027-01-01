@@ -23,7 +23,9 @@ On a Unix host, set an attached Codex profile's endpoint to
 `unix:///absolute/path.sock` to use a shared `codex app-server --listen unix://PATH`.
 The path is resolved on the selected host. Clear any saved bearer credentials
 for this profile. The server and each client need access to the same socket
-through its filesystem permissions.
+through its filesystem permissions. This profile supports creating and
+resuming threads with locally readable history. See
+[sharing a live Codex thread](codex-ownership.md) for the setup and tests.
 
 Native storage defaults to `~/.tokn/sessions/viewer/rpc-runtimes.json`, beside
 the configured viewer index, with private permissions, bounded size, atomic

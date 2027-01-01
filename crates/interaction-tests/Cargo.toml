@@ -34,3 +34,6 @@ tokn-session-daemon.workspace = true
 tokn-session-sdk.workspace = true
 tokn-session-service.workspace = true
 tokn-zcode-adapter.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

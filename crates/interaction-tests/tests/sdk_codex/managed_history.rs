@@ -206,13 +206,18 @@ pub(super) async fn wait_for_key(client: &Client, id: &str) -> TestResult<String
   let key = tokio::time::timeout(Duration::from_secs(20), async {
     loop {
       let page = client.list_sessions(&query, None, 10).await?;
-      if let Some(row) = page.sessions.into_iter().find(|row| row.session_id == id) {
+      if let Some(row) = page
+        .sessions
+        .into_iter()
+        .find(|row| row.session_id == id && !row.discovery_pending)
+      {
         return Ok::<_, Error>(row.session_key);
       }
       tokio::time::sleep(Duration::from_millis(100)).await;
     }
   })
-  .await??;
+  .await
+  .map_err(|_| "The daemon did not verify the native Codex thread")??;
   Ok(key)
 }
 

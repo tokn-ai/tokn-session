@@ -23,6 +23,9 @@ mod managed_history;
 mod mcp_overlay;
 #[path = "sdk_codex/restart_receipts.rs"]
 mod restart_receipts;
+#[cfg(unix)]
+#[path = "sdk_codex/shared_owner.rs"]
+mod shared_owner;
 #[path = "sdk_codex/subagents.rs"]
 mod subagents;
 #[path = "sdk_codex/view_image_policy.rs"]
@@ -270,6 +273,15 @@ trust_level = "trusted"
 "#,
     model_url = model.url(),
     project = project.to_string_lossy(),
+  )
+}
+
+fn fixture_host() -> TestResult<PathBuf> {
+  Ok(
+    env::var_os("TOKN_TEST_DESKTOP")
+      .or_else(|| env::var_os("TOKN_SDK_TEST_CLI"))
+      .ok_or("Missing fixture daemon executable")?
+      .into(),
   )
 }
 

@@ -1251,11 +1251,46 @@ async fn unsupported_initial_images_never_send_a_first_prompt() {
   assert!(!history.exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn creation_options_accept_a_local_codex_socket_without_connecting() {
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Codex, directory.path().to_path_buf());
+  let project = project(&service, &directory.path().join("project"));
+  let endpoint = format!("unix://{}", directory.path().join("app server.sock").display());
+  let profile = save_profile(&service, LiveProvider::Codex, endpoint, None, true).await;
+  let options = service
+    .get_session_creation_options(SessionCreationOptionsRequest {
+      project_id: project.project_id,
+    })
+    .await
+    .unwrap();
+  let choice = options
+    .providers
+    .iter()
+    .find(|choice| choice.provider == LiveProvider::Codex)
+    .unwrap();
+  assert!(choice.available, "{:?}", choice.reason);
+  let selected = choice.runtimes.iter().find(|item| item.profile_id == profile).unwrap();
+  assert!(selected.available, "{:?}", selected.reason);
+  assert_eq!(choice.default_profile_id, Some(profile));
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
 #[tokio::test]
 async fn creation_options_reject_remote_endpoints_and_other_opencode_folders_without_activation() {
   let directory = tempfile::tempdir().unwrap();
   let service = service(ViewerProvider::Codex, directory.path().to_path_buf());
   let project = project(&service, &directory.path().join("project"));
+  save_profile(
+    &service,
+    LiveProvider::Codex,
+    "wss://example.invalid/rpc".into(),
+    None,
+    true,
+  )
+  .await;
   save_profile(
     &service,
     LiveProvider::Dsh,
@@ -1278,7 +1313,7 @@ async fn creation_options_reject_remote_endpoints_and_other_opencode_folders_wit
     })
     .await
     .unwrap();
-  for provider in [LiveProvider::Dsh, LiveProvider::OpenCode] {
+  for provider in [LiveProvider::Codex, LiveProvider::Dsh, LiveProvider::OpenCode] {
     let choice = options
       .providers
       .iter()

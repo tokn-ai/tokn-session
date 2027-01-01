@@ -164,6 +164,13 @@ discovery keep using discovery for the same provider and folder, including
 after an executable upgrade. Indexed sessions without a creation receipt
 use the host's usual runtime selection.
 
+On Unix, a Codex profile with `RuntimeMode::Attached` can create or resume
+a thread on the same app-server as the stock CLI. Set `endpoint` to
+`unix://` followed by the absolute socket path. The daemon needs local access
+to the thread's history. Reconnecting to that server can change the Tokn
+`instance_id` while the native thread and active turn stay the same. See
+[sharing a live Codex thread](../../docs/codex-ownership.md).
+
 If the daemon still owns a connected binding after an event gap,
 `session.attach()` can refresh that session's native state and pending
 interactions in place. The returned `instance_id` identifies the verified

@@ -61,6 +61,16 @@ The local model server implements Chat Completions and Responses streaming,
 with explicit gates for running-state tests. Exhausting
 its response script is an error; no request falls back to an external provider.
 
+## Shared Codex server on Unix
+
+Run `scripts/test-codex-owner.sh` with `jq` and a native Codex executable
+supporting `exec --remote` and `queue --remote`. It builds the CLI and SDK
+tests, runs each in a clean temporary home with a loopback model, and checks
+live control in both directions plus the separate-writer queue case.
+Set `TOKN_TEST_DESKTOP` to the absolute path of the packaged Tokn executable
+to exercise its daemon. This opt-in check uses the installed CLI independently
+of the pinned Linux suite. See [Codex ownership](../../docs/codex-ownership.md).
+
 ## Codex managed checkpoint smoke
 
 Run this smoke in a disposable Linux environment with a Codex executable that

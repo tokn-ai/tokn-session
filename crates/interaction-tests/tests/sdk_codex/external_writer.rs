@@ -1,7 +1,7 @@
 //! Exercise native writers in a disposable home, on both a separate server
 //! and the shared CLI daemon. Keep the other client open across both sends.
 use super::{
-  MODEL,
+  MODEL, fixture_host,
   managed_history::{contains, wait_for, wait_for_key},
   model_config, model_tools, profile_input,
 };
@@ -48,7 +48,7 @@ enum WriterSetup {
 async fn queue_for_other_writer(setup: WriterSetup) -> TestResult {
   let cli_daemon = !matches!(setup, WriterSetup::PrivateServers);
   let root = PathBuf::from(env::var_os("TOKN_SDK_TEST_ROOT").ok_or("Missing fixture home")?);
-  let cli = PathBuf::from(env::var_os("TOKN_SDK_TEST_CLI").ok_or("Missing fixture CLI")?);
+  let host = fixture_host()?;
   let codex_home = PathBuf::from(env::var_os("CODEX_HOME").ok_or("Missing isolated Codex home")?);
   let executable = env::var("TOKN_SESSION_CODEX_EXECUTABLE")?;
   let project = root.join("codex-external-writer");
@@ -124,7 +124,7 @@ async fn queue_for_other_writer(setup: WriterSetup) -> TestResult {
   assert!(matches!(first, Reply::Admission(_)));
   model_tools(&model, 1, FIRST).await?;
 
-  let client = Client::connect_or_start(&cli).await?;
+  let client = Client::connect_or_start(&host).await?;
   if !cli_daemon {
     client
       .save_codex_runtime_profile(
