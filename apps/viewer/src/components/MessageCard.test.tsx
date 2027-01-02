@@ -136,6 +136,14 @@ describe("recorded goals", () => {
   });
 });
 
+it("activates a trailing bare link when the assistant finishes the message", () => {
+  const reply = message({ summary: "Read https://docs.example.com/get", phase: "delta" });
+  const { rerender } = render(card(reply));
+  expect(screen.queryByRole("link")).toBeNull();
+  rerender(card({ ...reply, summary: reply.summary + "ting-started", phase: "finished" }));
+  expect(screen.getByRole("link")).toHaveAttribute("href", "https://docs.example.com/getting-started");
+});
+
 describe("reading long messages", () => {
   it("keeps prompt text alone in its bubble and puts timestamp and inspection after the message", () => {
     const view = render(card(message({ role: "user", summary: "Looks good.", timestamp: "2026-01-02T12:30:00Z" })));
@@ -384,7 +392,7 @@ describe("browser message translation", () => {
     expect(await screen.findByRole("heading", { name: "完整回答" })).toBeInTheDocument();
     expect(screen.getByText("完整").tagName).toBe("STRONG");
     expect(screen.getByText("文档")).toHaveClass("markdown-content__link");
-    expect(screen.getByText("文档")).not.toHaveAttribute("href");
+    expect(screen.getByRole("link", { name: "文档" })).toHaveAttribute("href", "https://example.com/docs");
     expect(screen.getByText("const untouched = true;")).toBeInTheDocument();
     const prose = browser_translate.mock.calls.flatMap(([texts]) => texts).join(" ");
     expect(prose).toContain("documentation");

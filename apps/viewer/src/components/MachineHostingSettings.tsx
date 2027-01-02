@@ -1,4 +1,4 @@
-import { useLocalHost, hostLabels } from "../lib/localHost";
+import { useLocalHost, hostAccessLabel, hostLabels } from "../lib/localHost";
 import { HostSetup } from "./HostSetup";
 
 /** Only mounted for the selected local desktop machine. */
@@ -15,9 +15,9 @@ export function MachineHostingSettings() {
     <dl className="settings-hosting__summary">
       <div><dt>Computer</dt><dd>{status.name || "This computer"}</dd></div>
       <div><dt>Hub</dt><dd>{status.hub_url || "Not configured"}</dd></div>
-      <div><dt>Remote access</dt><dd>{status.allow_control ? "Viewing and agent input" : "Viewing only"}</dd></div>
+      <div><dt>Remote access</dt><dd>{hostAccessLabel(status.allow_control)}</dd></div>
     </dl>
-    <p>Open hosting setup to change the Hub, computer name, or remote-input permission.</p>
+    <p>Open hosting setup to change the Hub, computer name, or remote access.</p>
     <HostSetup />
     {(host.error || status.error) && <p role="alert">{host.error ?? status.error}</p>}
   </div>;

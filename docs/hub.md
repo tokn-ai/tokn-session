@@ -2,8 +2,9 @@
 
 A Hub has one owner. Enroll each host once and trust each viewing device
 once. Trusted devices can open **every current and future machine** on the
-Hub. Each host controls whether a viewer can send agent input or manage
-runtimes. Use separate Hubs for separate groups of trusted devices.
+Hub. Each host controls whether a viewer can send agent input, preview
+referenced project files or manage runtimes. Use separate Hubs for separate
+groups of trusted devices.
 
 Each host owns its session catalog, history reader and runtime controls.
 The Hub carries encrypted Viewer API requests and events between clients

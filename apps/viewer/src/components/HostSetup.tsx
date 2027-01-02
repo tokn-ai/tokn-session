@@ -4,7 +4,7 @@ import { canonicalHubUrl } from "../lib/hubDeviceStore";
 import { isMachineSlug } from "../lib/hubAddress";
 import type { StartLocalHostRequest } from "../lib/types";
 import { createPortal } from "react-dom";
-import { hostLabels, isHosting, useLocalHost } from "../lib/localHost";
+import { hostAccessLabel, hostLabels, isHosting, useLocalHost } from "../lib/localHost";
 import { CloseIcon } from "./Icons";
 import { ActionNotificationHost } from "./ActionNotifications";
 import "./HostSetup.css";
@@ -84,7 +84,7 @@ export function HostDialog() {
       {showing_saved_host ? <>
         <dl className="host-summary"><div><dt>Computer</dt><dd>{host.status?.name}</dd></div>
           <div><dt>Hub</dt><dd>{host.status?.hub_url}</dd></div>
-          <div><dt>Access</dt><dd>{host.status?.allow_control ? "Viewing and agent input" : "Viewing only"}</dd></div></dl>
+          <div><dt>Access</dt><dd>{hostAccessLabel(allow_control)}</dd></div></dl>
         {!external && !background && !can_cancel && <button type="button" disabled={host.busy || unavailable} onClick={() => { void host.change(); }}>{host.busy ? "Stopping…" : "Stop hosting"}</button>}
         {hosting && !pending_setup && <p className="host-hint">Stop hosting to change these settings.</p>}
       </> : <form onSubmit={(event) => {
@@ -101,7 +101,7 @@ export function HostDialog() {
           <input id={`${id}-enrollment`} type="password" value={enrollment_code} maxLength={128} autoComplete="one-time-code" required
             disabled={host.busy || unavailable} onChange={(event) => setEnrollmentCode(event.target.value)} />
           <p>Create a host code in Hub administration. All devices trusted by the Hub will have access.</p></>}
-        <label className="host-control"><input type="checkbox" checked={allow_control} disabled={host.busy || unavailable} onChange={(event) => setDraft({ ...settings, allow_control: event.target.checked })} />Allow remote agent input</label>
+        <label className="host-control"><input type="checkbox" checked={allow_control} disabled={host.busy || unavailable} onChange={(event) => setDraft({ ...settings, allow_control: event.target.checked })} />Allow remote agent input and file previews</label>
         <button disabled={!can_start}>{host.busy ? "Starting…" : "Start hosting"}</button>
       </form>}
       {can_cancel && <button type="button" onClick={() => { void host.cancel(); }}>Cancel</button>}

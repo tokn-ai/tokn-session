@@ -17,6 +17,13 @@ function IconBase({ children, ...props }: IconProps & { children: ReactNode }) {
   );
 }
 
+export function LinkIcon(props: IconProps) {
+  return <IconBase {...props}>
+    <path d="M9.5 14.5l5-5M10.5 7.5l2.8-2.8a4.25 4.25 0 1 1 6 6l-2.8 2.8m-6 3-1.8 1.8a4.25 4.25 0 1 1-6-6l2.8-2.8"
+      stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" />
+  </IconBase>;
+}
+
 export function SearchIcon(props: IconProps) {
   return (
     <IconBase {...props}>

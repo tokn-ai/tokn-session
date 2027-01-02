@@ -1,4 +1,6 @@
 import { createServer } from "node:net";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, type Page } from "@playwright/test";
 import { promptEnd, replyEnd, test, title } from "./sessionFixture";
 
@@ -6,6 +8,84 @@ async function openSession(page: Page, url: string) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByRole("main", { name: "Session workspace" }).getByRole("button", { name: new RegExp(title) }).click();
 }
+
+async function makePng(page: Page) {
+  return page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 8;
+    canvas.getContext("2d")!.fillRect(0, 0, 8, 8);
+    return canvas.toDataURL();
+  });
+}
+
+test("opens web links separately and previews only referenced files on demand", async ({ page, viewer, fixture_home }, info) => {
+  await mkdir(join(fixture_home, "src"));
+  const source = Array.from({ length: 80 }, (_, i) => `// Line ${i + 1}`);
+  source.splice(53, 5, "", "pub fn is_empty(input: &str) -> bool {", "  input.trim().is_empty()", "}", "");
+  await writeFile(join(fixture_home, "src", "parser.rs"), source.join("\n"));
+  await writeFile(join(fixture_home, "result.png"), Buffer.from((await makePng(page)).split(",")[1], "base64"));
+  await writeFile(join(fixture_home, "notes.md"), "# Parser notes\n\n![tracking](https://tracker.test/pixel.png)\n\n**Done.**");
+  await viewer.appendTurn("Where did the parser change?", [
+    "The [empty input check](src/parser.rs#L55-L57) now ignores spaces. See `notes.md` and the [screenshot](result.png).",
+    "Read the [guide](https://docs.example.test/guide) or check [missing file](unknown.txt).",
+  ].join("\n\n"));
+  const requests: string[] = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/load_session_file")) requests.push(request.postData() ?? "");
+  });
+  let tracker = 0;
+  await page.route("https://tracker.test/**", route => { tracker++; return route.abort(); });
+  await page.context().route("https://docs.example.test/**", route => route.fulfill({ body: "Documentation" }));
+  await openSession(page, viewer.url);
+  const sourceLink = page.getByRole("button", { name: "empty input check" });
+  await expect(sourceLink).toBeVisible();
+  expect(requests).toEqual([]);
+  await page.screenshot({ path: info.outputPath("file-links.png"), animations: "disabled" });
+  await sourceLink.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "File preview" });
+  await expect(dialog.locator("mark")).toBeInViewport();
+  await expect(dialog.locator("mark")).toContainText("input.trim().is_empty()");
+  const markedLine = await dialog.locator("mark").evaluate(node => {
+    const gutter = node.closest(".file-source")!.querySelector("pre")!;
+    const style = getComputedStyle(gutter);
+    const offset = node.getBoundingClientRect().top - gutter.getBoundingClientRect().top - parseFloat(style.paddingTop);
+    return Math.round(offset / parseFloat(style.lineHeight)) + 1;
+  });
+  expect(markedLine).toBe(55);
+  expect(await dialog.getByRole("region", { name: "File contents" }).evaluate(node => node.scrollLeft)).toBe(0);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).not.toContain("parser.rs");
+  await page.screenshot({ path: info.outputPath("file-preview.png"), animations: "disabled" });
+  await page.keyboard.press("Escape");
+  await expect(sourceLink).toBeFocused();
+  await page.getByRole("button", { name: "notes.md" }).click();
+  await expect(dialog.getByRole("heading", { name: "Parser notes" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Source" }).click();
+  await expect(dialog.getByRole("region", { name: "File contents" })).toContainText("# Parser notes");
+  expect(tracker).toBe(0);
+  await dialog.getByRole("button", { name: "Close file preview" }).click();
+  await page.getByRole("button", { name: "screenshot" }).click();
+  const image = dialog.getByRole("img", { name: "result.png" });
+  await expect(image).toBeVisible();
+  await expect(image).toHaveJSProperty("naturalWidth", 8);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "missing file" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("File unavailable");
+  await writeFile(join(fixture_home, "unknown.txt"), "New file");
+  await dialog.getByRole("button", { name: "Try again" }).click();
+  await expect(dialog).toContainText("New file");
+  await page.keyboard.press("Escape");
+  const original = page.url();
+  const opened = page.waitForEvent("popup");
+  await page.getByRole("link", { name: "guide" }).click();
+  const popup = await opened;
+  await expect(popup).toHaveURL("https://docs.example.test/guide");
+  expect(await popup.evaluate(() => window.opener)).toBeNull();
+  await popup.close();
+  expect(page.url()).toBe(original);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+});
 
 test("reads Codex history without connecting to the configured app-server", async ({ page, viewer }, info) => {
   let connections = 0;
@@ -168,12 +248,7 @@ test("reverses scrolling and jumps to a live reply without reopening the session
 });
 
 test("releases image bytes when a turn leaves the window and reloads it on return", async ({ page, viewer }) => {
-  const image = await page.evaluate(() => {
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 8;
-    canvas.getContext("2d")!.fillRect(0, 0, 8, 8);
-    return canvas.toDataURL();
-  });
+  const image = await makePng(page);
   await viewer.appendTurn("Check the attachment", "Attachment received", [image]);
   for (let i = 1; i <= 9; i++) await viewer.appendTurn(`Follow-up ${i}`, `Answer ${i}`);
   await openSession(page, viewer.url);

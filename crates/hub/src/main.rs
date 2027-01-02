@@ -51,7 +51,7 @@ struct HostArguments {
   state_dir: Option<PathBuf>,
   #[arg(long, env = "TOKN_VIEWER_TOKEN", hide_env_values = true)]
   viewer_token: Option<String>,
-  /// Allow sending input to live agents. Use --allow-control=false to disable it again.
+  /// Allow remote agent input and previews of referenced project files. Use --allow-control=false to disable both.
   #[arg(long, num_args = 0..=1, default_missing_value = "true")]
   allow_control: Option<bool>,
   /// Allow an unencrypted Hub URL only on loopback, for local development.

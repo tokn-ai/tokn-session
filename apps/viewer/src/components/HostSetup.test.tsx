@@ -27,7 +27,7 @@ it("starts and stops an enrolled host without a new code", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Host this computer" }));
   await screen.findByText("Hosting off");
   expect(screen.queryByLabelText("Host enrollment code")).not.toBeInTheDocument();
-  expect(screen.getByLabelText("Allow remote agent input")).not.toBeChecked();
+  expect(screen.getByLabelText("Allow remote agent input and file previews")).not.toBeChecked();
   fireEvent.click(screen.getByRole("button", { name: "Start hosting", hidden: true }));
   await waitFor(() => expect(startLocalHost).toHaveBeenCalledWith({ hub_url: "https://hub.example", name: "Workstation", allow_control: false }));
   await screen.findByText("Hosting online");
@@ -290,16 +290,17 @@ it("does not offer removal of an unverified leftover API", async () => {
 
 it("enrolls a private host without persisting the code or offering machine pairing", async () => {
   vi.mocked(getLocalHostStatus).mockResolvedValue({ ...stopped, machine_address: null });
-  vi.mocked(startLocalHost).mockResolvedValue({ ...online, machine_address: "private:workstation" });
+  vi.mocked(startLocalHost).mockResolvedValue({ ...online, allow_control: true, machine_address: "private:workstation" });
   render(<LocalHostProvider><HostSetup /></LocalHostProvider>);
   fireEvent.click(screen.getByRole("button", { name: "Host this computer" }));
   const input = await screen.findByLabelText("Host enrollment code");
   fireEvent.change(screen.getByLabelText("Machine name"), { target: { value: "workstation" } });
-  fireEvent.click(screen.getByLabelText("Allow remote agent input"));
+  fireEvent.click(screen.getByLabelText("Allow remote agent input and file previews"));
   fireEvent.change(input, { target: { value: "private-enrollment-code" } });
   fireEvent.click(screen.getByRole("button", { name: "Start hosting", hidden: true }));
   await screen.findByText("Hosting online");
   expect(startLocalHost).toHaveBeenCalledWith(expect.objectContaining({ machine_name: "workstation", allow_control: true, enrollment_code: "private-enrollment-code" }));
+  expect(screen.getByText("Viewing, agent input and file previews")).toBeInTheDocument();
   expect(screen.getByText("private:workstation")).toBeInTheDocument();
   expect(screen.queryByText("Show pairing setup")).not.toBeInTheDocument();
   expect(JSON.stringify(localStorage)).not.toContain("private-enrollment-code");

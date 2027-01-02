@@ -48,6 +48,8 @@ mod agent_activity;
 mod compaction;
 mod discovery;
 mod event_filter;
+mod file_previews;
+pub use file_previews::{LoadSessionFileRequest, SessionFilePreview};
 mod goal_projection;
 mod grok_project_override;
 mod image_resources;
@@ -3207,6 +3209,17 @@ impl ViewerService {
     Ok(AcknowledgeSessionAttentionResponse { changed })
   }
 
+  fn resource_event(
+    &self,
+    session_key: &str,
+    event_key: &str,
+  ) -> Result<(SessionLocator, Arc<SessionWindow>, usize), String> {
+    let locator = self.validated_session(session_key, false)?;
+    let loaded = self.load_for_item(&locator, event_key)?;
+    let local = self.window_identity(&locator, &loaded)?.local_key(event_key)?;
+    Ok((locator, loaded, decode_event_key(&local)?))
+  }
+
   fn load_for_item(&self, locator: &SessionLocator, key: &str) -> Result<Arc<SessionWindow>, String> {
     let latest = self.load_verified(locator)?;
     if key.starts_with("window.v1.")
@@ -4191,6 +4204,7 @@ fn event_summary_with_delegation_targets(
       _ => None,
     },
     images,
+    file_links: file_previews::message_links(event),
     single_tool_key: None,
     prompt_continuation: events.is_prompt_continuation(index),
     child_keys: None,
@@ -4264,6 +4278,7 @@ fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOpera
     model_change: None,
     response_metadata: None,
     images: Some(image_resources::operation_images(operation)),
+    file_links: Vec::new(),
     single_tool_key: None,
     prompt_continuation: false,
     child_keys: None,
@@ -4386,6 +4401,7 @@ fn reasoning_card_summary(event: &AgentEvent) -> Option<ReasoningCardSummary> {
 
 fn tool_card_summary(event: &ToolCallEvent) -> ToolCardSummary {
   let mut card = ToolCardSummary {
+    file_id: file_previews::tool_file_id(event.summary.as_ref()),
     kind: tool_kind_label(event.tool_kind).to_string(),
     tool_name: present_string(event.tool_name.as_deref()).map(str::to_string),
     tool_call_id: present_string(event.tool_call_id.as_deref()).map(str::to_string),
@@ -4450,6 +4466,7 @@ fn tool_card_summary(event: &ToolCallEvent) -> ToolCardSummary {
 
 fn tool_operation_card_summary(operation: &ToolOperation) -> ToolCardSummary {
   let mut card = ToolCardSummary {
+    file_id: file_previews::tool_file_id(operation.summary.as_ref()),
     kind: tool_kind_label(operation.tool_kind).to_string(),
     tool_name: present_string(operation.tool_name.as_deref()).map(str::to_string),
     tool_call_id: present_string(operation.tool_call_id.as_deref()).map(str::to_string),
@@ -5164,6 +5181,7 @@ mod tests {
   mod communications;
   mod error_inspection;
   mod event_filter;
+  mod file_previews;
   mod goal_projection;
   mod history_cache;
   mod latest_message;

@@ -433,6 +433,7 @@ pub(super) fn trajectory_event_summary(trajectory: &Trajectory, events: &Events)
     model_change: None,
     response_metadata: None,
     images: None,
+    file_links: Vec::new(),
     single_tool_key: None,
     prompt_continuation: false,
     child_keys: Some(

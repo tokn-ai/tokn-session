@@ -6,6 +6,7 @@ pub mod grok_project_override;
 pub mod images;
 mod indexer;
 mod input;
+mod local_files;
 pub(crate) mod managed_sessions;
 pub mod model;
 pub mod models;

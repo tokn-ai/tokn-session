@@ -200,6 +200,14 @@ from the replica's item map. `load_session_details` takes `session_key` and
 and opted-in native records. It applies the existing redaction and payload
 bounds. Display expansion never implicitly fills inspection coverage.
 
+`load_session_file` takes `session_key`, `event_key` and `file_id`. The host
+matches the ID against the recorded message or file operation in that window.
+Messages expose up to 64 `file_links` with UTF-16 start and end offsets.
+Tool cards can carry a `file_id` for their original path. Clients without
+metadata leave local references as text. [File previews](../apps/viewer/README.md#previewing-project-files)
+read the current working tree on demand and expire when the dialog closes.
+Timeline updates carry no file bytes.
+
 The frontend separately tracks group, tool, and inspection resources as
 missing, loading, complete, stale, or failed, with generation/revision metadata
 for accepted loads. A session can have collapsed groups, loaded groups, and

@@ -395,6 +395,9 @@ export function submitSessionQuestionAnswers(request: import("./types").SubmitSe
 export function loadSessionImage(request: import("./types").LoadSessionImageRequest, send: CommandInvoker = invoke): Promise<import("./types").LoadSessionImageResponse> {
   return send("load_session_image", { request });
 }
+export function loadSessionFile(request: import("./types").LoadSessionFileRequest, send: CommandInvoker = invoke): Promise<import("./types").SessionFilePreview> {
+  return send("load_session_file", { request });
+}
 export function uploadImageChunk(request: import("./types").UploadImageChunkRequest, send: CommandInvoker = invoke): Promise<import("./types").UploadImageChunkResponse> {
   return send("upload_image_chunk", { request });
 }

@@ -17,6 +17,7 @@ export interface LocalHostControls {
 }
 export const LocalHostContext = createContext<LocalHostControls | undefined>(undefined);
 export const useLocalHost = () => useContext(LocalHostContext);
+export const hostAccessLabel = (allowControl: boolean) => allowControl ? "Viewing, agent input and file previews" : "Viewing only";
 export const isHosting = (status?: LocalHostStatus) => !!status && !["stopped", "external", "background", "unavailable"].includes(status.phase);
 export const hostLabels: Record<LocalHostStatus["phase"], string> = {
   registering: "Enrolling this computer…",

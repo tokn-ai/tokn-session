@@ -9,6 +9,7 @@ import { useViewerVisible } from "../lib/viewerVisibility";
 import "./Inspector.css";
 
 interface InspectorProps {
+  session_key?: string;
   is_open: boolean;
   event: TimelineItem | null;
   detail: EventDetail | null;
@@ -24,6 +25,7 @@ const TAB_ORDER: InspectorTab[] = ["content", "normalized", "native"];
 const COMPACT_PANEL = "(max-width: 860px)";
 
 export function Inspector({
+  session_key,
   is_open,
   event,
   detail: loaded_detail,
@@ -245,6 +247,8 @@ export function Inspector({
                     <MarkdownContent
                       class_name="readable-content__text"
                       content={section.text}
+                      partial={event?.phase != null && event.phase !== "finished"}
+                      file_source={session_key && event?.type === "message" ? { session_key, event } : undefined}
                     />
                   </section>
                 ))}

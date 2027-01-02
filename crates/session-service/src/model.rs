@@ -183,6 +183,15 @@ pub enum GoalPresentation {
   },
 }
 
+/// One file reference in the original message, in UTF-16 code units.
+/// The host retains the destination. A client can only name the recorded span.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MessageFileLink {
+  pub start: usize,
+  pub end: usize,
+  pub file_id: String,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct TimelineItem {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +203,8 @@ pub struct TimelineItem {
   pub response_metadata: Option<tokn_session_core::ResponseMetadata>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub images: Option<Vec<images::MessageImageSummary>>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub file_links: Vec<MessageFileLink>,
   /// Recorded selections only; absent when no reply can be correlated safely.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub question_selections: Option<Vec<QuestionSelectionSummary>>,
@@ -377,6 +388,9 @@ pub struct ToolCardSummary {
   pub chars_len: Option<u64>,
   pub wait_ms: Option<u64>,
   pub path: Option<String>,
+  /// Bound to the complete path in this operation, even if the label is truncated.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub file_id: Option<String>,
   pub query: Option<String>,
   pub url: Option<String>,
   pub task_title: Option<String>,

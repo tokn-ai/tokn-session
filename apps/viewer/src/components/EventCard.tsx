@@ -23,6 +23,7 @@ import {
   BranchIcon,
   EditFileIcon,
   InspectorIcon,
+  LinkIcon,
   ReadFileIcon,
   ReasoningIcon,
   SearchIcon,
@@ -37,6 +38,8 @@ import { ActivityGroup, groupActivity } from "./ActivityGroup";
 import { modelChangeLabels } from "../lib/sessionModels";
 import { ToolTextSection } from "./ToolTextSection";
 import { ToolInputDetails } from "./ToolInputDetails";
+import { FilePreviewLink } from "./FilePreview";
+import { WebLink } from "./WebLink";
 import "./ToolActivity.css";
 import { MessageImages } from "./MessageImages";
 import { toolOutputImages } from "../lib/toolOutputImages";
@@ -923,6 +926,11 @@ export function EventCard({
           <ChevronIcon className={cardIsExpanded ? "chevron chevron--open" : "chevron"} />
         </button>
         <div className="technical-event__actions">
+          {session_key && !event.is_hidden && event.tool?.file_id && event.tool.path &&
+            <FilePreviewLink key={JSON.stringify([session_key, event.event_key, event.tool.file_id])}
+              request={{ session_key, event_key: event.event_key, file_id: event.tool.file_id }} tool_path={event.tool.path} />}
+          {!event.is_hidden && event.tool?.kind === "web" && event.tool.url && !event.tool.url.endsWith("…") &&
+            <WebLink class_name="technical-event__inspect" label={`Open ${event.tool.url}`} url={event.tool.url}><LinkIcon /></WebLink>}
           {subagentTarget ? (
             <button
               aria-label={`Open ${isCommunication ? "sender" : "subagent"} ${sessionDisplayTitle(subagentTarget)}`}

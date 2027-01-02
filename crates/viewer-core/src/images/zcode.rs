@@ -11,6 +11,8 @@ const MAX_ENCODED_BYTES: usize = super::MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64;
 
 #[cfg(unix)]
 type Directory = File;
+#[cfg(unix)]
+use crate::local_files::open_child;
 #[cfg(not(unix))]
 struct Directory;
 
@@ -103,35 +105,9 @@ fn native_cli_directory(database: &Path) -> Result<PathBuf, String> {
 
 #[cfg(unix)]
 fn open_session_directory(cli: &Path, session_id: &str, _: &Path) -> Result<Directory, String> {
-  use std::os::unix::fs::OpenOptionsExt;
-  let cli = std::fs::OpenOptions::new()
-    .read(true)
-    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-    .open(cli)
-    .map_err(|_| "Could not open ZCode image storage")?;
+  let cli = crate::local_files::open_directory(cli)?;
   let artifacts = open_child(&cli, OsStr::new("artifacts"), true)?;
   open_child(&artifacts, OsStr::new(session_id), true)
-}
-
-#[cfg(unix)]
-fn open_child(directory: &File, name: &OsStr, is_directory: bool) -> Result<File, String> {
-  use std::os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::ffi::OsStrExt,
-  };
-  let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| "Invalid ZCode image artifact name")?;
-  let flags = libc::O_RDONLY
-    | libc::O_CLOEXEC
-    | libc::O_NOFOLLOW
-    | libc::O_NONBLOCK
-    | if is_directory { libc::O_DIRECTORY } else { 0 };
-  // Both native directory components and the scanned filename are single
-  // components. O_NOFOLLOW refuses symlinks at every step below the root.
-  let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-  if descriptor < 0 {
-    return Err("Could not open ZCode image artifact".into());
-  }
-  Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
 #[cfg(unix)]
