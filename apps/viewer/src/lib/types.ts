@@ -174,6 +174,7 @@ export interface ToolCardSummary {
   chars_len?: number | null;
   wait_ms?: number | null;
   path: string | null;
+  file_id?: string;
   query: string | null;
   url: string | null;
   task_title: string | null;
@@ -867,6 +868,20 @@ export interface LoadSessionImageResponse {
   width: number | null;
   height: number | null;
 }
+
+export interface MessageFileLink {
+  start: number;
+  end: number;
+  file_id: string;
+}
+export interface LoadSessionFileRequest {
+  session_key: string;
+  event_key: string;
+  file_id: string;
+}
+export type SessionFilePreview =
+  | { kind: "text"; path: string; text: string; line: number | null; end_line: number | null }
+  | { kind: "image"; path: string; image: LoadSessionImageResponse };
 export type ImageUploadTarget = { type: "session"; session_key: string } | { type: "project"; project_id: string };
 export interface UploadImageChunkRequest {
   target: ImageUploadTarget;
@@ -894,6 +909,7 @@ export interface TimelineItem {
     fast_mode?: "requested" | "reported";
   };
   images?: MessageImageSummary[];
+  file_links?: MessageFileLink[];
   question_selections?: QuestionSelectionSummary[];
   child_keys?: string[];
   /** Activity group containing one visible operation and otherwise only routine records. */

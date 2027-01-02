@@ -88,6 +88,7 @@ pub fn run() {
       commands::local::get_session_index_progress,
       commands::local::retry_session_index,
       commands::local::load_session_image,
+      commands::local::load_session_file,
       commands::local::upload_image_chunk,
       commands::local::release_image_upload,
       commands::local::get_session_model_status,

@@ -146,6 +146,15 @@ fn local_file_url(reference: &str) -> Option<PathBuf> {
   if !path.starts_with('/') || path.contains(['?', '#']) {
     return None;
   }
+  decode_local_url_path(&path).map(PathBuf::from)
+}
+
+/// Decode a local Markdown URL path exactly once. Reject malformed escapes,
+/// NULs and non-UTF-8 bytes instead of substituting a different filename.
+pub fn decode_local_url_path(path: &str) -> Option<String> {
+  if path.contains('\0') {
+    return None;
+  }
   let mut decoded = Vec::with_capacity(path.len());
   let mut bytes = path.bytes();
   while let Some(byte) = bytes.next() {
@@ -161,7 +170,7 @@ fn local_file_url(reference: &str) -> Option<PathBuf> {
       decoded.push(byte);
     }
   }
-  String::from_utf8(decoded).ok().map(PathBuf::from)
+  String::from_utf8(decoded).ok()
 }
 
 #[cfg(test)]

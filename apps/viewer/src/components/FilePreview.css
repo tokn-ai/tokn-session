@@ -1,0 +1,128 @@
+.markdown-content__link {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.markdown-content__link:hover { text-decoration-color: currentColor; }
+.markdown-content__link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.file-reference {
+  display: inline;
+  max-width: 100%;
+  padding: 0;
+  text-align: inherit;
+  background: none;
+  font: inherit;
+  white-space: inherit;
+}
+.file-reference > svg { margin-right: .18em; vertical-align: -.14em; }
+.file-preview {
+  width: min(90vw, 960px);
+  max-width: calc(100vw - var(--safe-left) - var(--safe-right) - 24px);
+  max-height: min(86dvh, var(--app-content-height));
+  overflow: hidden;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.file-preview[open] { display: flex; flex-direction: column; }
+.file-preview::backdrop { background: #0008; }
+.file-preview__header,
+.file-preview__toolbar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: .875rem;
+}
+.file-preview__header > svg { flex: none; color: var(--text-soft); }
+.file-preview__path {
+  flex: 1;
+  font-weight: 600;
+  max-height: 4.5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  user-select: text;
+}
+.file-preview__toolbar {
+  min-height: 42px;
+  padding-block: 5px;
+  color: var(--text-soft);
+  background: var(--surface);
+}
+.file-preview__toolbar > span[role="status"] { font-size: .8125rem; }
+.file-preview__close, .file-preview__copy, .file-preview__modes button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 9px;
+  gap: 6px;
+  background: transparent;
+  color: var(--text-soft);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.file-preview__close { width: 36px; height: 36px; margin: -2px -6px -2px 0; flex: none; }
+.file-preview__copy { margin-left: auto; }
+.file-preview__modes { display: flex; gap: 4px; }
+.file-preview__modes button[aria-pressed="true"] { background: var(--surface-selected); color: var(--text); font-weight: 550; }
+.file-preview button:hover { background: var(--surface-hover); color: var(--text); }
+.file-preview__notice {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 44px 24px;
+  overflow: auto;
+  color: var(--text-soft);
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.file-preview__notice strong { color: var(--text); }
+.file-preview__missing { padding: 8px 14px; color: var(--warning); font-size: .875rem; }
+.file-preview__image { display: flex; justify-content: center; min-height: 0; padding: 16px; }
+.file-preview__image img { min-width: 0; object-fit: contain; }
+.file-preview__markdown { padding: 20px 24px; overflow: auto; overscroll-behavior: contain; }
+.file-source {
+  display: grid;
+  grid-template-columns: max-content minmax(max-content, 1fr);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  tab-size: 2;
+}
+.file-source pre, .file-source code {
+  margin: 0;
+  font: .875rem/1.65 "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  white-space: pre;
+}
+.file-source pre { padding: 16px; }
+.file-source pre[aria-hidden] {
+  position: sticky;
+  left: 0;
+  text-align: right;
+  user-select: none;
+  background: var(--surface);
+  color: var(--text-muted);
+  border-right: 1px solid var(--border);
+}
+.file-source mark {
+  display: block;
+  margin-inline: -16px;
+  padding-inline: 16px;
+  color: inherit;
+  box-shadow: inset 3px 0 var(--focus);
+  background: color-mix(in srgb, var(--focus) 12%, transparent);
+}
+@media (max-width: 600px) {
+  .file-preview { width: 100%; max-height: calc(var(--app-content-height) - 24px); }
+  .file-preview__close { width: 44px; height: 44px; }
+  .file-preview__toolbar { gap: 4px; padding-inline: 8px; }
+  .file-preview__copy, .file-preview__modes button { min-height: 40px; }
+  .file-source pre[aria-hidden] { padding-inline: 10px; }
+  .file-preview__markdown { padding: 16px; }
+}

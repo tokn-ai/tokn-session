@@ -286,6 +286,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
         />}
 
         <Inspector
+          session_key={viewer.selectedSession?.session_key}
           detail={viewer.detail}
           error={viewer.detailError}
           event={viewer.selectedEvent}

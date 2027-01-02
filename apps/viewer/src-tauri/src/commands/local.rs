@@ -56,6 +56,7 @@ viewer_commands! {
   get_session_model_status(request: SessionModelStatusRequest) -> SessionModelStatus;
   list_session_models(request: ListSessionModelsRequest) -> ListSessionModelsResponse;
   load_session_image(request: LoadSessionImageRequest) -> SessionImage;
+  load_session_file(request: LoadSessionFileRequest) -> SessionFilePreview;
   upload_image_chunk(request: UploadImageChunkRequest) -> UploadImageChunkResponse;
   release_image_upload(request: ReleaseImageUploadRequest) -> ();
 

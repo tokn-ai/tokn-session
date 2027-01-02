@@ -92,7 +92,7 @@ pub fn valid_host_uuid(host_id: &str) -> bool {
 }
 
 /// Exact paths prevent the gateway becoming a general loopback HTTP proxy.
-/// Agent input and interaction writes, along with exact input receipt routes,
+/// Agent input, interaction writes, input receipts and live workspace files
 /// require the connector's control permission.
 pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
   match (method, path) {
@@ -105,6 +105,7 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
       | "/api/v1/submit_session_question_answers"
       | "/api/v1/respond_session_interaction"
       | "/api/v1/cancel_session_turn"
+      | "/api/v1/load_session_file"
       | "/api/v1/upload_image_chunk"
       | "/api/v1/release_image_upload",
     ) => allow_control,
@@ -335,7 +336,11 @@ mod tests {
         }
       }
     }
-    for path in ["/api/v1/upload_image_chunk", "/api/v1/release_image_upload"] {
+    for path in [
+      "/api/v1/upload_image_chunk",
+      "/api/v1/release_image_upload",
+      "/api/v1/load_session_file",
+    ] {
       assert!(allowed_route("POST", path, true));
       assert!(!allowed_route("POST", path, false));
       for method in ["GET", "PUT", "DELETE"] {

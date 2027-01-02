@@ -8,12 +8,7 @@ use tokn_session_core::{RecordedImage, RecordedImageSource};
 impl ViewerService {
   /// Image bytes are an explicit resource read, never part of delivery levels.
   pub fn load_session_image(&self, request: LoadSessionImageRequest) -> Result<SessionImage, String> {
-    self.validate_session_key(&request.session_key)?;
-    let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_for_item(&locator, &request.event_key)?;
-    let identity = self.window_identity(&locator, &loaded)?;
-    let local = identity.local_key(&request.event_key)?;
-    let index = decode_event_key(&local)?;
+    let (locator, loaded, index) = self.resource_event(&request.session_key, &request.event_key)?;
     let event = loaded
       .events
       .get_display(index)

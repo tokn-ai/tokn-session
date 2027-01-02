@@ -107,22 +107,53 @@ describe("MarkdownContent", () => {
     expect(container.innerHTML).not.toContain("run.js");
   });
 
-  it("renders links as inert text and rejects unsafe or custom destinations", () => {
+  it("opens explicit and automatic web links separately and rejects unsafe or custom destinations", () => {
     const { container } = render(
       <MarkdownContent
         content={[
           "[web](https://example.com)",
+          "http://example.test/docs?a=1&b=2",
+          "www.example.org",
           "[script](javascript:alert(1))",
           "[data](data:text/html,unsafe)",
           "[custom](codex://task/123)",
+          "[local](file:///tmp/secrets.txt)",
+          "[protocol relative](//example.test)",
+          "[credentials](https://user:pass@example.test)",
+          "[relative](./guide.md)",
         ].join(" ")}
       />,
     );
 
-    expect(container.querySelectorAll(".markdown-content__link")).toHaveLength(4);
-    expect(container.querySelector("a")).not.toBeInTheDocument();
-    expect(container.querySelector("[href]")).not.toBeInTheDocument();
-    expect(container.innerHTML).not.toMatch(/javascript:|data:text|codex:/i);
+    const links = screen.getAllByRole("link");
+    expect(links.map(link => link.getAttribute("href"))).toEqual([
+      "https://example.com/", "http://example.test/docs?a=1&b=2", "http://www.example.org/",
+    ]);
+    for (const link of links) {
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    }
+    expect(container.innerHTML).not.toMatch(/javascript:|data:text|codex:|file:|user:pass|guide\.md/i);
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getByText("script", { exact: false })).toBeVisible();
+  });
+
+  it("keeps remote images inert inside links and leaves code literal", () => {
+    const { container } = render(<MarkdownContent content={"[![logo](https://tracker.test/1.png)](https://example.com)\n\n`https://example.test`"} />);
+    expect(screen.getByRole("link", { name: "Open link" })).toHaveAttribute("href", "https://example.com/");
+    expect(container.querySelector("img, code a, a button")).toBeNull();
+    expect(container.innerHTML).not.toContain("tracker.test");
+  });
+
+  it("does not activate the unfinished end of a clipped or streaming URL", () => {
+    const { rerender } = render(<MarkdownContent partial content="See https://example.test/doc…" />);
+    expect(screen.queryByRole("link")).toBeNull();
+    rerender(<MarkdownContent partial content="https://example.test/docs\n\n[completed](https://example.test)" />);
+    expect(screen.getAllByRole("link")).toHaveLength(2);
+    rerender(<MarkdownContent partial content="See www.example.test" />);
+    expect(screen.queryByRole("link")).toBeNull();
+    rerender(<MarkdownContent content="See www.example.test" />);
+    expect(screen.getByRole("link")).toHaveAttribute("href", "http://www.example.test/");
   });
 
   it("replaces images with accessible placeholders without loading a URL", () => {

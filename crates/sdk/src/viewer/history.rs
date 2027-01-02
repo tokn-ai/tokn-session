@@ -18,6 +18,7 @@ pub use tokn_viewer_core::{
   },
   images::{ImageVariant, LoadSessionImageRequest, SessionImage},
   model::{AcknowledgeSessionAttentionRequest, AcknowledgeSessionAttentionResponse, SessionViewRequest},
+  service::{LoadSessionFileRequest, SessionFilePreview},
   session_list::{OpenSessionListRequest, SessionListEntry, SessionListSubscriptionRequest, SessionListUpdate},
 };
 
@@ -101,6 +102,11 @@ impl ViewerClient<'_> {
 
   pub async fn load_session_image(&self, request: LoadSessionImageRequest) -> Result<SessionImage, Error> {
     self.client.request("load_session_image", request).await
+  }
+
+  /// Preview a recorded file reference on the session's machine.
+  pub async fn load_session_file(&self, request: LoadSessionFileRequest) -> Result<SessionFilePreview, Error> {
+    self.client.request("load_session_file", request).await
   }
 }
 

@@ -2,7 +2,7 @@ import type { Nodes } from "mdast";
 import { markdownParser } from "./markdownParser";
 import type { MessageImageSummary } from "./types";
 
-export function markdownImageRangeKey(start: number | undefined, end: number | undefined): string | null {
+export function markdownRangeKey(start: number | undefined, end: number | undefined): string | null {
   if (typeof start !== "number" || typeof end !== "number"
     || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) return null;
   return `${start}:${end}`;
@@ -16,7 +16,7 @@ export function bindMarkdownImages(content: string, images: MessageImageSummary[
   for (const image of images) {
     const range = image.markdown_range;
     if (!range || range.end > content.length) continue;
-    const key = markdownImageRangeKey(range.start - offset, range.end - offset);
+    const key = markdownRangeKey(range.start - offset, range.end - offset);
     if (key) candidates.set(key, candidates.has(key) ? null : image);
   }
   if (!candidates.size) return new Map();
@@ -30,7 +30,7 @@ export function bindMarkdownImages(content: string, images: MessageImageSummary[
   const bound = new Map<string, MessageImageSummary>();
   visit(tree, (node) => {
     if (node.type !== "image" && !(node.type === "imageReference" && definitions.has(node.identifier))) return;
-    const key = markdownImageRangeKey(node.position?.start.offset, node.position?.end.offset);
+    const key = markdownRangeKey(node.position?.start.offset, node.position?.end.offset);
     const image = key ? candidates.get(key) : null;
     if (key && image) bound.set(key, image);
   });

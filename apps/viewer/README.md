@@ -297,9 +297,10 @@ Expanding a tool fetches its output lazily, including the matching result when a
 provider records invocation and result separately under the same call id. The
 inline preview is bounded, selectable plain text or JSON; it never renders as
 Markdown or HTML. User and assistant messages, expanded reasoning, and readable
-inspector content do render GitHub-flavored Markdown. Raw HTML is disabled,
-remote images are never loaded, and links remain inert so provider content
-cannot navigate the WebView.
+inspector content do render GitHub-flavored Markdown. Raw HTML is disabled
+and remote images never load. Follow an HTTP or HTTPS link to open it in a
+separate tab or the desktop system browser. Web tool cards offer the same
+action beside the recorded output.
 
 Usage events have an inline token card. It labels whether a row is a model call,
 operation total, or cumulative session snapshot; snapshots replace earlier
@@ -307,6 +308,24 @@ snapshots and must not be summed. Cache counts are already part of input, and
 reasoning or total counters remain provider-reported. Reasoning cards use a
 safe, single-line preview and load readable Markdown only after expansion.
 Encrypted or provider-redacted reasoning stays opaque in the timeline.
+
+### Previewing project files
+
+Select a file link in an original message or its Inspector view to preview
+the **current file on the session’s machine**. Markdown links support relative
+paths, absolute paths and local `file://` URLs. Paths in inline code such as
+`src/main.rs:42` also open a preview. Use `[parser](src/parser.rs#L8-L15)`
+to highlight a range. Read, write and edit cards have a separate file button
+so you can compare the current file with the recorded operation.
+
+The preview shows numbered UTF-8 source up to 512 KiB and validated PNG,
+JPEG, WebP or GIF images up to 8 MiB. Short Markdown files offer **Preview**
+and **Source** views. Use **Copy** for the original text and Escape to return
+to the conversation. Reopen a preview to read changes.
+
+The host only reads referenced regular files inside the session’s working
+directory. Hidden paths, symlinks and parent traversal are excluded. Hub
+connections require control access. Shared sessions exclude live files.
 
 Provider storage is resolved as follows:
 

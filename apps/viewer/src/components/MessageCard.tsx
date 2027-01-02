@@ -54,7 +54,8 @@ export function MessageCard({ event, session_key, button_id, is_selected, on_sel
   const inlineDisclosure = usesMarkdown && event.type === "message" && !translatedText
     && (event.summary_truncated ? !!session_key : excerpt !== event.summary);
   const preview = !expanded && !translatedText && event.summary_truncated;
-  const partialMarkdown = preview || (!expanded && !translatedText && availableText !== event.summary);
+  const partialMarkdown = preview || (!expanded && !translatedText && availableText !== event.summary)
+    || (event.phase != null && event.phase !== "finished");
   const inspectFullMessage = preview && !event.is_hidden && !inlineDisclosure;
   const inline_images = useMemo(() => session_key && usesMarkdown && !translation.showing_translation
     ? bindMarkdownImages(display_text, event.images ?? []) : new Map(),
@@ -97,9 +98,11 @@ export function MessageCard({ event, session_key, button_id, is_selected, on_sel
         {role === "user" ? imageContent : null}
         {showText ? usesMarkdown ? (
           <div id={contentId} aria-busy={translation.loading || loading} lang={translation.showing_translation ? "zh-Hans" : undefined}>
-            <MarkdownContent class_name="message-event__text" content={display_text} partial={partialMarkdown} image_context={session_key && inline_images.size ? {
-              session_key, event_key: event.event_key, revision: event.content_revision ?? null, bindings: inline_images,
-            } : undefined} />
+            <MarkdownContent class_name="message-event__text" content={display_text} partial={partialMarkdown}
+              file_source={session_key && !translation.showing_translation && event.file_links?.length ? { session_key, event } : undefined}
+              image_context={session_key && inline_images.size ? {
+                session_key, event_key: event.event_key, revision: event.content_revision ?? null, bindings: inline_images,
+              } : undefined} />
           </div>
         ) : (
           <div className="message-event__text message-event__text--plain">

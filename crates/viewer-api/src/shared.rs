@@ -582,6 +582,13 @@ mod tests {
     }
     assert!(
       prepare(&mut request(
+        "load_session_file",
+        json!({"request":{"session_key":"allowed"}})
+      ))
+      .is_err()
+    );
+    assert!(
+      prepare(&mut request(
         "list_session_children",
         json!({"request":{"parent_session_key":"hidden"}})
       ))

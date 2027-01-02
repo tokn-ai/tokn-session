@@ -1300,9 +1300,11 @@ bookkeeping-only segments remain individual technical records. The preference
 leaves stored history, cursors and event inspection intact. Filtered empty ranges
 retain pagination controls.
 
-Visible user and assistant messages, expanded reasoning, and readable inspector
-content render GitHub-flavored Markdown. Raw HTML is disabled, images become
-inert placeholders, and links cannot navigate the WebView.
+Markdown and web tool cards open HTTP(S) links outside the Viewer. Original
+messages and file tool cards can [preview current workspace files](../apps/viewer/README.md#previewing-project-files).
+The host binds file IDs to recorded references and reads only on request.
+Hub previews require control access and session shares exclude live files.
+Raw HTML and remote images remain disabled.
 
 Assistant replies use one translation icon beside **Inspect message** for
 translation, toggling the original and retry. Progress and cancellation appear

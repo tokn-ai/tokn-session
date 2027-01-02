@@ -1,9 +1,11 @@
-import { createContext, useContext } from "react";
+import { createContext, type ReactNode, useContext, useMemo } from "react";
+import { FilePreviewLink } from "./FilePreview";
+import { WebLink, safeWebUrl } from "./WebLink";
 import { InlineMessageImage } from "./MessageImages";
 import { CopyTextButton } from "./CopyTextButton";
-import { markdownImageRangeKey } from "../lib/markdownImages";
-import type { MessageImageSummary } from "../lib/types";
-import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
+import { markdownRangeKey } from "../lib/markdownImages";
+import type { MessageImageSummary, TimelineItem } from "../lib/types";
+import ReactMarkdown, { type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
@@ -15,7 +17,8 @@ export interface MarkdownImageContext {
 }
 interface MarkdownRenderContext {
   images?: MarkdownImageContext;
-  boundary: { end: number; ends_with_fence: boolean } | null;
+  files?: { session_key: string; event_key: string; bindings: ReadonlyMap<string, string> };
+  boundary: { end: number; ends_with_fence: boolean; prefix: string } | null;
 }
 const MarkdownContext = createContext<MarkdownRenderContext>({ boundary: null });
 
@@ -23,6 +26,7 @@ interface MarkdownContentProps {
   content: string;
   class_name?: string;
   image_context?: MarkdownImageContext;
+  file_source?: { session_key: string; event: Pick<TimelineItem, "event_key" | "file_links"> };
   literal_html?: boolean;
   partial?: boolean;
 }
@@ -57,16 +61,22 @@ const ALLOWED_ELEMENTS = [
   "ul",
 ] as const;
 
-const SAFE_LINK_PROTOCOLS = new Set(["http:", "https:"]);
+const safeUrlTransform: UrlTransform = (url, key) => key === "href" ? safeWebUrl(url) : "";
 
-const safeUrlTransform: UrlTransform = (url) => {
-  try {
-    const parsed = new URL(url);
-    return SAFE_LINK_PROTOCOLS.has(parsed.protocol) ? parsed.href : "";
-  } catch {
-    return "";
-  }
-};
+function containsImage(node: ExtraProps["node"]): boolean {
+  return !!node && (node.tagName === "img" || node.children.some(child => child.type === "element" && containsImage(child)));
+}
+
+function FileReference({ node, children, fallback = children }: ExtraProps & { children: ReactNode; fallback?: ReactNode }) {
+  const { files } = useContext(MarkdownContext);
+  const key = markdownRangeKey(node?.position?.start.offset, node?.position?.end.offset);
+  const file_id = key && files?.bindings.get(key);
+  if (!files || !file_id) return fallback;
+  const { session_key, event_key } = files;
+  return <FilePreviewLink key={JSON.stringify([session_key, event_key, file_id])} request={{ session_key, event_key, file_id }}>
+    {children}
+  </FilePreviewLink>;
+}
 
 const MARKDOWN_COMPONENTS = {
   pre({ node, children }) {
@@ -94,12 +104,28 @@ const MARKDOWN_COMPONENTS = {
       <pre>{children}</pre>
     </figure>;
   },
-  a({ children }) {
-    return <span className="markdown-content__link">{children}</span>;
+  a({ href, node, children }) {
+    const { boundary } = useContext(MarkdownContext);
+    // GFM can parse a bare URL before the host has finished sending it.
+    // Delimited Markdown links and URLs followed by whitespace are complete.
+    const start = node?.position?.start.offset;
+    if (href && boundary && start != null && (node?.position?.end.offset ?? 0) >= boundary.prefix.length
+      && /^(https?:\/\/|www\.)/i.test(boundary.prefix.slice(start))) return children;
+    // An authorized inline image has its own button. Keep both actions reachable
+    // without nesting interactive elements or navigating when the image opens.
+    const linkedImage = containsImage(node);
+    const label = linkedImage ? "Open link" : children || href;
+    const link = href
+      ? <WebLink class_name="markdown-content__link" url={href}>{label}</WebLink>
+      : <FileReference node={node} fallback={linkedImage ? null : children}>{linkedImage ? "Preview file" : children}</FileReference>;
+    return linkedImage ? <>{children} {link}</> : link;
+  },
+  code({ node, children, className }) {
+    return <code className={className}><FileReference node={node}>{children}</FileReference></code>;
   },
   img({ alt, node }) {
     const { images: context } = useContext(MarkdownContext);
-    const key = markdownImageRangeKey(node?.position?.start.offset, node?.position?.end.offset);
+    const key = markdownRangeKey(node?.position?.start.offset, node?.position?.end.offset);
     const image = key ? context?.bindings.get(key) : null;
     if (context && image) return <InlineMessageImage session_key={context.session_key} event_key={context.event_key}
       revision={context.revision} image={image} alt_text={alt} />;
@@ -130,16 +156,29 @@ const MARKDOWN_COMPONENTS = {
   },
 } satisfies Components;
 
-export function MarkdownContent({ content, class_name, image_context, literal_html = false, partial = false }: MarkdownContentProps) {
+export function MarkdownContent({ content, class_name, image_context, file_source, literal_html = false, partial = false }: MarkdownContentProps) {
   const rootClassName = ["markdown-content", class_name].filter(Boolean).join(" ");
   // remark counts positions after a leading BOM. The preview's ellipsis is not
   // evidence that the preceding block finished in the original message.
-  const prefix = partial ? content.replace(/^\uFEFF/, "").replace(/…$/, "").trimEnd() : null;
-  const boundary = prefix === null ? null : { end: prefix.length, ends_with_fence: /(?:`{3,}|~{3,})$/.test(prefix) };
+  const prefix = partial ? content.replace(/^\uFEFF/, "").replace(/…$/, "") : null;
+  const boundary = prefix === null ? null : {
+    prefix, end: prefix.trimEnd().length, ends_with_fence: /(?:`{3,}|~{3,})$/.test(prefix.trimEnd()),
+  };
+  const files = useMemo(() => {
+    if (!file_source?.event.file_links?.length) return;
+    const { session_key, event } = file_source;
+    const bindings = new Map<string, string>();
+    const offset = content.startsWith("\uFEFF") ? 1 : 0;
+    for (const { start, end, file_id } of event.file_links ?? []) {
+      const key = markdownRangeKey(start - offset, end - offset);
+      if (key && end <= content.length) bindings.set(key, file_id);
+    }
+    return { session_key, event_key: event.event_key, bindings };
+  }, [file_source, content]);
 
   return (
     <div className={rootClassName}>
-      <MarkdownContext.Provider value={{ images: image_context, boundary }}>
+      <MarkdownContext.Provider value={{ images: image_context, files, boundary }}>
         <ReactMarkdown
           allowedElements={ALLOWED_ELEMENTS}
           components={MARKDOWN_COMPONENTS}

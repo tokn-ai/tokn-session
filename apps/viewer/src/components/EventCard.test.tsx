@@ -329,7 +329,7 @@ describe("EventCard tool headings", () => {
   it("uses compact provider-neutral headings for every known tool family", () => {
     const tools: Array<[string, Partial<ToolCardSummary>, string]> = [
       ["shell", {}, "cargo test"],
-      ["file_read", { path: "src/main.rs", command: null, cwd: null, exit_code: null }, "src/main.rs"],
+      ["file_read", { path: "src/main.rs", file_id: "bound", command: null, cwd: null, exit_code: null }, "src/main.rs"],
       ["file_write", { path: "out.txt", command: null, cwd: null, exit_code: null, bytes: 1536 }, "out.txt"],
       ["file_edit", { path: "lib.rs", command: null, cwd: null, exit_code: null, added: 8, removed: 3 }, "lib.rs"],
       ["search", { query: "ToolCall", command: null, cwd: null, exit_code: null }, "ToolCall"],
@@ -343,6 +343,7 @@ describe("EventCard tool headings", () => {
         {tools.map(([kind, overrides], index) => (
           <EventCard
             button_id={`event-button-${index}`}
+            session_key="session"
             detail={null}
             detail_error={null}
             detail_loading={false}
@@ -371,6 +372,9 @@ describe("EventCard tool headings", () => {
     expect(screen.queryByText("/work/repo")).not.toBeInTheDocument();
     expect(screen.getByText("1.5 KB")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit: lib.rs" })).toHaveAccessibleDescription("+8 −3");
+    expect(screen.getByRole("button", { name: "Preview src/main.rs" })).toHaveAttribute("aria-haspopup", "dialog");
+    expect(screen.queryByRole("button", { name: "Preview lib.rs" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Open https://example.test/docs" })).toHaveAttribute("target", "_blank");
   });
 
   it("reports provider errors as failed even when the exit code is zero", () => {

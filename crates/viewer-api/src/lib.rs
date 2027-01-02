@@ -354,7 +354,11 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
   if audience == Audience::Hosted
     && matches!(
       command,
-      "list_session_children" | "inspect_session_event" | "acknowledge_session_attention" | "load_session_image"
+      "list_session_children"
+        | "inspect_session_event"
+        | "acknowledge_session_attention"
+        | "load_session_image"
+        | "load_session_file"
     )
   {
     let field = if command == "list_session_children" {
@@ -400,6 +404,7 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
     "load_session_details" => call!(load_session_details),
     "inspect_session_event" => call!(inspect_session_event),
     "load_session_image" => call!(load_session_image),
+    "load_session_file" => call!(load_session_file),
     "release_image_upload" => {
       let request: tokn_viewer_core::images::ReleaseImageUploadRequest =
         serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -584,7 +589,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn image_routes_keep_project_uploads_native_and_validate_read_catalog_scope() {
+  async fn resource_routes_keep_project_uploads_native_and_validate_session_scope() {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
@@ -615,16 +620,21 @@ mod tests {
       let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
       assert!(body["error"].as_str().unwrap().contains("local desktop"));
     }
-    let response = app
-      .oneshot(request(
+    for (command, payload) in [
+      (
+        "load_session_file",
+        json!({"session_key":"unknown", "event_key":"event.v1.0", "file_id":"unknown"}),
+      ),
+      (
         "load_session_image",
         json!({
-          "session_key":"outside-catalog", "event_key":"event.v1.0", "image_id":"image.v1.0", "variant":"thumbnail"
+          "session_key":"unknown", "event_key":"event.v1.0", "image_id":"image.v1.0", "variant":"thumbnail"
         }),
-      ))
-      .await
-      .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+      ),
+    ] {
+      let response = app.clone().oneshot(request(command, payload)).await.unwrap();
+      assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
   }
 
   #[tokio::test]

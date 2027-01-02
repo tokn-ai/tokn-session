@@ -10,8 +10,9 @@ approval. A trusted viewer never needs a separate machine code.
 Open **Machines → This machine → Host this computer**. Enter the Hub URL,
 display name and a single-use host enrollment code from `/admin`. Accept the
 suggested machine name or supply 1–63 lowercase letters, digits or internal
-hyphens. Enable **Allow remote agent input** to send messages from another
-device. Select **Start hosting**.
+hyphens. Enable **Allow remote agent input and file previews** to send messages
+and [preview referenced project files](../apps/viewer/README.md#previewing-project-files)
+from another device. Select **Start hosting**.
 
 The app shares the connector identity with the CLI and takes an exclusive
 ownership lock. Stop any existing connector first. A running external
@@ -60,7 +61,7 @@ profile. Changing the Hub of an enrolled profile is rejected. Protect the
 entire [state directory](native-storage.md) and back it up as a unit.
 
 - New connectors are view-only unless you specify `--allow-control`.
-  Restart with `--allow-control=false` to disable agent input.
+  Restart with `--allow-control=false` to disable agent input and live file previews.
 - Runtime administration requires a current device grant, agent control and
   the host’s **Remote runtime management** setting. Inspect it locally with
   `tokn-session-hub runtime-management`. Change it with `--enable` or
